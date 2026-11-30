@@ -4,7 +4,7 @@ import json
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -257,3 +257,38 @@ class GenerationRepository:
         )
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
+
+    async def list_generations(
+        self,
+        *,
+        content_type: Optional[str] = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[GenerationRecord], int]:
+        base_filter = []
+        if content_type in ("carousel", "story"):
+            base_filter.append(GenerationRecord.content_type == content_type)
+
+        count_stmt = select(func.count()).select_from(GenerationRecord)
+        if base_filter:
+            count_stmt = count_stmt.where(*base_filter)
+        total = int((await self.session.execute(count_stmt)).scalar_one() or 0)
+
+        stmt = (
+            select(GenerationRecord)
+            .where(*base_filter)
+            .options(selectinload(GenerationRecord.images))
+            .order_by(GenerationRecord.created_at.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        result = await self.session.execute(stmt)
+        return list(result.scalars().all()), total
+
+    async def delete_generation(self, generation_id: str) -> bool:
+        record = await self.session.get(GenerationRecord, generation_id)
+        if not record:
+            return False
+        await self.session.delete(record)
+        await self.session.commit()
+        return True

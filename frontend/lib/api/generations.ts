@@ -2,9 +2,11 @@ import { apiRequest, resolveApiUrl } from "@/lib/api/client";
 import type {
   ContentType,
   CreateGenerationResponse,
+  DeleteGenerationResponse,
   GenerationResultsResponse,
   GenerationStatusResponse,
   HealthResponse,
+  ProjectListResponse,
   RegenerateSlideResponse,
 } from "@/types/generation";
 
@@ -78,4 +80,26 @@ export function getImageAssetUrl(path: string | null): string {
 
 export function getDownloadAllZipUrl(generationId: string): string {
   return resolveApiUrl(`/api/generations/${encodeURIComponent(generationId)}/download`);
+}
+
+export async function fetchProjects(
+  contentType?: ContentType | "all"
+): Promise<ProjectListResponse> {
+  const params = new URLSearchParams();
+  if (contentType && contentType !== "all") {
+    params.set("content_type", contentType);
+  }
+  const query = params.toString();
+  return apiRequest<ProjectListResponse>(
+    `/api/generations${query ? `?${query}` : ""}`
+  );
+}
+
+export async function deleteProject(
+  generationId: string
+): Promise<DeleteGenerationResponse> {
+  return apiRequest<DeleteGenerationResponse>(
+    `/api/generations/${encodeURIComponent(generationId)}`,
+    { method: "DELETE" }
+  );
 }

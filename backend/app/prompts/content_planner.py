@@ -33,7 +33,7 @@ Context:
 Mode Detection & Behavior:
 1. Creative Mode (`mode="creative"`):
    - Use when the user supplies a short topic, product pitch, or rough creative brief.
-   - Develop a cohesive narrative arc across all {requested_image_count} slides with compelling headlines, concise supporting copy, and a fitting CTA where natural.
+   - Develop a cohesive narrative arc across all {requested_image_count} slides with compelling headlines and concise supporting copy. Only include `cta` if the user explicitly asked for a call to action.
 2. Script Mode (`mode="script"`):
    - Use when the user supplies a detailed script, structured bullet points, or explicit slide-wise copy.
    - Preserve the user's core message, facts, terminology, and key phrasing without inventing unsupported claims.

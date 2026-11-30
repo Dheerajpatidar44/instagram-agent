@@ -113,3 +113,26 @@ async def test_api_full_generation_download_and_single_slide_regeneration(initia
 
         r_final = await client.get(f"/api/generations/{gen_id}/results")
         assert all(i["status"] == "completed" for i in r_final.json()["images"])
+
+        # List saved projects
+        list_resp = await client.get("/api/generations")
+        assert list_resp.status_code == 200
+        list_data = list_resp.json()
+        assert list_data["total"] == 1
+        assert list_data["items"][0]["generation_id"] == gen_id
+        assert list_data["items"][0]["completed_images"] == 2
+        assert list_data["items"][0]["thumbnail_url"] is not None
+
+        # Filter by story returns 0 items
+        story_list = await client.get("/api/generations?content_type=story")
+        assert story_list.status_code == 200
+        assert story_list.json()["total"] == 0
+
+        # Delete project
+        del_resp = await client.delete(f"/api/generations/{gen_id}")
+        assert del_resp.status_code == 200
+        assert del_resp.json()["deleted"] is True
+
+        # Verify project is gone
+        after_del = await client.get(f"/api/generations/{gen_id}")
+        assert after_del.status_code == 404

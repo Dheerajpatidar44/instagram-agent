@@ -7,6 +7,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import cloudinary
+import cloudinary.api
 import cloudinary.uploader
 import httpx
 
@@ -213,3 +214,40 @@ class StorageService:
             for (slide_num, _), data in zip(sorted_entries, fetched):
                 zf.writestr(f"slide_{slide_num:02d}.png", data)
         return buf.getvalue()
+
+    async def delete_generation_assets(self, generation_id: str) -> None:
+        """Delete stored assets for a generation from Cloudinary or memory store (best-effort)."""
+        safe_gen = sanitize_filename(generation_id, fallback_prefix="gen")
+        prefix_mem = f"memory://{safe_gen}/"
+        for key in [k for k in _MEMORY_STORE if k.startswith(prefix_mem)]:
+            _MEMORY_STORE.pop(key, None)
+
+        if self.settings.dev_mock_mode and not self.settings.has_cloudinary_config:
+            return
+        if not self.settings.has_cloudinary_config:
+            return
+
+        cloud_name, api_key, api_secret = self._resolve_cloudinary_credentials()
+        base_folder = sanitize_filename(
+            self.settings.cloudinary_folder or "instagram_agent",
+            fallback_prefix="instagram_agent",
+        )
+        folder_prefix = f"{base_folder}/{safe_gen}"
+
+        def _do_delete() -> None:
+            cloudinary.config(
+                cloud_name=cloud_name,
+                api_key=api_key,
+                api_secret=api_secret,
+                secure=True,
+            )
+            cloudinary.api.delete_resources_by_prefix(f"{folder_prefix}/")
+            try:
+                cloudinary.api.delete_folder(folder_prefix)
+            except Exception:
+                pass
+
+        try:
+            await asyncio.to_thread(_do_delete)
+        except Exception as exc:
+            logger.warning("Best-effort Cloudinary cleanup failed for %s: %s", safe_gen, exc)

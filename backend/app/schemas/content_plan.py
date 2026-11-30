@@ -36,7 +36,7 @@ class ContentUnderstanding(BaseModel):
     desired_outcome: str = Field(description="What the creator wants the viewer to think or do.")
     cta: Optional[str] = Field(
         default=None,
-        description="Call to action if present or appropriate for the content.",
+        description="Call to action ONLY if explicitly requested or provided in the user input; otherwise null.",
     )
     has_explicit_slides: bool = Field(
         default=False,
@@ -66,7 +66,10 @@ class SlidePlan(BaseModel):
     )
     cta: Optional[str] = Field(
         default=None,
-        description="Optional short CTA pill/label (typically on final slide or story frame).",
+        description=(
+            "Short CTA ONLY if explicitly requested or present in the user's input; otherwise null. "
+            "Never invent generic CTAs like 'Swipe up', 'Link in bio', or 'Learn more'."
+        ),
     )
     content_notes: str = Field(
         default="",

@@ -3,21 +3,38 @@
 import io
 from typing import Optional
 
-from fastapi import APIRouter, Depends, File, Form, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database.session import get_db_session
 from app.schemas.generation import (
     CreateGenerationResponse,
+    DeleteGenerationResponse,
     GenerationResultsResponse,
     GenerationStatusResponse,
+    ProjectListResponse,
     RegenerateSlideResponse,
 )
 from app.schemas.request import RegenerateSlideRequest
 from app.services.generation_service import GenerationService
 
 router = APIRouter(prefix="/api/generations", tags=["generations"])
+
+
+@router.get("", response_model=ProjectListResponse)
+async def list_generations(
+    content_type: Optional[str] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    session: AsyncSession = Depends(get_db_session),
+) -> ProjectListResponse:
+    service = GenerationService(session)
+    return await service.list_projects(
+        content_type=content_type,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.post("", response_model=CreateGenerationResponse, status_code=202)
@@ -88,3 +105,12 @@ async def download_all_images(
             "Content-Disposition": f'attachment; filename="{generation_id}_images.zip"'
         },
     )
+
+
+@router.delete("/{generation_id}", response_model=DeleteGenerationResponse)
+async def delete_generation(
+    generation_id: str,
+    session: AsyncSession = Depends(get_db_session),
+) -> DeleteGenerationResponse:
+    service = GenerationService(session)
+    return await service.delete_project(generation_id)

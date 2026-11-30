@@ -130,11 +130,13 @@ NEXT_PUBLIC_API_URL=http://localhost:8000
 | Method | Path | Description |
 | --- | --- | --- |
 | `GET` | `/api/health` | Service health & active model configuration |
+| `GET` | `/api/generations` | List saved generation projects (`?content_type=carousel\|story`) |
 | `POST` | `/api/generations` | Start a new Carousel or Story generation (`multipart/form-data`) |
 | `GET` | `/api/generations/{generation_id}` | Poll real-time workflow stage, progress, and image counts |
 | `GET` | `/api/generations/{generation_id}/results` | Retrieve slide URLs, statuses, plans, and QC results |
 | `POST` | `/api/generations/{generation_id}/slides/{slide_number}/regenerate` | Regenerate a single slide with optional correction instructions |
 | `GET` | `/api/generations/{generation_id}/download` | Download all completed slides as a ZIP file |
+| `DELETE` | `/api/generations/{generation_id}` | Delete a saved project and its stored assets |
 | `GET` | `/api/images/{image_id}` | Serve a composed slide PNG securely (`?download=true` for attachment) |
 
 ---

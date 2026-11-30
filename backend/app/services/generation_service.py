@@ -10,8 +10,11 @@ from app.config import Settings, get_settings
 from app.database.repository import GenerationRepository
 from app.schemas.generation import (
     CreateGenerationResponse,
+    DeleteGenerationResponse,
     GenerationResultsResponse,
     GenerationStatusResponse,
+    ProjectListResponse,
+    ProjectSummaryItem,
     RegenerateSlideResponse,
     SlideResultItem,
 )
@@ -177,19 +180,7 @@ class GenerationService:
                 failed_count += 1
 
             qc_data = json.loads(img.qc_result) if img.qc_result else None
-            stored_uri = img.final_image_path or ""
-            has_final = bool(stored_uri)
-            cache_ver = int(img.updated_at.timestamp()) if img.updated_at else 1
-
-            if has_final and (stored_uri.startswith("https://") or stored_uri.startswith("http://")):
-                sep = "&" if "?" in stored_uri else "?"
-                image_url = f"{stored_uri}{sep}v={cache_ver}"
-            elif has_final:
-                image_url = f"/api/images/{img.id}?v={cache_ver}"
-            else:
-                image_url = None
-
-            download_url = f"/api/images/{img.id}?download=true&v={cache_ver}" if has_final else None
+            image_url, download_url = self._build_slide_urls(img)
 
             slide_meta = slides_by_num.get(img.slide_number, {})
             visual_meta = visual_by_num.get(img.slide_number, {})
@@ -289,6 +280,86 @@ class GenerationService:
                 completed_entries.append((img.slide_number, img.final_image_path))
 
         return await self.storage.create_zip_bytes(completed_entries)
+
+    @staticmethod
+    def _build_slide_urls(img) -> tuple[str | None, str | None]:
+        stored_uri = img.final_image_path or ""
+        if not stored_uri:
+            return None, None
+        cache_ver = int(img.updated_at.timestamp()) if img.updated_at else 1
+        if stored_uri.startswith("https://") or stored_uri.startswith("http://"):
+            sep = "&" if "?" in stored_uri else "?"
+            image_url = f"{stored_uri}{sep}v={cache_ver}"
+        else:
+            image_url = f"/api/images/{img.id}?v={cache_ver}"
+        download_url = f"/api/images/{img.id}?download=true&v={cache_ver}"
+        return image_url, download_url
+
+    async def list_projects(
+        self,
+        *,
+        content_type: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> ProjectListResponse:
+        normalized_filter = content_type.strip().lower() if content_type else None
+        if normalized_filter and normalized_filter not in ("carousel", "story"):
+            raise ValidationAppError("Filter content_type must be 'carousel' or 'story'.")
+
+        records, total = await self.repo.list_generations(
+            content_type=normalized_filter,
+            limit=max(1, min(100, limit)),
+            offset=max(0, offset),
+        )
+
+        items: list[ProjectSummaryItem] = []
+        for record in records:
+            plans_blob = json.loads(record.plans_json) if record.plans_json else {}
+            content_plan = plans_blob.get("content_plan") or {}
+            raw_title = (content_plan.get("title") or "").strip()
+            fallback_title = " ".join(record.original_input.split())[:72]
+            title = raw_title or (
+                f"{fallback_title}..." if len(record.original_input.strip()) > 72 else fallback_title
+            )
+            prompt_preview = " ".join(record.original_input.split())[:140]
+
+            completed_imgs = [i for i in record.images if i.status == "completed"]
+            failed_imgs = [i for i in record.images if i.status == "failed"]
+            first_completed = next(
+                (i for i in sorted(completed_imgs, key=lambda x: x.slide_number) if i.final_image_path),
+                None,
+            )
+            thumb_url = self._build_slide_urls(first_completed)[0] if first_completed else None
+
+            items.append(
+                ProjectSummaryItem(
+                    generation_id=record.id,
+                    title=title,
+                    prompt_preview=prompt_preview,
+                    content_type=record.content_type,
+                    status=record.status,  # type: ignore[arg-type]
+                    current_stage=record.current_stage,
+                    requested_images=record.image_count,
+                    completed_images=len(completed_imgs),
+                    failed_images=len(failed_imgs),
+                    thumbnail_url=thumb_url,
+                    created_at=record.created_at,
+                    updated_at=record.updated_at,
+                )
+            )
+
+        return ProjectListResponse(items=items, total=total)
+
+    async def delete_project(self, generation_id: str) -> DeleteGenerationResponse:
+        record = await self.repo.get_generation(generation_id)
+        if not record:
+            raise NotFoundAppError(f"Generation '{generation_id}' was not found.")
+        if record.status in ("queued", "processing") or self.job_manager.is_running(generation_id):
+            raise ConflictAppError("Cannot delete a project while generation is still active.")
+
+        await self.storage.delete_generation_assets(generation_id)
+        deleted = await self.repo.delete_generation(generation_id)
+        return DeleteGenerationResponse(generation_id=generation_id, deleted=deleted)
 
     async def get_image_bytes(self, image_id: str) -> tuple[bytes, int]:
         img_record = await self.repo.get_image_by_id(image_id)

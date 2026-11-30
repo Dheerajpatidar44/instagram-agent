@@ -61,7 +61,7 @@ Planning Guidelines:
    - **User-Driven Text on Image (`render_text_in_image`)**:
      - If the user wants a pure photo/visual/product shot (or asks for no text), set `render_text_in_image=false` and instruct the image generator to create pure visual artwork with no text.
      - If the user's brief calls for headlines, copy, quotes, news, offers, or carousel slides, set `render_text_in_image=true` and describe in `image_prompt` how the exact planned copy should be integrated naturally and legibly into the artwork's typography, hierarchy, lighting, and graphic styling.
-     - Never inject unrequested template labels like `"HOOK"`, `"INSIGHT"`, `"01 / 05"`, or `"Save & Share"` unless the user asked for them.
+     - Never inject unrequested CTAs, badges, or fake publication tags (such as `"Swipe up for full report"`, `"Swipe up"`, `"Link in bio"`, `"Learn more"`, `"Save & Share"`, `"HOOK"`, `"INSIGHT"`, `"01 / 05"`, or invented header tags like `"TECH RADAR"`). Only render a CTA, brand tag, or slide number if the user explicitly provided or asked for it.
    - Keep multi-slide sets visually consistent in style while varying composition and scenes across slides.
    - Set `aspect_ratio="{aspect_ratio}"` and include only relevant `use_reference_ids` per slide.
 
@@ -104,7 +104,7 @@ Slides:
 Rules:
 - Produce EXACTLY {content_plan.total_slides} `visual_plans` numbered 1..{content_plan.total_slides} with `aspect_ratio="{aspect_ratio}"`.
 - Write natural, unified, full-frame prompts tailored to the user's request—never split the image into a plain text block and a separate bottom graphic.
-- Set `render_text_in_image=true` when the user brief expects typography on the image and integrate that exact copy naturally into the design; otherwise keep it pure visual artwork with no text. Never add unrequested labels like "HOOK" or "01/05".
+- Set `render_text_in_image=true` when the user brief expects typography on the image and integrate that exact copy naturally into the design; otherwise keep it pure visual artwork with no text. Never invent unrequested CTAs (`"Swipe up"`, `"Link in bio"`, `"Learn more"`), fake category badges, or labels like `"HOOK"` or `"01/05"`.
 
 Output Format:
 Return strictly valid JSON conforming to the `DesignAndVisualPlanBundle` schema."""

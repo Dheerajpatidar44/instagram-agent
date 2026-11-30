@@ -121,3 +121,28 @@ export interface LocalReferenceFile {
   file: File;
   previewUrl: string;
 }
+
+export interface ProjectSummaryItem {
+  generation_id: string;
+  title: string;
+  prompt_preview: string;
+  content_type: ContentType;
+  status: GenerationStatus;
+  current_stage: string;
+  requested_images: number;
+  completed_images: number;
+  failed_images: number;
+  thumbnail_url: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProjectListResponse {
+  items: ProjectSummaryItem[];
+  total: number;
+}
+
+export interface DeleteGenerationResponse {
+  generation_id: string;
+  deleted: boolean;
+}

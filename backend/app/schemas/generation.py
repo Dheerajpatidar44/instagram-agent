@@ -95,3 +95,28 @@ class RegenerateSlideResponse(BaseModel):
     slide_number: int
     status: str
     message: str
+
+
+class ProjectSummaryItem(BaseModel):
+    generation_id: str
+    title: str
+    prompt_preview: str
+    content_type: str
+    status: GenerationStatus
+    current_stage: str
+    requested_images: int
+    completed_images: int
+    failed_images: int
+    thumbnail_url: Optional[str] = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class ProjectListResponse(BaseModel):
+    items: list[ProjectSummaryItem]
+    total: int
+
+
+class DeleteGenerationResponse(BaseModel):
+    generation_id: str
+    deleted: bool
