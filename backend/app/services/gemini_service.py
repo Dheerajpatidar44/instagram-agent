@@ -1,0 +1,354 @@
+"""Google Gemini SDK adapter for structured multimodal text planning and quality review."""
+
+import asyncio
+import io
+import json
+from pathlib import Path
+from typing import Any, Type, TypeVar
+
+from google import genai
+from google.genai import types
+from PIL import Image
+from pydantic import BaseModel
+
+from app.config import Settings, get_settings
+from app.services.genai_client import create_genai_client
+from app.schemas.content_plan import (
+    ContentAnalysisAndPlan,
+    ContentPlan,
+    ContentUnderstanding,
+    SlidePlan,
+)
+from app.schemas.design_system import ColorPalette, DesignSystem
+from app.schemas.quality import QualityReview, SlideReview
+from app.schemas.visual_plan import (
+    DesignAndVisualPlanBundle,
+    ReferenceMetadata,
+    SlideVisualPlan,
+    UnifiedPlanBundle,
+)
+from app.utils.errors import (
+    AIAPIError,
+    ConfigurationAppError,
+    ErrorCategory,
+    classify_genai_error,
+)
+from app.utils.logging import get_logger
+
+logger = get_logger(__name__)
+T = TypeVar("T", bound=BaseModel)
+
+
+class GeminiService:
+    """Service wrapping Google Gen AI SDK for structured planning and multimodal review."""
+
+    def __init__(self, settings: Settings | None = None) -> None:
+        self.settings = settings or get_settings()
+        self._client: genai.Client | None = None
+
+    def _get_client(self) -> genai.Client:
+        if self._client is None:
+            self._client = create_genai_client(self.settings)
+        return self._client
+
+    async def generate_structured(
+        self,
+        *,
+        prompt: str,
+        response_schema: Type[T],
+        model: str | None = None,
+        image_paths: list[Path] | None = None,
+        image_bytes_list: list[bytes] | None = None,
+        temperature: float = 0.3,
+    ) -> T:
+        """Call Gemini asynchronously and return a validated Pydantic model instance."""
+        target_model = (model or self.settings.text_model).strip()
+        if not target_model:
+            raise ConfigurationAppError(
+                "No Gemini text model configured.",
+                user_message="TEXT_MODEL is empty in backend configuration.",
+                category=ErrorCategory.INVALID_MODEL,
+            )
+
+        if self.settings.dev_mock_mode:
+            return self._mock_structured_response(
+                prompt=prompt,
+                response_schema=response_schema,
+                image_paths=image_paths,
+            )
+
+        client = self._get_client()
+        contents: list[Any] = []
+        opened_images: list[Image.Image] = []
+        try:
+            if image_bytes_list:
+                for raw in image_bytes_list:
+                    img = Image.open(io.BytesIO(raw))
+                    img.load()
+                    opened_images.append(img)
+                    contents.append(img)
+            elif image_paths:
+                for path in image_paths:
+                    img = Image.open(path)
+                    img.load()
+                    opened_images.append(img)
+                    contents.append(img)
+            contents.append(prompt)
+
+            config = types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=response_schema,
+                temperature=temperature,
+            )
+
+            max_retries = self.settings.max_api_retries
+            last_error: AIAPIError | None = None
+
+            for attempt in range(max_retries + 1):
+                try:
+                    response = await client.aio.models.generate_content(
+                        model=target_model,
+                        contents=contents,
+                        config=config,
+                    )
+                    parsed = getattr(response, "parsed", None)
+                    if isinstance(parsed, response_schema):
+                        return parsed
+
+                    raw_text = getattr(response, "text", None)
+                    if raw_text:
+                        data = json.loads(raw_text)
+                        return response_schema.model_validate(data)
+
+                    # Check for safety blocks in candidates
+                    candidates = getattr(response, "candidates", None) or []
+                    if candidates:
+                        finish_reason = str(getattr(candidates[0], "finish_reason", ""))
+                        if "SAFETY" in finish_reason.upper() or "BLOCK" in finish_reason.upper():
+                            raise AIAPIError(
+                                f"Blocked by Gemini safety filter: {finish_reason}",
+                                user_message="Request blocked by AI safety filters.",
+                                category=ErrorCategory.SAFETY_REJECTION,
+                                retryable=False,
+                                status_code=422,
+                            )
+
+                    raise AIAPIError(
+                        "Empty or unparseable structured response from Gemini.",
+                        user_message="AI returned an invalid structured response.",
+                        category=ErrorCategory.INVALID_RESPONSE,
+                        retryable=True,
+                    )
+                except Exception as exc:
+                    classified = classify_genai_error(exc, model_name=target_model)
+                    last_error = classified
+                    logger.warning(
+                        "Gemini structured call failed (model=%s, attempt=%d/%d, category=%s): %s",
+                        target_model,
+                        attempt + 1,
+                        max_retries + 1,
+                        classified.category.value,
+                        classified.message,
+                    )
+                    if not classified.retryable or attempt >= max_retries:
+                        raise classified from exc
+                    await asyncio.sleep(1.5 * (2**attempt))
+
+            assert last_error is not None
+            raise last_error
+        finally:
+            for img in opened_images:
+                img.close()
+
+    def _mock_structured_response(
+        self,
+        *,
+        prompt: str,
+        response_schema: Type[T],
+        image_paths: list[Path] | None = None,
+    ) -> T:
+        """Deterministic mock outputs used ONLY when DEV_MOCK_MODE=true."""
+        import re
+
+        if response_schema is UnifiedPlanBundle:
+            content_bundle = self._mock_structured_response(
+                prompt=prompt,
+                response_schema=ContentAnalysisAndPlan,
+                image_paths=image_paths,
+            )
+            count_match = re.search(r"Exact Required Slide Count:\s*(\d+)", prompt)
+            count = int(count_match.group(1)) if count_match else content_bundle.content_plan.total_slides
+            design_prompt = prompt.replace(
+                f"Exact Required Slide Count: {count}",
+                f"ALL {count} slides",
+            )
+            design_bundle = self._mock_structured_response(
+                prompt=design_prompt,
+                response_schema=DesignAndVisualPlanBundle,
+                image_paths=image_paths,
+            )
+            return UnifiedPlanBundle(
+                understanding=content_bundle.understanding,
+                content_plan=content_bundle.content_plan,
+                design_system=design_bundle.design_system,
+                references=design_bundle.references,
+                visual_plans=design_bundle.visual_plans,
+            )  # type: ignore[return-value]
+
+        if response_schema is ContentAnalysisAndPlan:
+            count_match = re.search(r"Exact Required Slide Count:\s*(\d+)", prompt)
+            count = int(count_match.group(1)) if count_match else 3
+            type_match = re.search(r"Target Format:\s*(carousel|story)", prompt)
+            ctype = type_match.group(1) if type_match else "carousel"
+            roles = ["Hook", "Insight", "Framework", "Example", "Solution", "CTA"]
+            slides = []
+            for i in range(1, count + 1):
+                role = "Hook" if i == 1 else ("CTA" if i == count else roles[i % len(roles)])
+                slides.append(
+                    SlidePlan(
+                        slide_number=i,
+                        slide_role=role,
+                        headline=(
+                            "Design Clarity Drives Conversion"
+                            if i == 1
+                            else (f"Key Principle #{i - 1}" if i < count else "Save & Build Yours")
+                        ),
+                        supporting_text=(
+                            "Structured visual hierarchy helps audiences absorb your core idea in seconds."
+                            if i < count
+                            else "Apply this system across your next campaign for instant consistency."
+                        ),
+                        key_message=f"Core takeaway for slide {i}",
+                        cta="Swipe Next" if i == 1 else ("Follow for More" if i == count else None),
+                        content_notes="DEV_MOCK_MODE output",
+                        visual_direction=f"Minimal editorial studio scene illustrating point {i}.",
+                    )
+                )
+            return ContentAnalysisAndPlan(
+                understanding=ContentUnderstanding(
+                    mode="creative",
+                    topic="Instagram Creative Studio Mock Topic",
+                    content_intent="educate",
+                    target_audience="Creators and founders",
+                    language="English",
+                    tone="Editorial and modern",
+                    content_category="design",
+                    main_message="Consistent creative systems elevate brand storytelling.",
+                    desired_outcome="Save and share the carousel",
+                    cta="Follow for more",
+                    has_explicit_slides=False,
+                ),
+                content_plan=ContentPlan(
+                    title="Mock Editorial Series",
+                    content_type=ctype,  # type: ignore[arg-type]
+                    language="English",
+                    topic="Creative Direction",
+                    audience="Creators and founders",
+                    tone="Editorial and modern",
+                    objective="Educate and engage",
+                    total_slides=count,
+                    content_summary="Mock structured carousel/story plan generated in DEV_MOCK_MODE.",
+                    brand_name="@studio.preview",
+                    slides=slides,
+                ),
+            )  # type: ignore[return-value]
+
+        if response_schema is DesignAndVisualPlanBundle:
+            count_match = re.search(r"ALL\s+(\d+)\s+slides", prompt)
+            count = int(count_match.group(1)) if count_match else 3
+            ratio_match = re.search(r"aspect ratio\s+(4:5|9:16)", prompt)
+            aspect = ratio_match.group(1) if ratio_match else "4:5"
+            layouts = ["hero", "split", "centered_visual", "editorial", "comparison", "cta"]
+            safe_areas = ["bottom", "top", "bottom", "top", "top", "center"]
+            ref_ids = re.findall(r"reference_id='([^']+)'", prompt)
+            ref_names = re.findall(r"filename='([^']+)'", prompt)
+            refs = [
+                ReferenceMetadata(
+                    reference_id=rid,
+                    filename=ref_names[idx] if idx < len(ref_names) else f"ref_{idx + 1}.png",
+                    inferred_role="style",
+                    description="Mock reference visual style and palette guide.",
+                    preservation_instructions="Preserve key visual motif and palette harmony.",
+                    apply_to_slides=list(range(1, count + 1)),
+                )
+                for idx, rid in enumerate(ref_ids)
+            ]
+            plans = [
+                SlideVisualPlan(
+                    slide_number=i,
+                    visual_concept=f"Editorial visual concept {i}",
+                    subject=f"Minimalist architectural sculptural form #{i}",
+                    environment="Clean studio backdrop with soft atmospheric depth",
+                    composition=f"Balanced {layouts[(i - 1) % len(layouts)]} framing",
+                    camera_view="Medium editorial shot",
+                    lighting="Soft diffused studio key light with subtle warm rim",
+                    background="Warm slate gradient with uncluttered negative space",
+                    color_palette="Deep charcoal, warm ivory, burnt amber accent",
+                    typography_direction="Bold sans headline with clean supporting copy",
+                    text_safe_area=safe_areas[(i - 1) % len(safe_areas)],  # type: ignore[arg-type]
+                    image_prompt=(
+                        f"Editorial studio artwork for slide {i}, minimalist architectural sculpture, "
+                        "clean negative space, soft diffused lighting, no text, no letters, no words."
+                    ),
+                    negative_prompt="text, letters, watermark, clutter, low quality",
+                    layout_type=layouts[(i - 1) % len(layouts)],  # type: ignore[arg-type]
+                    aspect_ratio=aspect,
+                    reference_instructions="Follow overall style harmony." if refs else "",
+                    use_reference_ids=ref_ids if i == 1 else [],
+                )
+                for i in range(1, count + 1)
+            ]
+            return DesignAndVisualPlanBundle(
+                design_system=DesignSystem(
+                    design_theme="Warm Editorial Studio (DEV MOCK)",
+                    design_description="Clean studio minimalism with warm neutrals and amber accents.",
+                    color_palette=ColorPalette(
+                        primary="#18181B",
+                        secondary="#27272A",
+                        accent="#D97706",
+                        background="#111113",
+                        surface="#1C1C21",
+                        text_primary="#FAFAFA",
+                        text_secondary="#D4D4D8",
+                    ),
+                    background_style="Deep matte charcoal studio surface",
+                    typography_style="Bold modern geometric sans-serif",
+                    visual_art_style="Minimalist studio still-life photography",
+                    lighting_style="Soft diffused directional studio lighting",
+                    composition_rules="Reserve clear negative space for programmatic typography",
+                    spacing_rules="Generous outer margins and clean visual hierarchy",
+                    branding_rules="Subtle top-right slide counter and bottom brand signature",
+                    visual_consistency_rules="Consistent color grading and lighting across slides",
+                    text_rendering_rules="High-contrast ivory text over dark gradient scrim",
+                    negative_visual_rules="No baked-in AI text, no watermarks, no stock clichés",
+                ),
+                references=refs,
+                visual_plans=plans,
+            )  # type: ignore[return-value]
+
+        if response_schema is QualityReview:
+            nums_match = re.search(r"slide order:\s*\[([^\]]+)\]", prompt)
+            nums = (
+                [int(x.strip()) for x in nums_match.group(1).split(",") if x.strip().isdigit()]
+                if nums_match
+                else [1]
+            )
+            return QualityReview(
+                overall_status="pass",
+                overall_score=8.8,
+                summary="Mock quality review passed (DEV_MOCK_MODE).",
+                issues=[],
+                slides=[
+                    SlideReview(
+                        slide_number=n,
+                        status="pass",
+                        score=8.8,
+                        issues=[],
+                        severity="low",
+                        correction_action="none",
+                    )
+                    for n in nums
+                ],
+            )  # type: ignore[return-value]
+
+        raise ConfigurationAppError(f"Unsupported mock schema: {response_schema.__name__}")

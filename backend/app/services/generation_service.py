@@ -1,0 +1,300 @@
+"""Application-layer service coordinating generation lifecycle, results, ZIPs, and regeneration."""
+
+import json
+from typing import Iterable
+
+from fastapi import UploadFile
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import Settings, get_settings
+from app.database.repository import GenerationRepository
+from app.schemas.generation import (
+    CreateGenerationResponse,
+    GenerationResultsResponse,
+    GenerationStatusResponse,
+    RegenerateSlideResponse,
+    SlideResultItem,
+)
+from app.schemas.quality import QualityReview
+from app.schemas.request import ContentType, NormalizedGenerationRequest
+from app.services.reference_service import ReferenceService
+from app.services.storage_service import StorageService
+from app.utils.errors import ConflictAppError, NotFoundAppError, ValidationAppError
+from app.utils.file_utils import generate_prefixed_id
+from app.workers.generation_worker import (
+    run_generation_workflow,
+    run_single_slide_regeneration,
+)
+from app.workers.job_manager import JobManager, get_job_manager
+
+
+class GenerationService:
+    """High-level service used by FastAPI endpoints."""
+
+    def __init__(
+        self,
+        session: AsyncSession,
+        *,
+        settings: Settings | None = None,
+        storage: StorageService | None = None,
+        job_manager: JobManager | None = None,
+    ) -> None:
+        self.session = session
+        self.repo = GenerationRepository(session)
+        self.settings = settings or get_settings()
+        self.storage = storage or StorageService(self.settings)
+        self.reference_service = ReferenceService(self.storage, self.settings)
+        self.job_manager = job_manager or get_job_manager()
+
+    def validate_request_inputs(
+        self,
+        *,
+        content: str,
+        content_type: str,
+        image_count: int,
+    ) -> ContentType:
+        cleaned_content = (content or "").strip()
+        if len(cleaned_content) < 3:
+            raise ValidationAppError("Please enter at least 3 characters describing what to create.")
+        if len(cleaned_content) > self.settings.max_content_length:
+            raise ValidationAppError(
+                f"Content exceeds maximum length of {self.settings.max_content_length} characters."
+            )
+
+        normalized_type = (content_type or "").strip().lower()
+        if normalized_type not in ("carousel", "story"):
+            raise ValidationAppError("Content format must be either 'carousel' or 'story'.")
+
+        min_count = 2 if normalized_type == "carousel" else 1
+        max_count = 10
+        if image_count < min_count or image_count > max_count:
+            raise ValidationAppError(
+                f"Number of images for {normalized_type} must be between {min_count} and {max_count}."
+            )
+        return normalized_type  # type: ignore[return-value]
+
+    async def create_generation(
+        self,
+        *,
+        content: str,
+        content_type: str,
+        image_count: int,
+        reference_files: Iterable[UploadFile] | None = None,
+    ) -> CreateGenerationResponse:
+        validated_type = self.validate_request_inputs(
+            content=content,
+            content_type=content_type,
+            image_count=image_count,
+        )
+        self.storage.ensure_ready()
+
+        generation_id = generate_prefixed_id("gen")
+        uploaded_refs = await self.reference_service.process_uploads(
+            generation_id, reference_files
+        )
+
+        await self.repo.create_generation(
+            generation_id=generation_id,
+            original_input=content.strip(),
+            content_type=validated_type,
+            image_count=image_count,
+        )
+        for ref in uploaded_refs:
+            await self.repo.add_reference_record(
+                reference_id=ref.reference_id,
+                generation_id=generation_id,
+                filename=ref.original_filename,
+                file_path=ref.file_path,
+            )
+
+        w, h = self.settings.get_dimensions(validated_type)
+        normalized = NormalizedGenerationRequest(
+            generation_id=generation_id,
+            original_input=content.strip(),
+            content_type=validated_type,
+            requested_image_count=image_count,
+            target_width=w,
+            target_height=h,
+            aspect_ratio=self.settings.get_aspect_ratio(validated_type),
+            reference_files=uploaded_refs,
+        )
+
+        self.job_manager.enqueue(generation_id, run_generation_workflow(normalized))
+        return CreateGenerationResponse(generation_id=generation_id, status="queued")
+
+    async def get_status(self, generation_id: str) -> GenerationStatusResponse:
+        record = await self.repo.get_generation(generation_id)
+        if not record:
+            raise NotFoundAppError(f"Generation '{generation_id}' was not found.")
+
+        completed = sum(1 for img in record.images if img.status == "completed")
+        failed = sum(1 for img in record.images if img.status == "failed")
+        pending = max(0, record.image_count - completed - failed)
+        errors = [e.strip() for e in (record.error or "").split(";") if e.strip()]
+
+        return GenerationStatusResponse(
+            generation_id=record.id,
+            status=record.status,  # type: ignore[arg-type]
+            current_stage=record.current_stage,
+            progress=record.progress,
+            content_type=record.content_type,
+            requested_images=record.image_count,
+            completed_images=completed,
+            pending_images=pending,
+            failed_images=failed,
+            errors=errors,
+            created_at=record.created_at,
+            updated_at=record.updated_at,
+        )
+
+    async def get_results(self, generation_id: str) -> GenerationResultsResponse:
+        record = await self.repo.get_generation(generation_id)
+        if not record:
+            raise NotFoundAppError(f"Generation '{generation_id}' was not found.")
+
+        plans_blob = json.loads(record.plans_json) if record.plans_json else {}
+        content_plan = plans_blob.get("content_plan")
+        design_system = plans_blob.get("design_system")
+        visual_plans = plans_blob.get("visual_plans") or []
+        qc_raw = json.loads(record.qc_json) if record.qc_json else None
+        quality_results = QualityReview.model_validate(qc_raw) if qc_raw else None
+
+        slides_by_num = {
+            s["slide_number"]: s for s in (content_plan or {}).get("slides", [])
+        }
+        visual_by_num = {v["slide_number"]: v for v in visual_plans}
+
+        items: list[SlideResultItem] = []
+        image_statuses: dict[int, str] = {}
+        completed_count = 0
+        failed_count = 0
+
+        for img in sorted(record.images, key=lambda x: x.slide_number):
+            image_statuses[img.slide_number] = img.status
+            if img.status == "completed":
+                completed_count += 1
+            elif img.status == "failed":
+                failed_count += 1
+
+            qc_data = json.loads(img.qc_result) if img.qc_result else None
+            stored_uri = img.final_image_path or ""
+            has_final = bool(stored_uri)
+            cache_ver = int(img.updated_at.timestamp()) if img.updated_at else 1
+
+            if has_final and (stored_uri.startswith("https://") or stored_uri.startswith("http://")):
+                sep = "&" if "?" in stored_uri else "?"
+                image_url = f"{stored_uri}{sep}v={cache_ver}"
+            elif has_final:
+                image_url = f"/api/images/{img.id}?v={cache_ver}"
+            else:
+                image_url = None
+
+            download_url = f"/api/images/{img.id}?download=true&v={cache_ver}" if has_final else None
+
+            slide_meta = slides_by_num.get(img.slide_number, {})
+            visual_meta = visual_by_num.get(img.slide_number, {})
+
+            items.append(
+                SlideResultItem(
+                    image_id=img.id,
+                    slide_number=img.slide_number,
+                    status=img.status,  # type: ignore[arg-type]
+                    image_url=image_url,
+                    download_url=download_url,
+                    quality_status=(qc_data or {}).get("status"),
+                    quality_score=(qc_data or {}).get("score"),
+                    quality_issues=(qc_data or {}).get("issues") or [],
+                    headline=slide_meta.get("headline"),
+                    supporting_text=slide_meta.get("supporting_text"),
+                    layout_type=visual_meta.get("layout_type"),
+                    error=img.error,
+                )
+            )
+
+        errors = [e.strip() for e in (record.error or "").split(";") if e.strip()]
+        download_all_url = (
+            f"/api/generations/{generation_id}/download" if completed_count > 0 else None
+        )
+
+        return GenerationResultsResponse(
+            generation_id=record.id,
+            status=record.status,  # type: ignore[arg-type]
+            current_stage=record.current_stage,
+            content_type=record.content_type,
+            requested_images=record.image_count,
+            completed_images=completed_count,
+            failed_images=failed_count,
+            images=items,
+            image_statuses=image_statuses,
+            quality_results=quality_results,
+            content_plan=content_plan,
+            design_system=design_system,
+            errors=errors,
+            download_all_url=download_all_url,
+        )
+
+    async def regenerate_slide(
+        self,
+        *,
+        generation_id: str,
+        slide_number: int,
+        correction_instructions: str | None = None,
+    ) -> RegenerateSlideResponse:
+        record = await self.repo.get_generation(generation_id)
+        if not record:
+            raise NotFoundAppError(f"Generation '{generation_id}' was not found.")
+
+        if record.status in ("queued", "processing"):
+            raise ConflictAppError(
+                "Wait for the active generation workflow to finish before regenerating a single slide."
+            )
+
+        target_img = next((i for i in record.images if i.slide_number == slide_number), None)
+        if not target_img:
+            raise NotFoundAppError(
+                f"Slide {slide_number} does not exist in generation '{generation_id}'."
+            )
+
+        job_key = f"{generation_id}_slide_{slide_number}"
+        if self.job_manager.is_running(job_key):
+            raise ConflictAppError(f"Slide {slide_number} is already regenerating.")
+
+        await self.repo.update_slide_image(
+            generation_id, slide_number, status="generating", clear_error=True
+        )
+        self.job_manager.enqueue(
+            job_key,
+            run_single_slide_regeneration(
+                generation_id=generation_id,
+                slide_number=slide_number,
+                correction_instructions=correction_instructions,
+                settings=self.settings,
+            ),
+        )
+        return RegenerateSlideResponse(
+            generation_id=generation_id,
+            slide_number=slide_number,
+            status="generating",
+            message=f"Regenerating slide {slide_number}.",
+        )
+
+    async def create_zip_download(self, generation_id: str) -> bytes:
+        record = await self.repo.get_generation(generation_id)
+        if not record:
+            raise NotFoundAppError(f"Generation '{generation_id}' was not found.")
+
+        completed_entries: list[tuple[int, str]] = []
+        for img in record.images:
+            if img.status == "completed" and img.final_image_path:
+                completed_entries.append((img.slide_number, img.final_image_path))
+
+        return await self.storage.create_zip_bytes(completed_entries)
+
+    async def get_image_bytes(self, image_id: str) -> tuple[bytes, int]:
+        img_record = await self.repo.get_image_by_id(image_id)
+        if not img_record:
+            raise NotFoundAppError(f"Image '{image_id}' not found.")
+        if not img_record.final_image_path:
+            raise NotFoundAppError("Image has not finished processing yet.")
+        data = await self.storage.fetch_image_bytes(img_record.final_image_path)
+        return data, img_record.slide_number

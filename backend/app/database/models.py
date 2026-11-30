@@ -1,0 +1,96 @@
+"""SQLAlchemy ORM models for generations, generated images, and reference uploads."""
+
+from datetime import datetime, timezone
+
+from sqlalchemy import DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class GenerationRecord(Base):
+    """Represents a single Instagram Carousel or Story generation job."""
+
+    __tablename__ = "generations"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    original_input: Mapped[str] = mapped_column(Text, nullable=False)
+    content_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    image_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="queued", nullable=False)
+    current_stage: Mapped[str] = mapped_column(
+        String(64), default="Preparing content", nullable=False
+    )
+    progress: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    plans_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    qc_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+
+    images: Mapped[list["GenerationImageRecord"]] = relationship(
+        back_populates="generation",
+        cascade="all, delete-orphan",
+        order_by="GenerationImageRecord.slide_number",
+    )
+    references: Mapped[list["ReferenceRecord"]] = relationship(
+        back_populates="generation",
+        cascade="all, delete-orphan",
+    )
+
+
+class GenerationImageRecord(Base):
+    """Represents one slide/frame within a generation job."""
+
+    __tablename__ = "generation_images"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    generation_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("generations.id", ondelete="CASCADE"), index=True
+    )
+    slide_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
+    prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    original_generated_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    final_image_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    qc_result: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+
+    generation: Mapped["GenerationRecord"] = relationship(back_populates="images")
+
+
+class ReferenceRecord(Base):
+    """Represents an uploaded reference image associated with a generation."""
+
+    __tablename__ = "references"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    generation_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("generations.id", ondelete="CASCADE"), index=True
+    )
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    file_path: Mapped[str] = mapped_column(Text, nullable=False)
+    role: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    preservation_instructions: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+
+    generation: Mapped["GenerationRecord"] = relationship(back_populates="references")
