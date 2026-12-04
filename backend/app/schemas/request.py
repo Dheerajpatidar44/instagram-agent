@@ -4,7 +4,10 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
+from app.schemas.news import NewsSourceSnapshot
+
 ContentType = Literal["carousel", "story"]
+TriggerSource = Literal["web", "telegram", "scheduler", "api"]
 
 
 class UploadedReferenceInput(BaseModel):
@@ -29,6 +32,10 @@ class NormalizedGenerationRequest(BaseModel):
     target_height: int
     aspect_ratio: str
     reference_files: list[UploadedReferenceInput] = Field(default_factory=list)
+    trigger_source: TriggerSource = "web"
+    telegram_chat_id: Optional[str] = None
+    news_item_id: Optional[str] = None
+    news_meta: Optional[NewsSourceSnapshot] = None
 
 
 class RegenerateSlideRequest(BaseModel):

@@ -64,6 +64,26 @@ async def init_db() -> None:
         if "additional_instructions" in existing_cols:
             await conn.execute(text("ALTER TABLE generations DROP COLUMN additional_instructions"))
 
+        generation_migrations = {
+            "news_item_id": "TEXT",
+            "news_meta_json": "TEXT",
+            "trigger_source": "TEXT NOT NULL DEFAULT 'web'",
+            "telegram_chat_id": "TEXT",
+            "telegram_review_message_id": "INTEGER",
+            "approval_status": "TEXT NOT NULL DEFAULT 'none'",
+            "ig_caption": "TEXT",
+            "ig_publish_status": "TEXT NOT NULL DEFAULT 'not_published'",
+            "ig_container_id": "TEXT",
+            "ig_media_id": "TEXT",
+            "ig_error": "TEXT",
+            "ig_published_at": "DATETIME",
+        }
+        for col_name, col_ddl in generation_migrations.items():
+            if col_name not in existing_cols:
+                await conn.execute(
+                    text(f"ALTER TABLE generations ADD COLUMN {col_name} {col_ddl}")
+                )
+
 
 async def get_db_session() -> AsyncGenerator[AsyncSession, None]:
     """FastAPI dependency yielding an async database session."""

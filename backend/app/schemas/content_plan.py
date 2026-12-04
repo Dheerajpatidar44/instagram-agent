@@ -97,6 +97,14 @@ class ContentPlan(BaseModel):
         default=None,
         description="Brand handle or name if mentioned in the user input or instructions.",
     )
+    instagram_caption: Optional[str] = Field(
+        default=None,
+        description="Engaging, strictly factual Instagram post caption (especially for Carousel posts).",
+    )
+    hashtags: list[str] = Field(
+        default_factory=list,
+        description="5 to 8 relevant topic hashtags without extra prose.",
+    )
     slides: list[SlidePlan]
 
 

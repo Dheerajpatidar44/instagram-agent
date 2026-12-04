@@ -68,6 +68,21 @@ class Settings(BaseSettings):
     story_width: int = Field(default=1080, ge=256, alias="STORY_WIDTH")
     story_height: int = Field(default=1920, ge=256, alias="STORY_HEIGHT")
 
+    # Instagram Story Brand Logo Overlay (Story Only)
+    story_brand_logo_enabled: bool = Field(
+        default=True, alias="STORY_BRAND_LOGO_ENABLED"
+    )
+    story_brand_logo_path: str = Field(
+        default="app/assets/brands/iota_academy_logo.png",
+        alias="STORY_BRAND_LOGO_PATH",
+    )
+    story_brand_logo_width_ratio: float = Field(
+        default=0.50, ge=0.15, le=0.90, alias="STORY_BRAND_LOGO_WIDTH_RATIO"
+    )
+    story_brand_logo_bottom_margin_px: int = Field(
+        default=130, ge=20, le=500, alias="STORY_BRAND_LOGO_BOTTOM_MARGIN_PX"
+    )
+
     # Database & Media Storage (Cloudinary)
     database_url: str = Field(
         default="sqlite+aiosqlite:///./instagram_agent.db", alias="DATABASE_URL"
@@ -87,6 +102,48 @@ class Settings(BaseSettings):
     )
     host: str = Field(default="0.0.0.0", alias="HOST")
     port: int = Field(default=8000, alias="PORT")
+
+    # Verified Daily News Research Settings
+    news_freshness_hours: int = Field(
+        default=48, ge=1, le=168, alias="NEWS_FRESHNESS_HOURS"
+    )
+    news_dedup_days: int = Field(default=7, ge=1, le=60, alias="NEWS_DEDUP_DAYS")
+    news_fetch_timeout_seconds: float = Field(
+        default=12.0, ge=2.0, le=60.0, alias="NEWS_FETCH_TIMEOUT_SECONDS"
+    )
+    news_digest_count: int = Field(default=5, ge=1, le=10, alias="NEWS_DIGEST_COUNT")
+    default_carousel_slide_count: int = Field(
+        default=4, ge=2, le=10, alias="DEFAULT_CAROUSEL_SLIDE_COUNT"
+    )
+
+    # Daily News Scheduler Settings (IST)
+    daily_news_scheduler_enabled: bool = Field(
+        default=False, alias="DAILY_NEWS_SCHEDULER_ENABLED"
+    )
+    daily_news_time_ist: str = Field(
+        default="09:00", alias="DAILY_NEWS_TIME_IST"
+    )
+
+    # Telegram Interactive Bot Settings
+    telegram_enabled: bool = Field(default=False, alias="TELEGRAM_ENABLED")
+    telegram_bot_token: str = Field(default="", alias="TELEGRAM_BOT_TOKEN")
+    telegram_allowed_chat_id: str = Field(
+        default="", alias="TELEGRAM_ALLOWED_CHAT_ID"
+    )
+    telegram_poll_timeout_seconds: int = Field(
+        default=25, ge=5, le=50, alias="TELEGRAM_POLL_TIMEOUT_SECONDS"
+    )
+
+    # Meta / Instagram Graph API Publishing Settings
+    instagram_enabled: bool = Field(default=False, alias="INSTAGRAM_ENABLED")
+    instagram_ig_user_id: str = Field(default="", alias="INSTAGRAM_IG_USER_ID")
+    instagram_access_token: str = Field(default="", alias="INSTAGRAM_ACCESS_TOKEN")
+    instagram_graph_api_version: str = Field(
+        default="v22.0", alias="INSTAGRAM_GRAPH_API_VERSION"
+    )
+    instagram_container_poll_timeout_seconds: int = Field(
+        default=60, ge=10, le=300, alias="INSTAGRAM_CONTAINER_POLL_TIMEOUT_SECONDS"
+    )
 
     @property
     def storage_path(self) -> Path:
@@ -141,6 +198,45 @@ class Settings(BaseSettings):
             self.use_vertex_ai and bool(self.google_cloud_project.strip())
         )
 
+    @property
+    def has_telegram_config(self) -> bool:
+        token = (self.telegram_bot_token or "").strip()
+        chat_id = (self.telegram_allowed_chat_id or "").strip()
+        return (
+            bool(token)
+            and bool(chat_id)
+            and token != "YOUR_TELEGRAM_BOT_TOKEN"
+            and chat_id != "YOUR_TELEGRAM_CHAT_ID"
+        )
+
+    @property
+    def allowed_telegram_chat_ids(self) -> set[str]:
+        return {
+            part.strip()
+            for part in (self.telegram_allowed_chat_id or "").split(",")
+            if part.strip()
+        }
+
+    @property
+    def primary_telegram_chat_id(self) -> str:
+        ids = [
+            part.strip()
+            for part in (self.telegram_allowed_chat_id or "").split(",")
+            if part.strip()
+        ]
+        return ids[0] if ids else ""
+
+    @property
+    def has_instagram_config(self) -> bool:
+        uid = (self.instagram_ig_user_id or "").strip()
+        token = (self.instagram_access_token or "").strip()
+        return (
+            bool(uid)
+            and bool(token)
+            and uid != "YOUR_IG_USER_ID"
+            and token != "YOUR_IG_ACCESS_TOKEN"
+        )
+
     def get_dimensions(
         self, content_type: Literal["carousel", "story"]
     ) -> tuple[int, int]:
@@ -150,6 +246,20 @@ class Settings(BaseSettings):
 
     def get_aspect_ratio(self, content_type: Literal["carousel", "story"]) -> str:
         return "4:5" if content_type == "carousel" else "9:16"
+
+    def resolve_story_brand_logo_path(self) -> Path | None:
+        """Resolve the Story brand logo PNG path across repository working directories."""
+        raw = (self.story_brand_logo_path or "").strip()
+        if not raw:
+            return None
+        candidate = Path(raw)
+        if candidate.is_file():
+            return candidate
+        backend_root = Path(__file__).resolve().parent.parent
+        anchored = (backend_root / candidate).resolve()
+        if anchored.is_file():
+            return anchored
+        return None
 
 
 @lru_cache

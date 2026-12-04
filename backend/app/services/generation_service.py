@@ -18,6 +18,7 @@ from app.schemas.generation import (
     RegenerateSlideResponse,
     SlideResultItem,
 )
+from app.schemas.news import NewsSourceSnapshot
 from app.schemas.quality import QualityReview
 from app.schemas.request import ContentType, NormalizedGenerationRequest
 from app.services.reference_service import ReferenceService
@@ -125,6 +126,61 @@ class GenerationService:
         self.job_manager.enqueue(generation_id, run_generation_workflow(normalized))
         return CreateGenerationResponse(generation_id=generation_id, status="queued")
 
+    async def create_news_generation(
+        self,
+        *,
+        news_item_id: str,
+        news_snapshot: NewsSourceSnapshot,
+        content_type: ContentType,
+        image_count: int,
+        trigger_source: str = "telegram",
+        telegram_chat_id: str | None = None,
+    ) -> CreateGenerationResponse:
+        """Create and enqueue a Story or Carousel generation anchored to a verified news story."""
+        facts_text = "\n".join(f"- {f}" for f in news_snapshot.verified_facts)
+        content_brief = (
+            f"Create an editorial Instagram {content_type} about this verified tech news:\n"
+            f"Headline: {news_snapshot.title}\n"
+            f"Verified Facts:\n{facts_text}"
+        )
+        validated_type = self.validate_request_inputs(
+            content=content_brief,
+            content_type=content_type,
+            image_count=image_count,
+        )
+        self.storage.ensure_ready()
+
+        generation_id = generate_prefixed_id("gen")
+        await self.repo.create_generation(
+            generation_id=generation_id,
+            original_input=content_brief,
+            content_type=validated_type,
+            image_count=image_count,
+            news_item_id=news_item_id,
+            news_meta_json=news_snapshot.model_dump_json(),
+            trigger_source=trigger_source,
+            telegram_chat_id=telegram_chat_id,
+            approval_status="pending_review" if trigger_source == "telegram" else "none",
+        )
+
+        w, h = self.settings.get_dimensions(validated_type)
+        normalized = NormalizedGenerationRequest(
+            generation_id=generation_id,
+            original_input=content_brief,
+            content_type=validated_type,
+            requested_image_count=image_count,
+            target_width=w,
+            target_height=h,
+            aspect_ratio=self.settings.get_aspect_ratio(validated_type),
+            trigger_source=trigger_source,  # type: ignore[arg-type]
+            telegram_chat_id=telegram_chat_id,
+            news_item_id=news_item_id,
+            news_meta=news_snapshot,
+        )
+
+        self.job_manager.enqueue(generation_id, run_generation_workflow(normalized))
+        return CreateGenerationResponse(generation_id=generation_id, status="queued")
+
     async def get_status(self, generation_id: str) -> GenerationStatusResponse:
         record = await self.repo.get_generation(generation_id)
         if not record:
@@ -207,6 +263,12 @@ class GenerationService:
             f"/api/generations/{generation_id}/download" if completed_count > 0 else None
         )
 
+        news_source = (
+            NewsSourceSnapshot.model_validate_json(record.news_meta_json)
+            if record.news_meta_json
+            else None
+        )
+
         return GenerationResultsResponse(
             generation_id=record.id,
             status=record.status,  # type: ignore[arg-type]
@@ -220,6 +282,11 @@ class GenerationService:
             quality_results=quality_results,
             content_plan=content_plan,
             design_system=design_system,
+            news_source=news_source,
+            ig_caption=record.ig_caption,
+            approval_status=record.approval_status,
+            ig_publish_status=record.ig_publish_status,
+            ig_media_id=record.ig_media_id,
             errors=errors,
             download_all_url=download_all_url,
         )
@@ -345,6 +412,9 @@ class GenerationService:
                     completed_images=len(completed_imgs),
                     failed_images=len(failed_imgs),
                     thumbnail_url=thumb_url,
+                    approval_status=record.approval_status,
+                    ig_publish_status=record.ig_publish_status,
+                    ig_media_id=record.ig_media_id,
                     created_at=record.created_at,
                     updated_at=record.updated_at,
                 )

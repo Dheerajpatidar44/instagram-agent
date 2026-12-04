@@ -22,6 +22,9 @@ export interface HealthResponse {
   dev_mock_mode: boolean;
   api_key_configured: boolean;
   cloudinary_configured?: boolean;
+  telegram_configured?: boolean;
+  instagram_configured?: boolean;
+  daily_news_scheduler_enabled?: boolean;
   auth_mode?: string;
   text_model: string;
   image_model: string;
@@ -81,6 +84,18 @@ export interface SlideResultItem {
   error: string | null;
 }
 
+export interface NewsSourceSnapshot {
+  news_item_id?: string | null;
+  rank?: number | null;
+  category: "ai" | "it" | "tech" | "data";
+  title: string;
+  source_name: string;
+  source_url: string;
+  published_at: string;
+  verified_facts: string[];
+  why_relevant?: string;
+}
+
 export interface GenerationResultsResponse {
   generation_id: string;
   status: GenerationStatus;
@@ -107,6 +122,11 @@ export interface GenerationResultsResponse {
   } | null;
   errors: string[];
   download_all_url: string | null;
+  news_source?: NewsSourceSnapshot | null;
+  ig_caption?: string | null;
+  approval_status?: string | null;
+  ig_publish_status?: string | null;
+  ig_media_id?: string | null;
 }
 
 export interface RegenerateSlideResponse {
@@ -133,6 +153,9 @@ export interface ProjectSummaryItem {
   completed_images: number;
   failed_images: number;
   thumbnail_url: string | null;
+  approval_status?: string | null;
+  ig_publish_status?: string | null;
+  ig_media_id?: string | null;
   created_at: string;
   updated_at: string;
 }

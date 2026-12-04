@@ -43,6 +43,40 @@ export function ResultsGallery({
         />
       </div>
 
+      {results.news_source && (
+        <div className="rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-4 py-3 text-xs text-zinc-300">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <span className="font-semibold text-emerald-300">
+                Verified News Source ({results.news_source.category.toUpperCase()}):{" "}
+              </span>
+              <span className="text-zinc-100">{results.news_source.source_name}</span>
+              {" · "}
+              <a
+                href={results.news_source.source_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-amber-400 underline hover:text-amber-300"
+              >
+                Open Original Article
+              </a>
+            </div>
+            {results.ig_publish_status && results.ig_publish_status !== "not_published" && (
+              <span className="rounded-full border border-zinc-700 bg-zinc-900 px-2.5 py-0.5 text-[11px] font-medium text-zinc-200">
+                IG: {results.ig_publish_status}
+                {results.ig_media_id ? ` (${results.ig_media_id})` : ""}
+              </span>
+            )}
+          </div>
+          {results.ig_caption && (
+            <p className="mt-2 whitespace-pre-line text-zinc-400">
+              <span className="font-medium text-zinc-200">Caption: </span>
+              {results.ig_caption}
+            </p>
+          )}
+        </div>
+      )}
+
       {results.quality_results?.summary && (
         <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 px-4 py-3 text-xs text-zinc-300">
           <span className="font-semibold text-zinc-100">

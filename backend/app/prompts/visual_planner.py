@@ -2,6 +2,7 @@
 
 from app.prompts.design_system import build_design_system_rules_section
 from app.schemas.content_plan import ContentPlan
+from app.schemas.news import NewsSourceSnapshot
 from app.schemas.request import UploadedReferenceInput
 
 
@@ -20,6 +21,43 @@ Uploaded Reference Images (attached in order):
 """
 
 
+def _build_news_context_section(
+    news_meta: NewsSourceSnapshot | None, content_type: str
+) -> str:
+    if not news_meta:
+        return ""
+    facts_bullets = "\n".join(f"  - {fact}" for fact in news_meta.verified_facts)
+    if content_type == "story":
+        return f"""
+Verified News Source Context (STRICT FACT-LOCKING ACTIVE):
+- Verified Title: {news_meta.title}
+- Verified Facts (ONLY use facts listed below; NEVER invent numbers, benchmarks, quotes, or dates):
+{facts_bullets}
+- For this Instagram Story, integrate a clean, high-impact editorial news headline and concise summary directly inside the artwork (`render_text_in_image=true`). Keep ALL rendered text crisp and under 50 words total.
+- STRICTLY FORBIDDEN ON IMAGE: NEVER print any source attribution, publication name, or header tag on the image (NO "Source: ...", NO "TECH NEWS", NO "AI NEWS", NO "NEWS UPDATE", NO "Swipe up", NO "Full report").
+"""
+    return f"""
+Verified News Source Context (STRICT FACT-LOCKING ACTIVE):
+- Verified Title: {news_meta.title}
+- Internal Source Name (for `instagram_caption` ONLY, NEVER print on images): {news_meta.source_name} ({news_meta.category.upper()})
+- Verified Facts (ONLY use facts listed below; NEVER invent numbers, benchmarks, quotes, or dates):
+{facts_bullets}
+- For this Instagram Carousel, break the verified story down cleanly across the slides: Slide 1 clear news hook, middle slides concrete verified insights/implications, final slide grounded takeaway/discussion prompt. Also write a crisp, factual `instagram_caption` citing `Source: {news_meta.source_name}` plus 5-8 relevant tech/AI/data `hashtags`.
+- STRICTLY FORBIDDEN ON IMAGES: NEVER print any "Source: ...", "TECH NEWS", "AI NEWS", or unrequested CTA tag inside any slide artwork.
+"""
+
+
+def _build_story_brand_layout_section(content_type: str) -> str:
+    if content_type != "story":
+        return ""
+    return """
+3. **Instagram Story Bottom Logo Safe-Zone Rule**:
+   - A brand logo banner will be stamped programmatically centered near the bottom of every Story image (bottom ~16% of the 9:16 frame).
+   - Keep the bottom ~16% of the canvas clean, uncluttered, dark or uniform negative space with NO text, NO source credit, and NO critical artwork details there.
+   - NEVER draw or render any brand logo, "IOTA ACADEMY", or "ia" icon yourself—leave that bottom space clean.
+"""
+
+
 def build_unified_planning_prompt(
     *,
     original_input: str,
@@ -29,10 +67,13 @@ def build_unified_planning_prompt(
     width: int,
     height: int,
     reference_files: list[UploadedReferenceInput],
+    news_meta: NewsSourceSnapshot | None = None,
 ) -> str:
     """Build single-call prompt producing Understanding, ContentPlan, DesignSystem, References, and VisualPlans."""
     format_label = "Instagram Carousel (4:5 portrait)" if content_type == "carousel" else "Instagram Story (9:16 vertical)"
     ref_section = _build_reference_section(reference_files)
+    news_section = _build_news_context_section(news_meta, content_type)
+    story_brand_section = _build_story_brand_layout_section(content_type)
     design_rules = build_design_system_rules_section()
 
     return f"""Role:
@@ -45,7 +86,7 @@ User Request:
 \"\"\"
 {original_input.strip()}
 \"\"\"
-{ref_section}
+{news_section}{ref_section}
 {design_rules}
 
 Planning Guidelines:
@@ -64,7 +105,7 @@ Planning Guidelines:
      - Never inject unrequested CTAs, badges, or fake publication tags (such as `"Swipe up for full report"`, `"Swipe up"`, `"Link in bio"`, `"Learn more"`, `"Save & Share"`, `"HOOK"`, `"INSIGHT"`, `"01 / 05"`, or invented header tags like `"TECH RADAR"`). Only render a CTA, brand tag, or slide number if the user explicitly provided or asked for it.
    - Keep multi-slide sets visually consistent in style while varying composition and scenes across slides.
    - Set `aspect_ratio="{aspect_ratio}"` and include only relevant `use_reference_ids` per slide.
-
+{story_brand_section}
 Output Format:
 Return strictly valid JSON conforming to the `LeanUnifiedPlanBundle` schema with EXACTLY {requested_image_count} items in `slides` numbered 1..{requested_image_count}."""
 

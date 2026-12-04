@@ -29,6 +29,19 @@ from app.utils.logging import get_logger
 logger = get_logger(__name__)
 
 
+async def _notify_telegram_if_needed(generation_id: str, settings: Settings | None = None) -> None:
+    """Send Step 5 Telegram review preview when a telegram-triggered job/edit completes."""
+    cfg = settings or get_settings()
+    if not (cfg.telegram_enabled and cfg.has_telegram_config):
+        return
+    try:
+        from app.services.telegram_bot_service import get_telegram_bot_service
+
+        await get_telegram_bot_service().send_generation_review(generation_id)
+    except Exception:
+        logger.exception("Failed sending Telegram review for generation %s", generation_id)
+
+
 async def run_generation_workflow(request: NormalizedGenerationRequest) -> None:
     """Execute the full LangGraph generation pipeline for a queued job."""
     workflow = build_generation_workflow()
@@ -42,6 +55,10 @@ async def run_generation_workflow(request: NormalizedGenerationRequest) -> None:
         "target_height": request.target_height,
         "aspect_ratio": request.aspect_ratio,
         "reference_images": request.reference_files,
+        "news_item_id": request.news_item_id,
+        "news_meta": request.news_meta,
+        "trigger_source": request.trigger_source,
+        "telegram_chat_id": request.telegram_chat_id,
         "errors": [],
         "fatal_error": None,
         "status": "processing",
@@ -63,6 +80,8 @@ async def run_generation_workflow(request: NormalizedGenerationRequest) -> None:
                 progress=100,
                 error="Unexpected workflow execution error.",
             )
+    if request.trigger_source == "telegram":
+        await _notify_telegram_if_needed(request.generation_id)
 
 
 async def run_single_slide_regeneration(
@@ -181,6 +200,7 @@ async def run_single_slide_regeneration(
             slide_number=slide_number,
             target_width=target_w,
             target_height=target_h,
+            content_type=content_plan.content_type,
         )
         val = ImageValidator.validate_image_bytes(
             slide_number=slide_number,
@@ -233,6 +253,10 @@ async def run_single_slide_regeneration(
                 progress=100,
                 error=None if failed == 0 else f"{failed} slide(s) failed.",
             )
+            trigger_source = gen_record.trigger_source
+
+        if trigger_source == "telegram":
+            await _notify_telegram_if_needed(generation_id, cfg)
 
     except AppError as exc:
         logger.error("Slide regeneration failed (%s slide %d): %s", generation_id, slide_number, exc.message)

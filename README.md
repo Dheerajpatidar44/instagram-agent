@@ -122,6 +122,19 @@ NEXT_PUBLIC_API_URL=http://localhost:8000
 | `CLOUDINARY_FOLDER` | `instagram_agent` | Cloudinary folder prefix for stored images |
 | `CLOUDINARY_URL` | `""` | Optional single Cloudinary connection URI (`cloudinary://key:secret@cloud`) |
 | `FRONTEND_ORIGIN` | `http://localhost:3000` | Allowed CORS origin |
+| `NEWS_FRESHNESS_HOURS` | `48` | Max article age (hours) accepted by verified news research |
+| `NEWS_DEDUP_DAYS` | `7` | Days to exclude already-selected/published canonical news URLs |
+| `NEWS_DIGEST_COUNT` | `5` | Number of verified news stories included in daily Telegram digest |
+| `DEFAULT_CAROUSEL_SLIDE_COUNT` | `4` | Default slide count when picking `Carousel` in Telegram |
+| `DAILY_NEWS_SCHEDULER_ENABLED` | `false` | Enable automatic daily news digest trigger in FastAPI lifespan |
+| `DAILY_NEWS_TIME_IST` | `09:00` | Daily trigger time (`HH:MM` 24h in IST) |
+| `TELEGRAM_ENABLED` | `false` | Enable interactive Telegram Bot long polling & notifications |
+| `TELEGRAM_BOT_TOKEN` | `""` | Bot token from `@BotFather` |
+| `TELEGRAM_ALLOWED_CHAT_ID` | `""` | Authorized Telegram chat ID (comma-separated if multiple) |
+| `INSTAGRAM_ENABLED` | `false` | Enable automatic Instagram Story & Carousel Graph API publishing |
+| `INSTAGRAM_IG_USER_ID` | `""` | Instagram Professional (Business/Creator) Account User ID |
+| `INSTAGRAM_ACCESS_TOKEN` | `""` | Long-lived Meta Graph API Access Token |
+| `INSTAGRAM_GRAPH_API_VERSION` | `v22.0` | Meta Graph API version |
 
 ---
 
@@ -138,6 +151,10 @@ NEXT_PUBLIC_API_URL=http://localhost:8000
 | `GET` | `/api/generations/{generation_id}/download` | Download all completed slides as a ZIP file |
 | `DELETE` | `/api/generations/{generation_id}` | Delete a saved project and its stored assets |
 | `GET` | `/api/images/{image_id}` | Serve a composed slide PNG securely (`?download=true` for attachment) |
+| `POST` | `/api/automation/news-digest` | Run verified AI/IT/Tech/Data news research & send Telegram digest |
+| `GET` | `/api/automation/digests` | List recent verified news digests and candidate statuses |
+| `POST` | `/api/automation/digests/{digest_id}/items/{rank}/generate` | Generate Story/Carousel from a verified digest item |
+| `POST` | `/api/generations/{generation_id}/publish-instagram` | Publish a completed Story or Carousel via Meta Graph API |
 
 ---
 

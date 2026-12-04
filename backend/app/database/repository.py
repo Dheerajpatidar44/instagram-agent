@@ -1,17 +1,20 @@
 """Database repository operations for generations, images, and references."""
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.database.models import (
     GenerationImageRecord,
     GenerationRecord,
+    NewsDigestRecord,
+    NewsItemRecord,
     ReferenceRecord,
+    TelegramChatStateRecord,
 )
 from app.utils.file_utils import generate_prefixed_id
 
@@ -29,6 +32,12 @@ class GenerationRepository:
         original_input: str,
         content_type: str,
         image_count: int,
+        news_item_id: Optional[str] = None,
+        news_meta_json: Optional[str] = None,
+        trigger_source: str = "web",
+        telegram_chat_id: Optional[str] = None,
+        approval_status: str = "none",
+        ig_caption: Optional[str] = None,
     ) -> GenerationRecord:
         record = GenerationRecord(
             id=generation_id,
@@ -38,6 +47,12 @@ class GenerationRepository:
             status="queued",
             current_stage="Preparing content",
             progress=0,
+            news_item_id=news_item_id,
+            news_meta_json=news_meta_json,
+            trigger_source=trigger_source,
+            telegram_chat_id=telegram_chat_id,
+            approval_status=approval_status,
+            ig_caption=ig_caption,
         )
         self.session.add(record)
 
@@ -292,3 +307,240 @@ class GenerationRepository:
         await self.session.delete(record)
         await self.session.commit()
         return True
+
+    async def update_generation_automation(
+        self,
+        generation_id: str,
+        *,
+        telegram_review_message_id: Optional[int] = None,
+        approval_status: Optional[str] = None,
+        ig_caption: Optional[str] = None,
+        ig_publish_status: Optional[str] = None,
+        ig_container_id: Optional[str] = None,
+        ig_media_id: Optional[str] = None,
+        ig_error: Optional[str] = None,
+        clear_ig_error: bool = False,
+        ig_published_at: Optional[datetime] = None,
+    ) -> None:
+        record = await self.session.get(GenerationRecord, generation_id)
+        if not record:
+            return
+        if telegram_review_message_id is not None:
+            record.telegram_review_message_id = telegram_review_message_id
+        if approval_status is not None:
+            record.approval_status = approval_status
+        if ig_caption is not None:
+            record.ig_caption = ig_caption
+        if ig_publish_status is not None:
+            record.ig_publish_status = ig_publish_status
+        if ig_container_id is not None:
+            record.ig_container_id = ig_container_id
+        if ig_media_id is not None:
+            record.ig_media_id = ig_media_id
+        if clear_ig_error:
+            record.ig_error = None
+        elif ig_error is not None:
+            record.ig_error = ig_error
+        if ig_published_at is not None:
+            record.ig_published_at = ig_published_at
+        record.updated_at = datetime.now(timezone.utc)
+        await self.session.commit()
+
+    async def claim_generation_for_ig_publish(self, generation_id: str) -> bool:
+        """Atomically claim a generation for Instagram publishing to enforce idempotency."""
+        stmt = (
+            update(GenerationRecord)
+            .where(
+                GenerationRecord.id == generation_id,
+                GenerationRecord.ig_publish_status.in_(["not_published", "failed"]),
+            )
+            .values(
+                ig_publish_status="publishing",
+                approval_status="approved",
+                ig_error=None,
+                updated_at=datetime.now(timezone.utc),
+            )
+        )
+        res = await self.session.execute(stmt)
+        await self.session.commit()
+        return (res.rowcount or 0) == 1
+
+    async def create_news_digest(
+        self,
+        *,
+        digest_id: str,
+        digest_date: str,
+        trigger_source: str,
+        telegram_chat_id: Optional[str],
+        items: list[dict[str, Any]],
+    ) -> NewsDigestRecord:
+        digest = NewsDigestRecord(
+            id=digest_id,
+            digest_date=digest_date,
+            trigger_source=trigger_source,
+            telegram_chat_id=telegram_chat_id,
+            status="created",
+        )
+        self.session.add(digest)
+        for item in items:
+            self.session.add(
+                NewsItemRecord(
+                    id=item["id"],
+                    digest_id=digest_id,
+                    rank=item["rank"],
+                    category=item["category"],
+                    title=item["title"],
+                    source_name=item["source_name"],
+                    source_domain=item["source_domain"],
+                    source_url=item["source_url"],
+                    canonical_url=item["canonical_url"],
+                    published_at=item["published_at"],
+                    summary=item.get("summary", ""),
+                    verified_facts_json=json.dumps(
+                        item.get("verified_facts") or [], ensure_ascii=False
+                    ),
+                    why_relevant=item.get("why_relevant", ""),
+                    status="available",
+                )
+            )
+        await self.session.commit()
+        loaded = await self.get_news_digest(digest_id)
+        assert loaded is not None
+        return loaded
+
+    async def get_news_digest(self, digest_id: str) -> Optional[NewsDigestRecord]:
+        stmt = (
+            select(NewsDigestRecord)
+            .where(NewsDigestRecord.id == digest_id)
+            .options(selectinload(NewsDigestRecord.items))
+        )
+        result = await self.session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def list_news_digests(
+        self, *, limit: int = 20, offset: int = 0
+    ) -> tuple[list[NewsDigestRecord], int]:
+        total = int(
+            (await self.session.execute(select(func.count()).select_from(NewsDigestRecord))).scalar_one()
+            or 0
+        )
+        stmt = (
+            select(NewsDigestRecord)
+            .options(selectinload(NewsDigestRecord.items))
+            .order_by(NewsDigestRecord.created_at.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        result = await self.session.execute(stmt)
+        return list(result.scalars().all()), total
+
+    async def has_scheduler_digest_for_date(self, digest_date: str) -> bool:
+        stmt = select(func.count()).select_from(NewsDigestRecord).where(
+            NewsDigestRecord.digest_date == digest_date,
+            NewsDigestRecord.trigger_source == "scheduler",
+            NewsDigestRecord.status.in_(["sent", "picked"]),
+        )
+        count = int((await self.session.execute(stmt)).scalar_one() or 0)
+        return count > 0
+
+    async def update_digest_telegram_info(
+        self,
+        digest_id: str,
+        *,
+        status: Optional[str] = None,
+        telegram_chat_id: Optional[str] = None,
+        telegram_message_id: Optional[int] = None,
+    ) -> None:
+        digest = await self.session.get(NewsDigestRecord, digest_id)
+        if not digest:
+            return
+        if status is not None:
+            digest.status = status
+        if telegram_chat_id is not None:
+            digest.telegram_chat_id = telegram_chat_id
+        if telegram_message_id is not None:
+            digest.telegram_message_id = telegram_message_id
+        await self.session.commit()
+
+    async def get_news_item(self, news_item_id: str) -> Optional[NewsItemRecord]:
+        return await self.session.get(NewsItemRecord, news_item_id)
+
+    async def get_news_item_by_rank(
+        self, digest_id: str, rank: int
+    ) -> Optional[NewsItemRecord]:
+        stmt = select(NewsItemRecord).where(
+            NewsItemRecord.digest_id == digest_id,
+            NewsItemRecord.rank == rank,
+        )
+        result = await self.session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def claim_news_item_for_generation(self, news_item_id: str) -> bool:
+        """Atomically claim a news item so duplicate Telegram taps cannot start parallel jobs."""
+        stmt = (
+            update(NewsItemRecord)
+            .where(
+                NewsItemRecord.id == news_item_id,
+                NewsItemRecord.status == "available",
+            )
+            .values(status="selected")
+        )
+        res = await self.session.execute(stmt)
+        await self.session.commit()
+        return (res.rowcount or 0) == 1
+
+    async def update_news_item_status(self, news_item_id: str, status: str) -> None:
+        item = await self.session.get(NewsItemRecord, news_item_id)
+        if not item:
+            return
+        item.status = status
+        await self.session.commit()
+
+    async def get_recent_used_canonical_urls(self, *, days: int = 7) -> set[str]:
+        """Return canonical URLs already selected/generated/published within recent days."""
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+        stmt = select(NewsItemRecord.canonical_url).where(
+            NewsItemRecord.created_at >= cutoff,
+            NewsItemRecord.status.in_(["selected", "generated", "published"]),
+        )
+        result = await self.session.execute(stmt)
+        return {row[0] for row in result.all() if row[0]}
+
+    async def get_telegram_chat_state(
+        self, chat_id: str
+    ) -> Optional[TelegramChatStateRecord]:
+        return await self.session.get(TelegramChatStateRecord, chat_id)
+
+    async def set_telegram_pending_action(
+        self,
+        *,
+        chat_id: str,
+        pending_action: Optional[str],
+        target_generation_id: Optional[str] = None,
+        target_slide_number: Optional[int] = None,
+    ) -> None:
+        rec = await self.session.get(TelegramChatStateRecord, chat_id)
+        if not rec:
+            rec = TelegramChatStateRecord(chat_id=chat_id, last_update_id=0)
+            self.session.add(rec)
+        rec.pending_action = pending_action
+        rec.target_generation_id = target_generation_id
+        rec.target_slide_number = target_slide_number
+        rec.updated_at = datetime.now(timezone.utc)
+        await self.session.commit()
+
+    async def get_telegram_polling_offset(self) -> int:
+        rec = await self.session.get(TelegramChatStateRecord, "__polling_cursor__")
+        return int(rec.last_update_id) if rec else 0
+
+    async def set_telegram_polling_offset(self, offset: int) -> None:
+        rec = await self.session.get(TelegramChatStateRecord, "__polling_cursor__")
+        if not rec:
+            rec = TelegramChatStateRecord(
+                chat_id="__polling_cursor__", last_update_id=offset
+            )
+            self.session.add(rec)
+        else:
+            rec.last_update_id = offset
+        rec.updated_at = datetime.now(timezone.utc)
+        await self.session.commit()

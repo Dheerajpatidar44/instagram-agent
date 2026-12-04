@@ -1,0 +1,630 @@
+"""Comprehensive tests for verified news research, Telegram interactive bot, scheduler, and IG publisher."""
+
+import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from app.config import get_settings
+from app.database.repository import GenerationRepository
+from app.database.session import get_session_factory
+from app.main import create_app
+from app.schemas.news import NewsRankingBundle, RankedNewsItemOutput
+from app.services.instagram_publisher_service import InstagramPublisherService
+from app.services.news_research_service import IST_TZ, FeedSource, NewsResearchService
+from app.services.telegram_bot_service import TelegramBotService
+from app.utils.errors import AppError, ConflictAppError, ValidationAppError
+from app.workers.daily_news_scheduler import DailyNewsScheduler
+
+
+def _sample_rss_xml(now_utc: datetime) -> str:
+    fresh_rfc = (now_utc - timedelta(hours=3)).strftime("%a, %d %b %Y %H:%M:%S +0000")
+    fresh2_rfc = (now_utc - timedelta(hours=5)).strftime("%a, %d %b %Y %H:%M:%S +0000")
+    stale_rfc = (now_utc - timedelta(days=5)).strftime("%a, %d %b %Y %H:%M:%S +0000")
+    return f"""<?xml version="1.0" encoding="UTF-8" ?>
+<rss version="2.0">
+  <channel>
+    <title>Trusted AI Feed</title>
+    <item>
+      <title>OpenAI Launches Open-Weight Reasoning Model</title>
+      <link>https://openai.com/news/open-reasoning?utm_source=rss&amp;utm_medium=feed</link>
+      <pubDate>{fresh_rfc}</pubDate>
+      <description>&lt;p&gt;OpenAI released a new reasoning model for developers with improved tool calling.&lt;/p&gt;</description>
+    </item>
+    <item>
+      <title>OpenAI Launches Open-Weight Reasoning Model Duplicate Tracking</title>
+      <link>https://openai.com/news/open-reasoning/?utm_campaign=twitter</link>
+      <pubDate>{fresh_rfc}</pubDate>
+      <description>Duplicate canonical URL entry.</description>
+    </item>
+    <item>
+      <title>Databricks Upgrades Open Lakehouse SQL Engine</title>
+      <link>https://databricks.com/blog/lakehouse-sql-upgrade</link>
+      <pubDate>{fresh2_rfc}</pubDate>
+      <description>Databricks introduced vectorized query execution updates for analytics teams.</description>
+    </item>
+    <item>
+      <title>Old AI Hardware Announcement</title>
+      <link>https://openai.com/news/stale-post</link>
+      <pubDate>{stale_rfc}</pubDate>
+      <description>This article is 5 days old and must be rejected.</description>
+    </item>
+    <item>
+      <title>Undated Suspicious AI Claim</title>
+      <link>https://openai.com/news/no-date</link>
+      <description>Missing pubDate must fail closed.</description>
+    </item>
+    <item>
+      <title>Blocked Medium AI Opinion Post</title>
+      <link>https://medium.com/@random/fake-ai-rumor</link>
+      <pubDate>{fresh_rfc}</pubDate>
+      <description>AI model rumor on blocked domain.</description>
+    </item>
+  </channel>
+</rss>"""
+
+
+@pytest.mark.asyncio
+async def test_news_research_enforces_freshness_blocklist_dedup_and_url_integrity(
+    initialized_db, monkeypatch
+):
+    now_utc = datetime.now(timezone.utc)
+    rss_xml = _sample_rss_xml(now_utc)
+    feed = FeedSource(
+        name="Test Trusted AI",
+        url="https://trusted.example.com/rss.xml",
+        domain="trusted.example.com",
+        default_category="ai",
+        credibility_weight=15,
+    )
+    settings = get_settings()
+    service = NewsResearchService(settings=settings, feeds=(feed,))
+
+    candidates = service.parse_feed_content(
+        feed_source=feed,
+        raw_xml=rss_xml,
+        now_utc=now_utc,
+        freshness_hours=48,
+        excluded_canonical_urls=set(),
+    )
+    unique = service.deduplicate_and_sort_candidates(candidates)
+    urls = [c.canonical_url for c in unique]
+
+    assert "https://openai.com/news/open-reasoning" in urls
+    assert "https://databricks.com/blog/lakehouse-sql-upgrade" in urls
+    # Stale, undated, blocked Medium, and canonical duplicate are filtered out
+    assert len(urls) == 2
+
+    # Verify LLM hallucinated URL rejection + clean grounded fallback
+    async def _fake_generate_structured(**_kwargs):
+        return NewsRankingBundle(
+            selected_items=[
+                RankedNewsItemOutput(
+                    candidate_id="cand_hallucinated_999",
+                    source_url="https://fake-news.invalid/made-up-story",
+                    category="ai",
+                    verified_facts=["99.9% fake benchmark"],
+                    why_relevant="Fake URL test",
+                ),
+                RankedNewsItemOutput(
+                    candidate_id=unique[0].candidate_id,
+                    source_url=unique[0].source_url,
+                    category="ai",
+                    verified_facts=["Verified grounded bullet from feed excerpt."],
+                    why_relevant="Major AI model launch.",
+                ),
+            ]
+        )
+
+    monkeypatch.setattr(service.gemini, "generate_structured", _fake_generate_structured)
+    ranked = await service.rank_and_extract_facts(unique, top_n=2)
+    ranked_urls = {cand.source_url for cand, _ in ranked}
+    assert "https://fake-news.invalid/made-up-story" not in ranked_urls
+    assert unique[0].source_url in ranked_urls
+
+    # Test DB persistence + cross-run deduplication + fail-closed when exhausted
+    async def _mock_fetch_verified(*, excluded_canonical_urls=None, **_kwargs):
+        excl = excluded_canonical_urls or set()
+        return [c for c in unique if c.canonical_url not in excl]
+
+    monkeypatch.setattr(service, "fetch_verified_candidates", _mock_fetch_verified)
+
+    factory = get_session_factory()
+    async with factory() as session:
+        repo = GenerationRepository(session)
+        digest = await service.create_daily_digest(repo, trigger_source="api")
+        assert len(digest.items) == 2
+        for item in digest.items:
+            assert await repo.claim_news_item_for_generation(item.id)
+
+        used = await repo.get_recent_used_canonical_urls(days=7)
+        assert "https://openai.com/news/open-reasoning" in used
+        assert "https://databricks.com/blog/lakehouse-sql-upgrade" in used
+
+        # Fail closed when all fresh verified items are excluded/exhausted
+        with pytest.raises(AppError, match="No verified fresh AI"):
+            await service.create_daily_digest(repo, trigger_source="api")
+
+
+@pytest.mark.asyncio
+async def test_instagram_publisher_story_carousel_jpeg_and_idempotency(
+    initialized_db, monkeypatch
+):
+    # Verify Cloudinary PNG -> JPEG conversion & safety rejection on memory://
+    assert (
+        InstagramPublisherService.to_instagram_jpeg_url(
+            "https://res.cloudinary.com/demo/image/upload/v123/instagram_agent/gen_1/slide_1.png"
+        )
+        == "https://res.cloudinary.com/demo/image/upload/f_jpg,q_95/v123/instagram_agent/gen_1/slide_1.png"
+    )
+    with pytest.raises(ValidationAppError):
+        InstagramPublisherService.to_instagram_jpeg_url("memory://gen_1/slide_1.png")
+
+    monkeypatch.setenv("DEV_MOCK_MODE", "false")
+    monkeypatch.setenv("INSTAGRAM_ENABLED", "true")
+    monkeypatch.setenv("INSTAGRAM_IG_USER_ID", "17841400001")
+    monkeypatch.setenv("INSTAGRAM_ACCESS_TOKEN", "ig-test-token")
+    get_settings.cache_clear()
+    settings = get_settings()
+
+    recorded_calls: list[tuple[str, str, dict]] = []
+    container_seq = {"n": 0}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "POST" and path.endswith("/media"):
+            container_seq["n"] += 1
+            cid = f"cont_{container_seq['n']}"
+            recorded_calls.append(("POST", path, dict(request.content and {})))
+            return httpx.Response(200, json={"id": cid})
+        if request.method == "GET":
+            recorded_calls.append(("GET", path, dict(request.url.params)))
+            return httpx.Response(200, json={"status_code": "FINISHED"})
+        if request.method == "POST" and path.endswith("/media_publish"):
+            recorded_calls.append(("POST", path, {}))
+            return httpx.Response(200, json={"id": "ig_media_live_777"})
+        return httpx.Response(404, json={"error": {"message": "Unknown route"}})
+
+    factory = get_session_factory()
+    async with factory() as session:
+        repo = GenerationRepository(session)
+        await repo.create_generation(
+            generation_id="gen_ig_story",
+            original_input="Verified OpenAI news",
+            content_type="story",
+            image_count=1,
+            ig_caption="Should not break story",
+        )
+        await repo.update_slide_image(
+            "gen_ig_story",
+            1,
+            status="completed",
+            final_image_path="https://res.cloudinary.com/demo/image/upload/v1/slide_1.png",
+        )
+        await repo.update_generation_status(
+            "gen_ig_story", status="completed", current_stage="Completed", progress=100
+        )
+
+        await repo.create_generation(
+            generation_id="gen_ig_car",
+            original_input="Verified Databricks carousel",
+            content_type="carousel",
+            image_count=2,
+            ig_caption="Databricks SQL update\n\n#Data #AI",
+        )
+        for idx in (1, 2):
+            await repo.update_slide_image(
+                "gen_ig_car",
+                idx,
+                status="completed",
+                final_image_path=f"https://res.cloudinary.com/demo/image/upload/v1/slide_{idx}.png",
+            )
+        await repo.update_generation_status(
+            "gen_ig_car", status="completed", current_stage="Completed", progress=100
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as mock_http:
+        pub = InstagramPublisherService(
+            settings=settings, http_client=mock_http, poll_interval_seconds=0.01
+        )
+        story_res = await pub.publish_generation("gen_ig_story")
+        assert story_res.ig_publish_status == "published"
+        assert story_res.ig_media_id == "ig_media_live_777"
+
+        # Idempotency guard blocks duplicate publish attempts
+        with pytest.raises(ConflictAppError, match="already published"):
+            await pub.publish_generation("gen_ig_story")
+
+        car_res = await pub.publish_generation("gen_ig_car")
+        assert car_res.ig_publish_status == "published"
+        assert car_res.content_type == "carousel"
+        # Story: 1 create + 1 poll + 1 publish = 3
+        # Carousel (2 slides): 2 child + 2 poll + 1 parent + 1 poll + 1 publish = 7 => total 10
+        assert len(recorded_calls) == 10
+
+
+@pytest.mark.asyncio
+async def test_telegram_bot_digest_selection_edit_loop_and_approval(
+    initialized_db, monkeypatch
+):
+    monkeypatch.setenv("TELEGRAM_ENABLED", "true")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "12345:test-token")
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_ID", "999888")
+    get_settings.cache_clear()
+    settings = get_settings()
+
+    tg_calls: list[tuple[str, str]] = []
+
+    def _tg_handler(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        tg_calls.append((method, request.url.path))
+        if method == "sendMessage":
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 501}})
+        if method == "sendPhoto":
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 502}})
+        if method == "sendMediaGroup":
+            return httpx.Response(200, json={"ok": True, "result": [{"message_id": 503}]})
+        return httpx.Response(200, json={"ok": True, "result": True})
+
+    now_utc = datetime.now(timezone.utc)
+    factory = get_session_factory()
+    async with factory() as session:
+        repo = GenerationRepository(session)
+        await repo.create_news_digest(
+            digest_id="dig_tg_1",
+            digest_date="2026-12-04",
+            trigger_source="scheduler",
+            telegram_chat_id="999888",
+            items=[
+                {
+                    "id": "news_tg_1",
+                    "rank": 1,
+                    "category": "ai",
+                    "title": "Google Cloud Releases Faster Gemini Batch API",
+                    "source_name": "Google Cloud Blog",
+                    "source_domain": "cloudblog.withgoogle.com",
+                    "source_url": "https://cloudblog.withgoogle.com/ai/gemini-batch",
+                    "canonical_url": "https://cloudblog.withgoogle.com/ai/gemini-batch",
+                    "published_at": now_utc - timedelta(hours=2),
+                    "summary": "Batch processing improvements for enterprise workloads.",
+                    "verified_facts": ["Batch processing latency improvements announced."],
+                    "why_relevant": "Key update for enterprise AI pipelines.",
+                }
+            ],
+        )
+
+    started_jobs: list[tuple[str, str, int]] = []
+    edit_requests: list[tuple[str, int, str]] = []
+
+    async def _fake_starter(
+        *, news_item_id: str, news_snapshot, content_type: str, image_count: int, chat_id: str
+    ) -> str:
+        started_jobs.append((news_item_id, content_type, image_count))
+        async with factory() as session:
+            repo = GenerationRepository(session)
+            await repo.create_generation(
+                generation_id="gen_tg_story_1",
+                original_input=news_snapshot.title,
+                content_type=content_type,
+                image_count=image_count,
+                news_item_id=news_item_id,
+                news_meta_json=news_snapshot.model_dump_json(),
+                trigger_source="telegram",
+                telegram_chat_id=chat_id,
+                approval_status="pending_review",
+                ig_caption="Batch API update caption #AI",
+            )
+            await repo.update_slide_image(
+                "gen_tg_story_1",
+                1,
+                status="completed",
+                final_image_path="memory://gen_tg_story_1/slide_1.png",
+            )
+            await repo.update_generation_status(
+                "gen_tg_story_1", status="completed", current_stage="Completed", progress=100
+            )
+        from app.services.storage_service import _MEMORY_STORE
+
+        _MEMORY_STORE["memory://gen_tg_story_1/slide_1.png"] = b"fake-png-bytes"
+        return "gen_tg_story_1"
+
+    async def _fake_regen(*, generation_id: str, slide_number: int, correction_instructions: str):
+        edit_requests.append((generation_id, slide_number, correction_instructions))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_tg_handler)) as mock_tg:
+        bot = TelegramBotService(
+            settings=settings,
+            http_client=mock_tg,
+            generation_starter=_fake_starter,
+            slide_regenerator=_fake_regen,
+        )
+        msg_id = await bot.send_digest_to_telegram("dig_tg_1")
+        assert msg_id == 501
+
+        # Unauthorized chat is ignored
+        await bot.process_update(
+            {
+                "update_id": 1,
+                "message": {"chat": {"id": 111111}, "text": "/news"},
+            }
+        )
+        assert not started_jobs
+
+        # Step 3: User clicks #1 Story
+        await bot.process_update(
+            {
+                "update_id": 2,
+                "callback_query": {
+                    "id": "cb1",
+                    "data": "pick:dig_tg_1:1:story",
+                    "message": {"message_id": 501, "chat": {"id": 999888}},
+                },
+            }
+        )
+        assert started_jobs == [("news_tg_1", "story", 1)]
+
+        # Duplicate click on #1 Carousel rejected gracefully
+        await bot.process_update(
+            {
+                "update_id": 3,
+                "callback_query": {
+                    "id": "cb2",
+                    "data": "pick:dig_tg_1:1:carousel",
+                    "message": {"message_id": 501, "chat": {"id": 999888}},
+                },
+            }
+        )
+        assert len(started_jobs) == 1
+
+        # Step 5: Send preview to Telegram
+        await bot.send_generation_review("gen_tg_story_1")
+        assert any(m == "sendPhoto" for m, _ in tg_calls)
+
+        # Step 6: User requests image edit -> replies with instructions
+        await bot.process_update(
+            {
+                "update_id": 4,
+                "callback_query": {
+                    "id": "cb3",
+                    "data": "edimg:gen_tg_story_1",
+                    "message": {"message_id": 502, "chat": {"id": 999888}},
+                },
+            }
+        )
+        await bot.process_update(
+            {
+                "update_id": 5,
+                "message": {
+                    "chat": {"id": 999888},
+                    "text": "Make the headline darker and bolder",
+                },
+            }
+        )
+        assert edit_requests == [
+            ("gen_tg_story_1", 1, "Make the headline darker and bolder")
+        ]
+
+        # Step 7: Approve & simulate publish in DEV_MOCK_MODE
+        await bot.process_update(
+            {
+                "update_id": 6,
+                "callback_query": {
+                    "id": "cb4",
+                    "data": "appr:gen_tg_story_1",
+                    "message": {"message_id": 502, "chat": {"id": 999888}},
+                },
+            }
+        )
+
+    async with factory() as session:
+        repo = GenerationRepository(session)
+        rec = await repo.get_generation("gen_tg_story_1")
+        assert rec is not None
+        assert rec.ig_publish_status == "published"
+        assert rec.approval_status == "approved"
+
+
+@pytest.mark.asyncio
+async def test_daily_scheduler_runs_once_per_ist_day(initialized_db, monkeypatch):
+    monkeypatch.setenv("DAILY_NEWS_SCHEDULER_ENABLED", "true")
+    monkeypatch.setenv("DAILY_NEWS_TIME_IST", "09:00")
+    get_settings.cache_clear()
+    settings = get_settings()
+
+    feed = FeedSource(
+        name="Scheduler Test Feed",
+        url="https://trusted.example.com/rss.xml",
+        domain="trusted.example.com",
+        default_category="ai",
+    )
+    news_svc = NewsResearchService(settings=settings, feeds=(feed,))
+
+    async def _fake_fetch(**_kwargs):
+        rss = _sample_rss_xml(datetime.now(timezone.utc))
+        return news_svc.parse_feed_content(
+            feed_source=feed,
+            raw_xml=rss,
+            now_utc=datetime.now(timezone.utc),
+            freshness_hours=48,
+            excluded_canonical_urls=set(),
+        )
+
+    monkeypatch.setattr(news_svc, "fetch_verified_candidates", _fake_fetch)
+
+    sent_digests: list[str] = []
+
+    class _FakeTG:
+        def configure(self, _s):
+            pass
+
+        async def send_digest_to_telegram(self, digest_id: str) -> int:
+            sent_digests.append(digest_id)
+            factory = get_session_factory()
+            async with factory() as session:
+                repo = GenerationRepository(session)
+                await repo.update_digest_telegram_info(
+                    digest_id, status="sent", telegram_chat_id="999888", telegram_message_id=10
+                )
+            return 10
+
+    monkeypatch.setenv("TELEGRAM_ENABLED", "true")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:abc")
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_ID", "999888")
+    get_settings.cache_clear()
+    settings = get_settings()
+
+    scheduler = DailyNewsScheduler(
+        settings=settings,
+        news_service=news_svc,
+        telegram_service=_FakeTG(),  # type: ignore[arg-type]
+    )
+
+    before_time = datetime(2026, 12, 4, 8, 45, tzinfo=IST_TZ)
+    assert await scheduler.check_and_run_due_digest(now_ist=before_time) is None
+
+    due_time = datetime(2026, 12, 4, 9, 5, tzinfo=IST_TZ)
+    first_digest = await scheduler.check_and_run_due_digest(now_ist=due_time)
+    assert first_digest is not None
+    assert sent_digests == [first_digest]
+
+    # Running again later the same IST day is idempotent
+    later_time = datetime(2026, 12, 4, 9, 30, tzinfo=IST_TZ)
+    assert await scheduler.check_and_run_due_digest(now_ist=later_time) is None
+
+
+def test_automation_api_endpoints_end_to_end(initialized_db, monkeypatch):
+    rss_xml = _sample_rss_xml(datetime.now(timezone.utc))
+
+    async def _mock_fetch(self, *, excluded_canonical_urls=None, **_kwargs):
+        feed = FeedSource(
+            name="Mock Trusted Feed",
+            url="https://openai.com/news/rss.xml",
+            domain="openai.com",
+            default_category="ai",
+        )
+        cands = self.parse_feed_content(
+            feed_source=feed,
+            raw_xml=rss_xml,
+            now_utc=datetime.now(timezone.utc),
+            freshness_hours=48,
+            excluded_canonical_urls=excluded_canonical_urls or set(),
+        )
+        return self.deduplicate_and_sort_candidates(cands)
+
+    monkeypatch.setattr(NewsResearchService, "fetch_verified_candidates", _mock_fetch)
+
+    app = create_app()
+    with TestClient(app) as client:
+        health = client.get("/api/health")
+        assert health.status_code == 200
+        h_json = health.json()
+        assert "telegram_configured" in h_json
+        assert "instagram_configured" in h_json
+
+        trig = client.post("/api/automation/news-digest?send_to_telegram=false")
+        assert trig.status_code == 200
+        trig_json = trig.json()
+        assert trig_json["items_count"] == 2
+        digest_id = trig_json["digest_id"]
+
+        listed = client.get("/api/automation/digests")
+        assert listed.status_code == 200
+        assert listed.json()["total"] == 1
+
+        gen = client.post(
+            f"/api/automation/digests/{digest_id}/items/1/generate?content_type=story"
+        )
+        assert gen.status_code == 202
+        gen_id = gen.json()["generation_id"]
+
+        # Wait briefly for in-process mock generation
+        import time
+
+        for _ in range(40):
+            st = client.get(f"/api/generations/{gen_id}").json()
+            if st["status"] in ("completed", "partially_completed", "failed"):
+                break
+            time.sleep(0.1)
+
+        res = client.get(f"/api/generations/{gen_id}/results")
+        assert res.status_code == 200
+        res_json = res.json()
+        assert res_json["status"] == "completed"
+        assert res_json["news_source"]["source_url"] == "https://openai.com/news/open-reasoning?utm_source=rss&utm_medium=feed"
+        assert res_json["ig_caption"]
+
+        pub = client.post(f"/api/generations/{gen_id}/publish-instagram")
+        assert pub.status_code == 200
+        assert pub.json()["ig_publish_status"] == "published"
+
+
+def test_story_brand_logo_overlay_and_clean_news_prompts(isolated_env):
+    import io
+    from PIL import Image
+    from app.prompts.visual_planner import build_unified_planning_prompt
+    from app.schemas.news import NewsSourceSnapshot
+    from app.services.compositor_service import CompositorService
+
+    settings = get_settings()
+    logo_path = settings.resolve_story_brand_logo_path()
+    assert logo_path is not None and logo_path.is_file()
+
+    # Plain solid canvas to distinguish logo pixels cleanly
+    canvas = Image.new("RGB", (1080, 1920), color=(245, 240, 235))
+    buf = io.BytesIO()
+    canvas.save(buf, format="PNG")
+    raw_bytes = buf.getvalue()
+
+    compositor = CompositorService(settings=settings)
+
+    # Story receives the IOTA ACADEMY logo near the bottom center
+    story_out = compositor.finalize_slide_bytes(
+        raw_bytes=raw_bytes,
+        slide_number=1,
+        target_width=1080,
+        target_height=1920,
+        content_type="story",
+    )
+    with Image.open(io.BytesIO(story_out)) as stamped:
+        assert stamped.size == (1080, 1920)
+        # Bottom-center logo area (~y=1725) must be altered from uniform cream background
+        sample_px = stamped.getpixel((540, 1720))
+        assert sample_px != (245, 240, 235)
+
+    # Carousel remains completely untouched (no logo added)
+    carousel_out = compositor.finalize_slide_bytes(
+        raw_bytes=raw_bytes,
+        slide_number=1,
+        target_width=1080,
+        target_height=1350,
+        content_type="carousel",
+    )
+    with Image.open(io.BytesIO(carousel_out)) as car_img:
+        assert car_img.size == (1080, 1350)
+        assert car_img.getpixel((540, 1200)) == (245, 240, 235)
+
+    # News Story prompt forbids Source:/TECH NEWS text and reserves bottom logo space
+    snap = NewsSourceSnapshot(
+        title="OpenAI Releases Developer Tooling",
+        source_name="OpenAI News",
+        source_url="https://openai.com/news/dev-tooling",
+        published_at="2026-12-04T06:00:00+00:00",
+        verified_facts=["OpenAI launched updated developer tooling."],
+    )
+    story_prompt = build_unified_planning_prompt(
+        original_input="Headline: OpenAI Releases Developer Tooling",
+        content_type="story",
+        requested_image_count=1,
+        aspect_ratio="9:16",
+        width=1080,
+        height=1920,
+        reference_files=[],
+        news_meta=snap,
+    )
+    assert "NEVER print any source attribution" in story_prompt
+    assert 'NO "TECH NEWS"' in story_prompt
+    assert "bottom ~16%" in story_prompt
+    assert "You may add a subtle tiny attribution" not in story_prompt

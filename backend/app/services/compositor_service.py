@@ -9,6 +9,9 @@ from app.schemas.content_plan import ContentPlan, SlidePlan
 from app.schemas.design_system import DesignSystem
 from app.schemas.visual_plan import SlideVisualPlan, TextSafeArea
 from app.services.storage_service import StorageService
+from app.utils.logging import get_logger
+
+logger = get_logger(__name__)
 
 
 class CompositorService:
@@ -29,13 +32,26 @@ class CompositorService:
         slide_number: int,
         target_width: int,
         target_height: int,
+        content_type: str | None = None,
     ) -> bytes:
-        """Resize/fit native AI artwork bytes to exact Instagram dimensions in memory."""
+        """Resize/fit native AI artwork bytes and stamp brand logo on Stories only."""
+        logo_path: Path | None = None
+        if content_type == "story" and self.settings.story_brand_logo_enabled:
+            logo_path = self.settings.resolve_story_brand_logo_path()
+            if logo_path is None:
+                logger.warning(
+                    "Story brand logo enabled but file not found: %s",
+                    self.settings.story_brand_logo_path,
+                )
+
         return ImageRenderer.finalize_dimensions_bytes(
             raw_bytes=raw_bytes,
             slide_number=slide_number,
             target_width=target_width,
             target_height=target_height,
+            logo_path=logo_path,
+            logo_width_ratio=self.settings.story_brand_logo_width_ratio,
+            logo_bottom_margin_px=self.settings.story_brand_logo_bottom_margin_px,
         )
 
     def finalize_slide_image(

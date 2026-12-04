@@ -8,6 +8,7 @@ from app.prompts.visual_planner import (
 )
 from app.schemas.content_plan import ContentPlan, ContentUnderstanding, SlidePlan
 from app.schemas.design_system import ColorPalette, DesignSystem
+from app.schemas.news import NewsSourceSnapshot
 from app.schemas.request import ContentType, UploadedReferenceInput
 from app.schemas.visual_plan import (
     DesignAndVisualPlanBundle,
@@ -43,6 +44,7 @@ class DesignAndVisualPlannerAgent:
         aspect_ratio: str,
         reference_files: list[UploadedReferenceInput],
         ref_bytes: list[bytes] | None = None,
+        news_meta: NewsSourceSnapshot | None = None,
     ) -> UnifiedPlanBundle:
         """Execute a single lean multimodal Gemini call and hydrate full downstream structures."""
         prompt = build_unified_planning_prompt(
@@ -53,6 +55,7 @@ class DesignAndVisualPlannerAgent:
             width=width,
             height=height,
             reference_files=reference_files,
+            news_meta=news_meta,
         )
 
         loaded_bytes = (
@@ -113,6 +116,8 @@ class DesignAndVisualPlannerAgent:
             objective="Deliver high-impact Instagram visuals aligned with the user prompt.",
             total_slides=requested_image_count,
             content_summary=original_input.strip()[:280],
+            instagram_caption=lean.instagram_caption,
+            hashtags=list(lean.hashtags or []),
             slides=slide_plans,
         )
         normalized_plan = ContentPlannerAgent._enforce_exact_slide_count(

@@ -150,5 +150,13 @@ class LeanUnifiedPlanBundle(BaseModel):
     text_color: str = "#FAFAFA"
     visual_art_style: str
     lighting_style: str
+    instagram_caption: Optional[str] = Field(
+        default=None,
+        description="Concise, engaging Instagram caption matching the planned content.",
+    )
+    hashtags: list[str] = Field(
+        default_factory=list,
+        description="5 to 8 concise hashtags relevant to the topic.",
+    )
     references: list[ReferenceMetadata] = Field(default_factory=list)
     slides: list[LeanSlideOutput]

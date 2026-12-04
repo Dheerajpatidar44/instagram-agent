@@ -20,6 +20,11 @@ from app.schemas.content_plan import (
     SlidePlan,
 )
 from app.schemas.design_system import ColorPalette, DesignSystem
+from app.schemas.news import (
+    CaptionRewriteOutput,
+    NewsRankingBundle,
+    RankedNewsItemOutput,
+)
 from app.schemas.quality import QualityReview, SlideReview
 from app.schemas.visual_plan import (
     DesignAndVisualPlanBundle,
@@ -231,6 +236,8 @@ class GeminiService:
                 design_description="Clean studio minimalism with warm neutrals and amber accents.",
                 visual_art_style="Minimalist studio photography",
                 lighting_style="Soft diffused directional studio lighting",
+                instagram_caption="Mock editorial insight crafted for Instagram.",
+                hashtags=["#AI", "#TechNews", "#Innovation"],
                 references=refs,
                 slides=slides,
             )  # type: ignore[return-value]
@@ -414,6 +421,37 @@ class GeminiService:
                     )
                     for n in nums
                 ],
+            )  # type: ignore[return-value]
+
+        if response_schema is NewsRankingBundle:
+            blocks = re.findall(
+                r"- candidate_id:\s*(\S+)\s+category_hint:\s*(\S+)\s+source_name:\s*(.+?)\s+published_at:\s*\S+\s+source_url:\s*(\S+)\s+title:\s*(.+?)\s+excerpt:\s*(.+?)(?=\n\n- candidate_id:|\n\nOutput Format:|\Z)",
+                prompt,
+                flags=re.DOTALL,
+            )
+            ranked = []
+            for cid, cat, src, url, title, excerpt in blocks[:5]:
+                clean_title = " ".join(title.split())
+                clean_excerpt = " ".join(excerpt.split())
+                facts = [clean_title]
+                if clean_excerpt and clean_excerpt != "(No summary provided)":
+                    facts.append(clean_excerpt[:200])
+                valid_cat = cat if cat in ("ai", "it", "tech", "data") else "tech"
+                ranked.append(
+                    RankedNewsItemOutput(
+                        candidate_id=cid.strip(),
+                        source_url=url.strip(),
+                        category=valid_cat,  # type: ignore[arg-type]
+                        verified_facts=facts,
+                        why_relevant=f"Verified {valid_cat.upper()} update from {src.strip()}.",
+                    )
+                )
+            return NewsRankingBundle(selected_items=ranked)  # type: ignore[return-value]
+
+        if response_schema is CaptionRewriteOutput:
+            return CaptionRewriteOutput(
+                instagram_caption="Updated verified tech breakdown tailored to your instructions.",
+                hashtags=["#AI", "#TechNews", "#DataAnalytics", "#Innovation"],
             )  # type: ignore[return-value]
 
         raise ConfigurationAppError(f"Unsupported mock schema: {response_schema.__name__}")
