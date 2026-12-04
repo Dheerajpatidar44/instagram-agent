@@ -27,6 +27,7 @@ class GenerationState(TypedDict, total=False):
     reference_bytes_map: dict[str, bytes]
     news_item_id: str | None
     news_meta: NewsSourceSnapshot | None
+    official_image_bytes: bytes | None
     trigger_source: str
     telegram_chat_id: str | None
 

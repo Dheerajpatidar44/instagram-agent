@@ -400,6 +400,7 @@ class GenerationRepository:
                         item.get("verified_facts") or [], ensure_ascii=False
                     ),
                     why_relevant=item.get("why_relevant", ""),
+                    image_url=item.get("image_url"),
                     status="available",
                 )
             )
@@ -505,6 +506,26 @@ class GenerationRepository:
         )
         result = await self.session.execute(stmt)
         return {row[0] for row in result.all() if row[0]}
+
+    async def get_recently_shown_news(
+        self, *, hours: int = 36
+    ) -> tuple[set[str], list[str]]:
+        """Return canonical URLs and titles already shown in recent digests."""
+        if hours <= 0:
+            return set(), []
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+        stmt = select(NewsItemRecord.canonical_url, NewsItemRecord.title).where(
+            NewsItemRecord.created_at >= cutoff
+        )
+        result = await self.session.execute(stmt)
+        urls: set[str] = set()
+        titles: list[str] = []
+        for url, title in result.all():
+            if url:
+                urls.add(url)
+            if title:
+                titles.append(title)
+        return urls, titles
 
     async def get_telegram_chat_state(
         self, chat_id: str

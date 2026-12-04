@@ -624,7 +624,547 @@ def test_story_brand_logo_overlay_and_clean_news_prompts(isolated_env):
         reference_files=[],
         news_meta=snap,
     )
-    assert "NEVER print any source attribution" in story_prompt
-    assert 'NO "TECH NEWS"' in story_prompt
-    assert "bottom ~16%" in story_prompt
-    assert "You may add a subtle tiny attribution" not in story_prompt
+    assert '`"Source:"`' in story_prompt
+    assert '`"TECH NEWS"`' in story_prompt
+    assert "top_visual_prompt" in story_prompt
+
+
+@pytest.mark.asyncio
+async def test_wp_json_google_news_and_non_repeating_rotation(
+    initialized_db, monkeypatch
+):
+    now_utc = datetime.now(timezone.utc)
+    recent_iso = (now_utc - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%S")
+    recent_iso2 = (now_utc - timedelta(hours=4)).strftime("%Y-%m-%dT%H:%M:%S")
+    recent_iso3 = (now_utc - timedelta(hours=6)).strftime("%Y-%m-%dT%H:%M:%S")
+
+    wp_payload = json.dumps(
+        [
+            {
+                "link": "https://techcrunch.com/2026/12/04/ai-chip-launch/",
+                "date_gmt": recent_iso,
+                "title": {"rendered": "NVIDIA Unveils Next-Gen Inference Cluster"},
+                "excerpt": {"rendered": "<p>New AI cluster cuts latency for enterprise inference.</p>"},
+                "jetpack_featured_media_url": "https://techcrunch.com/img/nvidia-hero.jpg",
+            },
+            {
+                "link": "https://techcrunch.com/2026/12/04/cloud-db-engine/",
+                "date_gmt": recent_iso2,
+                "title": {"rendered": "Snowflake Adds Vector Search Inside SQL Pipelines"},
+                "excerpt": {"rendered": "<p>Enterprise analytics teams can run semantic SQL joins.</p>"},
+                "_embedded": {
+                    "wp:featuredmedia": [{"source_url": "https://techcrunch.com/img/snowflake.jpg"}]
+                },
+            },
+            {
+                "link": "https://techcrunch.com/2026/12/04/open-weights-agent/",
+                "date_gmt": recent_iso3,
+                "title": {"rendered": "Mistral Releases Open-Weight Coding Model"},
+                "excerpt": {"rendered": "<p>Designed for local IDE and enterprise code review.</p>"},
+            },
+        ]
+    )
+
+    google_news_rss = f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Technology - Google News</title>
+  <item>
+    <title>GitHub Expands Automated Security Patching for Python</title>
+    <link>https://news.google.com/rss/articles/CBMiTest001</link>
+    <pubDate>{(now_utc - timedelta(hours=1)).strftime("%a, %d %b %Y %H:%M:%S +0000")}</pubDate>
+    <source url="https://github.blog">GitHub Blog</source>
+    <description>Developers gain automated dependency vulnerability fixes.</description>
+  </item>
+</channel></rss>"""
+
+    monkeypatch.setenv("NEWS_DIGEST_COUNT", "2")
+    get_settings.cache_clear()
+    settings = get_settings()
+
+    wp_feed = FeedSource(
+        name="TechCrunch",
+        url="https://techcrunch.com/wp-json/wp/v2/posts",
+        domain="techcrunch.com",
+        default_category="tech",
+        kind="wp_json",
+    )
+    gn_feed = FeedSource(
+        name="Google News Tech",
+        url="https://news.google.com/rss/topics/tech",
+        domain="news.google.com",
+        default_category="tech",
+        kind="rss",
+    )
+    service = NewsResearchService(settings=settings, feeds=(wp_feed, gn_feed))
+
+    wp_cands = service.parse_wp_json_content(
+        feed_source=wp_feed,
+        raw_json=wp_payload,
+        now_utc=now_utc,
+        freshness_hours=48,
+        excluded_canonical_urls=set(),
+    )
+    assert len(wp_cands) == 3
+    assert wp_cands[0].image_url == "https://techcrunch.com/img/nvidia-hero.jpg"
+    assert wp_cands[1].image_url == "https://techcrunch.com/img/snowflake.jpg"
+
+    gn_cands = service.parse_feed_content(
+        feed_source=gn_feed,
+        raw_xml=google_news_rss,
+        now_utc=now_utc,
+        freshness_hours=48,
+        excluded_canonical_urls=set(),
+    )
+    assert len(gn_cands) == 1
+    assert "GitHub Blog" in gn_cands[0].source_name
+
+    all_cands = wp_cands + gn_cands
+
+    async def _fake_fetch(*, excluded_canonical_urls=None, excluded_titles=(), **_kwargs):
+        excl = excluded_canonical_urls or set()
+        filtered = [c for c in all_cands if c.canonical_url not in excl]
+        return service.deduplicate_and_sort_candidates(
+            filtered, excluded_titles=excluded_titles
+        )
+
+    monkeypatch.setattr(service, "fetch_verified_candidates", _fake_fetch)
+
+    factory = get_session_factory()
+    async with factory() as session:
+        repo = GenerationRepository(session)
+        d1 = await service.create_daily_digest(repo, trigger_source="telegram_cmd")
+        d1_urls = {i.canonical_url for i in d1.items}
+        assert len(d1_urls) == 2
+
+        # Second call MUST NOT repeat stories already shown in d1!
+        d2 = await service.create_daily_digest(repo, trigger_source="telegram_refresh")
+        d2_urls = {i.canonical_url for i in d2.items}
+        assert len(d2_urls) == 2
+        assert d1_urls.isdisjoint(d2_urls)
+
+
+@pytest.mark.asyncio
+async def test_article_html_enrichment_and_seamless_story_editorial_templates(
+    isolated_env, monkeypatch
+):
+    import io
+    from PIL import Image
+    from app.image_processing.story_editorial_renderer import (
+        StoryEditorialRenderer,
+        _find_browser_executable,
+    )
+    from app.schemas.content_plan import StoryEditorialSpec
+
+    html_sample = """<html><head>
+    <meta property="og:image" content="https://cdn.example.com/official-hero.jpg" />
+    </head><body>
+    <p>Cookie preferences notice</p>
+    <p>Jio Platforms and Accenture formed a $480 million joint venture to build enterprise AI tools across the US and Europe starting mid-2027.</p>
+    </body></html>"""
+
+    og_url = NewsResearchService._extract_meta_image_from_html(
+        html_sample, "https://example.com/article"
+    )
+    assert og_url == "https://cdn.example.com/official-hero.jpg"
+    lead = NewsResearchService._extract_lead_paragraphs_from_html(html_sample)
+    assert "$480 million joint venture" in lead
+
+    hero_img = Image.new("RGB", (800, 600), color=(35, 95, 165))
+    hbuf = io.BytesIO()
+    hero_img.save(hbuf, format="PNG")
+    hero_bytes = hbuf.getvalue()
+
+    settings = get_settings()
+    renderer = StoryEditorialRenderer(settings=settings)
+
+    for style, expected_bg in (
+        ("dark_hero_fade", (5, 14, 38)),
+        ("light_editorial_split", (247, 243, 238)),
+        ("dark_centered_visual", (5, 14, 38)),
+    ):
+        spec = StoryEditorialSpec(
+            template_style=style,  # type: ignore[arg-type]
+            headline="Jio Enters US AI Market",
+            headline_highlights=["US AI Market"],
+            callout_pill="$480M Venture with Accenture",
+            body_paragraphs=[
+                "Jio Platforms and Accenture launched a $480 million venture to automate enterprise operations by mid-2027."
+            ],
+            body_highlights=["$480 million", "mid-2027"],
+            top_visual_prompt="Clean editorial scene",
+        )
+        png_bytes = await renderer.render_story_card(
+            spec=spec,
+            hero_image_bytes=hero_bytes,
+            target_width=1080,
+            target_height=1920,
+        )
+        with Image.open(io.BytesIO(png_bytes)) as rendered:
+            assert rendered.size == (1080, 1920)
+            # Seamless background on left/right of bottom logo — NO separate black strip!
+            assert rendered.getpixel((60, 1730)) == expected_bg
+            assert rendered.getpixel((1020, 1730)) == expected_bg
+            # Bottom center has exact stamped logo (not empty canvas)
+            assert rendered.getpixel((540, 1730)) != expected_bg
+
+    # If Chrome/Edge is available on this Windows machine, verify Playwright HTML render too
+    if _find_browser_executable():
+        monkeypatch.setenv("STORY_RENDERER_ENGINE", "playwright")
+        get_settings.cache_clear()
+        pw_renderer = StoryEditorialRenderer(settings=get_settings())
+        spec = StoryEditorialSpec(
+            template_style="dark_hero_fade",
+            headline="An AI hacker targeted Perplexity",
+            headline_highlights=["targeted Perplexity"],
+            callout_pill=None,
+            body_paragraphs=[
+                "Perplexity blocked an autonomous attack targeting cloud credentials."
+            ],
+            body_highlights=["autonomous attack"],
+            top_visual_prompt="Server room photo",
+        )
+        pw_png = await pw_renderer.render_story_card(
+            spec=spec, hero_image_bytes=hero_bytes, target_width=1080, target_height=1920
+        )
+        with Image.open(io.BytesIO(pw_png)) as pw_img:
+            assert pw_img.size == (1080, 1920)
+            assert pw_img.getpixel((60, 1730)) == (5, 14, 38)
+            assert pw_img.getpixel((540, 1730)) != (5, 14, 38)
+
+
+@pytest.mark.asyncio
+async def test_dynamic_story_archetypes_tone_detection_and_smart_edit_routing(
+    initialized_db, monkeypatch
+):
+    import io
+    from PIL import Image
+    from app.image_processing.story_editorial_renderer import (
+        StoryEditorialRenderer,
+        _find_browser_executable,
+        detect_hero_image_tone,
+    )
+    from app.schemas.content_plan import ContentPlan, SlidePlan, StoryEditorialSpec
+    from app.schemas.design_system import ColorPalette, DesignSystem
+    from app.schemas.visual_plan import SlideVisualPlan
+    from app.services.image_generation_service import ImageGenerationService
+    from app.services.storage_service import _MEMORY_STORE
+    from app.workers.generation_worker import run_single_slide_regeneration
+
+    # 1. Brightness tone detector catches bright/white-background photos
+    white_buf = io.BytesIO()
+    Image.new("RGB", (600, 400), (248, 248, 248)).save(white_buf, format="PNG")
+    assert detect_hero_image_tone(white_buf.getvalue()) == "light"
+
+    dark_buf = io.BytesIO()
+    Image.new("RGB", (600, 400), (14, 22, 42)).save(dark_buf, format="PNG")
+    assert detect_hero_image_tone(dark_buf.getvalue()) == "dark"
+
+    # 2. All 5 archetypes + 4 font pairs render cleanly at 1080x1920
+    if _find_browser_executable():
+        monkeypatch.setenv("STORY_RENDERER_ENGINE", "playwright")
+        monkeypatch.setenv("STORY_RENDERER_DPI_SCALE", "2")
+        get_settings.cache_clear()
+        renderer = StoryEditorialRenderer(settings=get_settings())
+        cases = [
+            ("top_fade_editorial", "modern_sans", "#050E26", "#FFFFFF", "#E8EEF8", "#00E5FF"),
+            ("split_editorial", "editorial_serif", "#F7F3EE", "#081229", "#18181B", "#08405D"),
+            ("inset_framed_card", "condensed_tech", "#0B1320", "#FFFFFF", "#E2E8F0", "#38BDF8"),
+            ("centered_showcase", "punchy_geometric", "#071E22", "#FFFFFF", "#E6F4F1", "#34D399"),
+            ("full_bleed_overlay", "condensed_tech", "#090D16", "#FFFFFF", "#F1F5F9", "#F59E0B"),
+        ]
+        for arch, fpair, bg, tc, bc, ac in cases:
+            spec = StoryEditorialSpec(
+                layout_archetype=arch,  # type: ignore[arg-type]
+                font_pair=fpair,  # type: ignore[arg-type]
+                bg_color=bg,
+                text_color=tc,
+                body_color=bc,
+                accent_color=ac,
+                headline="Dynamic Layout Verification Headline",
+                headline_highlights=["Verification"],
+                body_paragraphs=["Crisp dynamic typography and balanced bottom branding."],
+                body_highlights=["balanced bottom"],
+                top_visual_prompt="Clean tech office scene",
+            )
+            out_png = await renderer.render_story_card(
+                spec=spec, hero_image_bytes=dark_buf.getvalue()
+            )
+            with Image.open(io.BytesIO(out_png)) as im:
+                assert im.size == (1080, 1920)
+
+    # 3. Smart [Edit Image] router distinguishes spacing/text edits vs visual edits
+    monkeypatch.setenv("STORY_RENDERER_ENGINE", "pillow")
+    get_settings.cache_clear()
+    settings = get_settings()
+
+    factory = get_session_factory()
+    cp = ContentPlan(
+        title="Smart Edit Test",
+        content_type="story",
+        language="English",
+        topic="AI",
+        audience="Developers",
+        tone="Editorial",
+        objective="Inform",
+        total_slides=1,
+        content_summary="Test summary",
+        story_editorial=StoryEditorialSpec(
+            layout_archetype="top_fade_editorial",
+            font_pair="modern_sans",
+            headline="Original Small Headline",
+            headline_highlights=["Headline"],
+            body_paragraphs=["Original body text paragraph."],
+            body_highlights=[],
+            top_visual_prompt="Clean photo",
+        ),
+        slides=[
+            SlidePlan(
+                slide_number=1,
+                slide_role="Frame",
+                headline="Original Small Headline",
+                supporting_text="Original body text paragraph.",
+                key_message="Original",
+            )
+        ],
+    )
+    ds = DesignSystem(
+        design_theme="Dark Tech",
+        design_description="Minimalist",
+        color_palette=ColorPalette(
+            primary="#050E26",
+            secondary="#0B1320",
+            accent="#00E5FF",
+            background="#050E26",
+            surface="#050E26",
+            text_primary="#FFFFFF",
+            text_secondary="#E8EEF8",
+        ),
+        background_style="Solid navy",
+        typography_style="Bold sans",
+        visual_art_style="Photography",
+        lighting_style="Clean",
+        composition_rules="Balanced",
+        spacing_rules="Balanced",
+        branding_rules="Bottom logo",
+        visual_consistency_rules="Cohesive",
+        text_rendering_rules="Crisp",
+        negative_visual_rules="No clutter",
+    )
+    vp = SlideVisualPlan(
+        slide_number=1,
+        visual_concept="Test",
+        subject="Tech",
+        environment="Studio",
+        composition="Editorial",
+        camera_view="Medium",
+        lighting="Clean",
+        background="Dark",
+        color_palette="Navy cyan",
+        typography_direction="No baked text",
+        image_prompt="Clean photo",
+        negative_prompt="blurry",
+        layout_type="editorial",
+        aspect_ratio="4:3",
+    )
+
+    _MEMORY_STORE["memory://gen_smart_edit/hero_1.png"] = dark_buf.getvalue()
+    async with factory() as session:
+        repo = GenerationRepository(session)
+        await repo.create_generation(
+            generation_id="gen_smart_edit",
+            original_input="AI story",
+            content_type="story",
+            image_count=1,
+        )
+        await repo.save_generation_plans(
+            "gen_smart_edit",
+            content_plan=cp.model_dump(),
+            design_system=ds.model_dump(),
+            visual_plans=[vp.model_dump()],
+        )
+        await repo.update_slide_image(
+            "gen_smart_edit",
+            1,
+            status="completed",
+            original_generated_path="memory://gen_smart_edit/hero_1.png",
+            final_image_path="memory://gen_smart_edit/slide_1.png",
+        )
+        await repo.update_generation_status(
+            "gen_smart_edit", status="completed", current_stage="Completed", progress=100
+        )
+
+    img_gen_calls = {"count": 0}
+    orig_generate = ImageGenerationService.generate
+
+    async def _counting_generate(self, payload):
+        img_gen_calls["count"] += 1
+        return await orig_generate(self, payload)
+
+    monkeypatch.setattr(ImageGenerationService, "generate", _counting_generate)
+
+    # A) Layout/spacing/font-size edit does NOT invoke AI image generation
+    await run_single_slide_regeneration(
+        generation_id="gen_smart_edit",
+        slide_number=1,
+        correction_instructions="space kam kro, text bada kro",
+        edit_current_image=True,
+        settings=settings,
+    )
+    assert img_gen_calls["count"] == 0
+
+    async with factory() as session:
+        repo = GenerationRepository(session)
+        rec = await repo.get_generation("gen_smart_edit")
+        assert rec is not None and rec.plans_json
+        updated_se = json.loads(rec.plans_json)["content_plan"]["story_editorial"]
+        assert updated_se["headline_size_px"] == 96
+        assert updated_se["logo_gap_px"] == 36
+
+    # B) Visual/photo edit triggers ImageGenerationService AND re-renders Story card
+    await run_single_slide_regeneration(
+        generation_id="gen_smart_edit",
+        slide_number=1,
+        correction_instructions="change top photo to a dark server room",
+        edit_current_image=True,
+        settings=settings,
+    )
+    assert img_gen_calls["count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_story_overflow_never_clips_logo_and_telegram_published_lock(
+    initialized_db, monkeypatch
+):
+    import io
+    from PIL import Image
+    from app.image_processing.story_editorial_renderer import (
+        StoryEditorialRenderer,
+        _find_browser_executable,
+    )
+    from app.schemas.content_plan import StoryEditorialSpec
+
+    # 1. Verify Playwright auto-fit script protects bottom logo even under extreme oversized text
+    from app.image_processing.story_editorial_renderer import (
+        build_story_editorial_html,
+        resolve_story_spec,
+    )
+
+    dark_muted = StoryEditorialSpec(
+        layout_archetype="top_fade_editorial",
+        bg_color="#050E26",
+        text_color="#FFFFFF",
+        body_color="#94A3B8",
+        headline="Sample Headline",
+        body_paragraphs=["Sample body copy."],
+        top_visual_prompt="Clean dark server room",
+    )
+    assert resolve_story_spec(dark_muted).body_color == "#FFFFFF"
+
+    if _find_browser_executable():
+        monkeypatch.setenv("STORY_RENDERER_ENGINE", "playwright")
+        get_settings.cache_clear()
+        renderer = StoryEditorialRenderer(settings=get_settings())
+        hero_buf = io.BytesIO()
+        Image.new("RGB", (800, 600), (20, 40, 80)).save(hero_buf, format="PNG")
+        html_preview = build_story_editorial_html(
+            spec=dark_muted, hero_image_bytes=hero_buf.getvalue(), logo_path=None
+        )
+        assert '<div class="divider">' not in html_preview
+        extreme_spec = StoryEditorialSpec(
+            layout_archetype="top_fade_editorial",
+            font_pair="modern_sans",
+            hero_height_pct=52,
+            headline_size_px=120,
+            body_size_px=58,
+            content_gap_px=48,
+            logo_gap_px=140,
+            headline="Ultra Massive Multi-Line Enterprise Cloud Security Architecture Update Announcement",
+            headline_highlights=["Enterprise Cloud"],
+            callout_pill="$999M Mega Enterprise Deal",
+            body_paragraphs=[
+                "A very long verified summary testing extreme vertical space constraints to ensure the bottom brand logo never gets clipped outside the 1920px canvas.",
+                "Second long paragraph reinforcing verified enterprise facts and scale.",
+            ],
+            body_highlights=["1920px"],
+            top_visual_prompt="Dark datacenter",
+        )
+        out_png = await renderer.render_story_card(
+            spec=extreme_spec, hero_image_bytes=hero_buf.getvalue()
+        )
+        with Image.open(io.BytesIO(out_png)) as im:
+            assert im.size == (1080, 1920)
+            # Bottom center retains logo pixels rather than plain navy background
+            has_logo_pixels = any(
+                im.getpixel((540, y)) != (5, 14, 38) for y in range(1650, 1875, 15)
+            )
+            assert has_logo_pixels
+
+    # 2. Verify Telegram published lock blocks swsty / edimg & Carousel retry keyboard preserves Carousel
+    monkeypatch.setenv("TELEGRAM_ENABLED", "true")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:test")
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_ID", "777")
+    get_settings.cache_clear()
+    settings = get_settings()
+
+    sent_payloads: list[dict] = []
+
+    def _tg_handler(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        body = json.loads(request.content.decode("utf-8")) if request.content else {}
+        sent_payloads.append({"method": method, "body": body})
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 10}})
+
+    factory = get_session_factory()
+    async with factory() as session:
+        repo = GenerationRepository(session)
+        await repo.create_generation(
+            generation_id="gen_pub_locked",
+            original_input="Published story",
+            content_type="story",
+            image_count=1,
+        )
+        await repo.update_generation_automation(
+            "gen_pub_locked", ig_publish_status="published", approval_status="approved"
+        )
+
+        await repo.create_generation(
+            generation_id="gen_car_retry",
+            original_input="Carousel retry",
+            content_type="carousel",
+            image_count=3,
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_tg_handler)) as mock_tg:
+        bot = TelegramBotService(settings=settings, http_client=mock_tg)
+        await bot.process_update(
+            {
+                "update_id": 10,
+                "callback_query": {
+                    "id": "cb_lock",
+                    "data": "edimg:gen_pub_locked",
+                    "message": {"message_id": 1, "chat": {"id": 777}},
+                },
+            }
+        )
+        ack = next(p for p in sent_payloads if p["method"] == "answerCallbackQuery")
+        assert "Already published" in ack["body"]["text"]
+
+        # Trigger failing IG publish on Carousel (wrong IG creds when not in mock) -> retry keyboard stays Carousel
+        monkeypatch.setenv("DEV_MOCK_MODE", "false")
+        monkeypatch.setenv("INSTAGRAM_ENABLED", "false")
+        get_settings.cache_clear()
+        bot.configure(get_settings())
+
+        sent_payloads.clear()
+        await bot.process_update(
+            {
+                "update_id": 11,
+                "callback_query": {
+                    "id": "cb_car_fail",
+                    "data": "appr:gen_car_retry",
+                    "message": {"message_id": 2, "chat": {"id": 777}},
+                },
+            }
+        )
+        retry_msg = next(p for p in sent_payloads if p["method"] == "sendMessage")
+        kb_text = json.dumps(retry_msg["body"].get("reply_markup", {}))
+        assert "Approve & Post Carousel" in kb_text

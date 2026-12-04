@@ -9,6 +9,10 @@ from app.config import Settings, get_settings
 from app.database.repository import GenerationRepository
 from app.database.session import get_session_factory
 from app.graph.state import GenerationState
+from app.image_processing.story_editorial_renderer import (
+    StoryEditorialRenderer,
+    detect_hero_image_tone,
+)
 from app.image_processing.validator import ImageValidator
 from app.prompts.correction import build_corrected_image_prompt
 from app.schemas.quality import QualityReview, SlideReview
@@ -71,6 +75,7 @@ class WorkflowNodes:
         )
         self.image_gen = image_gen or ImageGenerationService(self.storage, self.settings)
         self.compositor = compositor or CompositorService(self.storage, self.settings)
+        self.story_renderer = StoryEditorialRenderer(self.settings)
         self.quality_service = quality_service or QualityReviewService(
             self.gemini, self.settings
         )
@@ -192,6 +197,10 @@ class WorkflowNodes:
             }
 
             news_meta = state.get("news_meta")
+            official_bytes = state.get("official_image_bytes")
+            hero_tone_hint = (
+                detect_hero_image_tone(official_bytes) if official_bytes else None
+            )
             bundle = await self.visual_planner.plan_unified(
                 original_input=state["original_input"],
                 content_type=state["content_type"],
@@ -202,6 +211,7 @@ class WorkflowNodes:
                 reference_files=ref_files,
                 ref_bytes=ref_bytes_list,
                 news_meta=news_meta,
+                hero_tone_hint=hero_tone_hint,
             )
 
             formatted_caption = _format_instagram_caption(bundle.content_plan, news_meta)
@@ -311,19 +321,55 @@ class WorkflowNodes:
             )
 
             try:
-                raw_output = await self.image_gen.generate(payload)
-                raw_bytes = (
-                    raw_output.read_bytes()
-                    if isinstance(raw_output, Path)
-                    else bytes(raw_output)
+                content_plan = state.get("content_plan")
+                story_spec = (
+                    getattr(content_plan, "story_editorial", None)
+                    if content_plan is not None
+                    else None
                 )
-                final_bytes = self.compositor.finalize_slide_bytes(
-                    raw_bytes=raw_bytes,
-                    slide_number=slide_num,
-                    target_width=state["target_width"],
-                    target_height=state["target_height"],
-                    content_type=state.get("content_type"),
+                is_story_editorial = (
+                    state.get("content_type") == "story"
+                    and story_spec is not None
+                    and slide_num == 1
                 )
+
+                hero_url: str | None = None
+                if is_story_editorial:
+                    official_bytes = state.get("official_image_bytes")
+                    if official_bytes:
+                        raw_bytes = bytes(official_bytes)
+                    else:
+                        raw_output = await self.image_gen.generate(payload)
+                        raw_bytes = (
+                            raw_output.read_bytes()
+                            if isinstance(raw_output, Path)
+                            else bytes(raw_output)
+                        )
+                    hero_url = await self.storage.upload_image_bytes(
+                        generation_id=gen_id,
+                        public_name=f"hero_{slide_num}",
+                        image_bytes=raw_bytes,
+                    )
+                    final_bytes = await self.story_renderer.render_story_card(
+                        spec=story_spec,
+                        hero_image_bytes=raw_bytes,
+                        target_width=state["target_width"],
+                        target_height=state["target_height"],
+                    )
+                else:
+                    raw_output = await self.image_gen.generate(payload)
+                    raw_bytes = (
+                        raw_output.read_bytes()
+                        if isinstance(raw_output, Path)
+                        else bytes(raw_output)
+                    )
+                    final_bytes = self.compositor.finalize_slide_bytes(
+                        raw_bytes=raw_bytes,
+                        slide_number=slide_num,
+                        target_width=state["target_width"],
+                        target_height=state["target_height"],
+                        content_type=state.get("content_type"),
+                    )
                 val = ImageValidator.validate_image_bytes(
                     slide_number=slide_num,
                     image_bytes=final_bytes,
@@ -362,6 +408,7 @@ class WorkflowNodes:
                     gen_id,
                     slide_num,
                     status="completed",
+                    original_generated_path=hero_url,
                     final_image_path=stored_url,
                     clear_error=True,
                 )

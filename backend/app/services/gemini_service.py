@@ -18,6 +18,8 @@ from app.schemas.content_plan import (
     ContentPlan,
     ContentUnderstanding,
     SlidePlan,
+    StoryEditDecision,
+    StoryEditorialSpec,
 )
 from app.schemas.design_system import ColorPalette, DesignSystem
 from app.schemas.news import (
@@ -227,6 +229,20 @@ class GeminiService:
                 )
                 for i in range(1, count + 1)
             ]
+            story_editorial = None
+            if "story_editorial" in prompt:
+                story_editorial = StoryEditorialSpec(
+                    template_style="dark_hero_fade",
+                    headline="Mock Verified AI Tech Update",
+                    headline_highlights=["Verified AI"],
+                    callout_pill=None,
+                    body_paragraphs=[
+                        "Grounded summary extracted strictly from verified news source excerpts."
+                    ],
+                    body_highlights=["verified news"],
+                    top_visual_prompt="Editorial real-world developer workstation photograph, no text, no watermark.",
+                )
+
             return LeanUnifiedPlanBundle(
                 mode="creative",
                 title="Mock Editorial Series",
@@ -238,6 +254,7 @@ class GeminiService:
                 lighting_style="Soft diffused directional studio lighting",
                 instagram_caption="Mock editorial insight crafted for Instagram.",
                 hashtags=["#AI", "#TechNews", "#Innovation"],
+                story_editorial=story_editorial,
                 references=refs,
                 slides=slides,
             )  # type: ignore[return-value]
@@ -452,6 +469,45 @@ class GeminiService:
             return CaptionRewriteOutput(
                 instagram_caption="Updated verified tech breakdown tailored to your instructions.",
                 hashtags=["#AI", "#TechNews", "#DataAnalytics", "#Innovation"],
+            )  # type: ignore[return-value]
+
+        if response_schema is StoryEditDecision:
+            req_match = re.search(
+                r'User\'s Edit Request:\s*"""\s*(.*?)\s*"""', prompt, flags=re.DOTALL
+            )
+            user_edit_only = (req_match.group(1) if req_match else prompt).lower()
+            wants_visual = any(
+                w in user_edit_only
+                for w in ("photo", "picture", "visual", "soldier", "server", "background scene")
+            )
+            return StoryEditDecision(
+                edit_visual=wants_visual,
+                edit_layout_or_text=True,
+                visual_correction_prompt="Cleaner editorial subject matching user edit." if wants_visual else "",
+                regenerate_fresh_visual=False,
+                updated_spec=StoryEditorialSpec(
+                    layout_archetype="top_fade_editorial",
+                    font_pair="condensed_tech",
+                    bg_color="#050E26",
+                    text_color="#FFFFFF",
+                    body_color="#FFFFFF",
+                    accent_color="#00E5FF",
+                    hero_height_pct=48,
+                    headline_size_px=96,
+                    body_size_px=48,
+                    content_gap_px=20,
+                    logo_gap_px=36,
+                    logo_bottom_margin_px=105,
+                    headline="Updated Verified Tech Headline",
+                    headline_highlights=["Verified Tech"],
+                    callout_pill=None,
+                    body_paragraphs=[
+                        "Updated larger typography and tightened vertical spacing applied cleanly."
+                    ],
+                    body_highlights=["larger typography"],
+                    top_visual_prompt="Clean realistic tech workplace photo, no text.",
+                ),
+                change_summary="Adjusted spacing, font pairing, and larger text sizes.",
             )  # type: ignore[return-value]
 
         raise ConfigurationAppError(f"Unsupported mock schema: {response_schema.__name__}")

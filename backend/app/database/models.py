@@ -154,6 +154,7 @@ class NewsItemRecord(Base):
     summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
     verified_facts_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
     why_relevant: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    image_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(32), default="available", nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, nullable=False

@@ -3,14 +3,17 @@
 import asyncio
 import calendar
 import html
+import io
+import json
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Iterable
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from typing import Iterable, Literal
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 import feedparser
 import httpx
+from PIL import Image
 
 from app.config import Settings, get_settings
 from app.database.models import NewsDigestRecord
@@ -19,6 +22,7 @@ from app.prompts.news_selector import build_news_selector_prompt
 from app.schemas.news import (
     NewsCategory,
     NewsRankingBundle,
+    NewsSourceSnapshot,
     RankedNewsItemOutput,
     RawNewsCandidate,
 )
@@ -60,48 +64,57 @@ _BLOCKED_DOMAINS = {
 }
 
 _TECH_KEYWORDS = (
-    "ai",
     "artificial intelligence",
-    "llm",
-    "model",
+    "machine learning",
+    "deep learning",
+    "large language model",
+    "neural network",
+    "generative ai",
+    "ai agent",
     "gemini",
     "openai",
     "anthropic",
     "claude",
-    "gpt",
-    "machine learning",
-    "neural",
+    "chatgpt",
     "nvidia",
-    "gpu",
-    "chip",
     "semiconductor",
     "cloud",
     "kubernetes",
-    "aws",
-    "azure",
     "google cloud",
     "cybersecurity",
-    "security",
     "vulnerability",
-    "data",
-    "analytics",
+    "ransomware",
+    "data analytics",
+    "data engineering",
+    "big data",
     "database",
     "postgres",
     "snowflake",
     "databricks",
-    "spark",
-    "warehouse",
+    "apache spark",
+    "data warehouse",
     "lakehouse",
-    "sql",
     "python",
-    "rust",
     "software",
-    "agent",
-    "api",
+    "devops",
     "open source",
     "open-source",
-    "it ",
-    "enterprise",
+    "enterprise it",
+    "information technology",
+    "microsoft",
+    "google",
+    "amazon web services",
+    "github",
+    "meta ai",
+    "mistral",
+    "hugging face",
+    "deepmind",
+    "quantum",
+)
+
+_TECH_WORD_PATTERNS = re.compile(
+    r"\b(?:ai|llm|llms|gpt|gpt-5|gpt-4|api|apis|sql|gpu|gpus|cpu|cpus|aws|saas|pqc|agi)\b",
+    flags=re.IGNORECASE,
 )
 
 _STOPWORDS = {
@@ -139,9 +152,33 @@ class FeedSource:
     domain: str
     default_category: NewsCategory
     credibility_weight: int = 10
+    kind: Literal["rss", "wp_json"] = "rss"
 
 
 DEFAULT_TRUSTED_FEEDS: tuple[FeedSource, ...] = (
+    FeedSource(
+        name="Google News Tech",
+        url="https://news.google.com/rss/topics/CAAqJggKIiBDQkFTRWdvSUwyMHZNRGRqTVhZU0FtVnVHZ0pWVXlnQVAB?hl=en-US&gl=US&ceid=US:en",
+        domain="news.google.com",
+        default_category="tech",
+        credibility_weight=14,
+    ),
+    FeedSource(
+        name="TechCrunch",
+        url="https://techcrunch.com/wp-json/wp/v2/posts?per_page=8",
+        domain="techcrunch.com",
+        default_category="tech",
+        credibility_weight=14,
+        kind="wp_json",
+    ),
+    FeedSource(
+        name="Artificial Intelligence News",
+        url="https://www.artificialintelligence-news.com/wp-json/wp/v2/posts?per_page=8&_embed=1",
+        domain="artificialintelligence-news.com",
+        default_category="ai",
+        credibility_weight=14,
+        kind="wp_json",
+    ),
     FeedSource(
         name="OpenAI News",
         url="https://openai.com/news/rss.xml",
@@ -347,7 +384,9 @@ class NewsResearchService:
     @staticmethod
     def is_tech_relevant(title: str, summary: str) -> bool:
         combined = f" {title} {summary} ".lower()
-        return any(kw in combined for kw in _TECH_KEYWORDS)
+        return bool(_TECH_WORD_PATTERNS.search(combined)) or any(
+            kw in combined for kw in _TECH_KEYWORDS
+        )
 
     @staticmethod
     def _parse_entry_timestamp(entry: dict) -> datetime | None:
@@ -414,8 +453,110 @@ class NewsResearchService:
 
             raw_summary = entry.get("summary") or entry.get("description") or ""
             summary = self.clean_html_text(raw_summary)[:600]
+            relevance_body = "" if feed_source.domain == "news.google.com" else summary
+            if not self.is_tech_relevant(title, relevance_body):
+                continue
+
+            source_label = feed_source.name
+            entry_source = entry.get("source")
+            if isinstance(entry_source, dict) and entry_source.get("title"):
+                pub_label = self.clean_html_text(str(entry_source.get("title")))
+                if pub_label and feed_source.domain == "news.google.com":
+                    source_label = f"{pub_label} (via Google News)"
+
+            media_url: str | None = None
+            for field_name in ("media_content", "media_thumbnail", "enclosures"):
+                media_items = entry.get(field_name)
+                if isinstance(media_items, list) and media_items:
+                    cand_img = (media_items[0].get("url") or media_items[0].get("href") or "").strip()
+                    if cand_img.startswith(("http://", "https://")):
+                        media_url = cand_img
+                        break
+
+            category = self.infer_category(title, summary, feed_source.default_category)
+            candidates.append(
+                RawNewsCandidate(
+                    candidate_id=generate_prefixed_id("cand"),
+                    title=title,
+                    source_name=source_label,
+                    source_domain=self.extract_domain(link) or feed_source.domain,
+                    source_url=link,
+                    canonical_url=canonical,
+                    published_at=published_at,
+                    summary=summary,
+                    category=category,
+                    score_hint=feed_source.credibility_weight,
+                    image_url=media_url,
+                )
+            )
+        return candidates
+
+    def parse_wp_json_content(
+        self,
+        *,
+        feed_source: FeedSource,
+        raw_json: str,
+        now_utc: datetime,
+        freshness_hours: int,
+        excluded_canonical_urls: set[str],
+    ) -> list[RawNewsCandidate]:
+        """Parse official WordPress REST API posts JSON with embedded featured media."""
+        try:
+            posts = json.loads(raw_json)
+        except Exception:
+            return []
+        if not isinstance(posts, list):
+            return []
+
+        cutoff = now_utc - timedelta(hours=freshness_hours)
+        max_future = now_utc + timedelta(hours=1)
+        candidates: list[RawNewsCandidate] = []
+
+        for post in posts:
+            if not isinstance(post, dict):
+                continue
+            link = (post.get("link") or "").strip()
+            raw_title = ((post.get("title") or {}).get("rendered") or "").strip()
+            title = self.clean_html_text(raw_title)
+            if not link or not title or not link.startswith(("http://", "https://")):
+                continue
+            if self.is_domain_blocked(link):
+                continue
+
+            raw_dt = (post.get("date_gmt") or post.get("date") or "").strip()
+            if not raw_dt:
+                continue
+            try:
+                iso = raw_dt.replace("Z", "+00:00")
+                if "+" not in iso and "-" not in iso[10:]:
+                    iso = f"{iso}+00:00"
+                published_at = datetime.fromisoformat(iso).astimezone(timezone.utc)
+            except ValueError:
+                continue
+
+            if published_at < cutoff or published_at > max_future:
+                continue
+
+            canonical = self.canonicalize_url(link)
+            if not canonical or canonical in excluded_canonical_urls:
+                continue
+
+            raw_excerpt = ((post.get("excerpt") or {}).get("rendered") or "").strip()
+            summary = self.clean_html_text(raw_excerpt)[:600]
             if not self.is_tech_relevant(title, summary):
                 continue
+
+            media_url: str | None = None
+            jetpack_img = (post.get("jetpack_featured_media_url") or "").strip()
+            if jetpack_img.startswith(("http://", "https://")):
+                media_url = jetpack_img
+            else:
+                embedded = post.get("_embedded") or {}
+                featured = embedded.get("wp:featuredmedia") or []
+                if isinstance(featured, list) and featured and isinstance(featured[0], dict):
+                    src = (featured[0].get("source_url") or "").strip()
+                    if src.startswith(("http://", "https://")):
+                        media_url = src
 
             category = self.infer_category(title, summary, feed_source.default_category)
             candidates.append(
@@ -430,6 +571,7 @@ class NewsResearchService:
                     summary=summary,
                     category=category,
                     score_hint=feed_source.credibility_weight,
+                    image_url=media_url,
                 )
             )
         return candidates
@@ -449,6 +591,14 @@ class NewsResearchService:
                     "Feed %s returned HTTP %s", feed_source.name, resp.status_code
                 )
                 return []
+            if feed_source.kind == "wp_json":
+                return self.parse_wp_json_content(
+                    feed_source=feed_source,
+                    raw_json=resp.text,
+                    now_utc=now_utc,
+                    freshness_hours=freshness_hours,
+                    excluded_canonical_urls=excluded_canonical_urls,
+                )
             return self.parse_feed_content(
                 feed_source=feed_source,
                 raw_xml=resp.text,
@@ -530,29 +680,57 @@ class NewsResearchService:
         return [item for item in results if item is not None]
 
     def deduplicate_and_sort_candidates(
-        self, candidates: Iterable[RawNewsCandidate]
+        self,
+        candidates: Iterable[RawNewsCandidate],
+        *,
+        excluded_titles: Iterable[str] = (),
+        max_per_domain: int | None = None,
     ) -> list[RawNewsCandidate]:
-        """Remove duplicate canonical URLs & overlapping event headlines; sort best first."""
+        """Deduplicate by URL & headline similarity and interleave across sources for freshness."""
         sorted_raw = sorted(
             candidates,
-            key=lambda c: (c.score_hint, c.published_at.timestamp()),
+            key=lambda c: (c.published_at.timestamp(), c.score_hint),
             reverse=True,
         )
+        prior_titles = list(excluded_titles)
         seen_urls: set[str] = set()
         unique: list[RawNewsCandidate] = []
+        domain_counts: dict[str, int] = {}
+
         for cand in sorted_raw:
             if cand.canonical_url in seen_urls:
                 continue
+            if any(self._titles_similar(cand.title, t) for t in prior_titles):
+                continue
             if any(self._titles_similar(cand.title, prev.title) for prev in unique):
                 continue
+            if max_per_domain is not None:
+                d_key = cand.source_domain or cand.source_name
+                if domain_counts.get(d_key, 0) >= max_per_domain:
+                    continue
+                domain_counts[d_key] = domain_counts.get(d_key, 0) + 1
             seen_urls.add(cand.canonical_url)
             unique.append(cand)
-        return unique
+
+        # Round-robin interleave by source domain so top candidates span different sites
+        buckets: dict[str, list[RawNewsCandidate]] = {}
+        for cand in unique:
+            buckets.setdefault(cand.source_domain or cand.source_name, []).append(cand)
+        interleaved: list[RawNewsCandidate] = []
+        while buckets:
+            for dom in list(buckets.keys()):
+                items = buckets[dom]
+                if items:
+                    interleaved.append(items.pop(0))
+                if not items:
+                    buckets.pop(dom)
+        return interleaved
 
     async def fetch_verified_candidates(
         self,
         *,
         excluded_canonical_urls: set[str] | None = None,
+        excluded_titles: Iterable[str] = (),
         freshness_hours: int | None = None,
         include_hacker_news: bool = True,
     ) -> list[RawNewsCandidate]:
@@ -575,7 +753,11 @@ class NewsResearchService:
             feed_batches = await asyncio.gather(*tasks)
 
         combined = [item for batch in feed_batches for item in batch]
-        return self.deduplicate_and_sort_candidates(combined)
+        return self.deduplicate_and_sort_candidates(
+            combined,
+            excluded_titles=excluded_titles,
+            max_per_domain=self.settings.news_max_per_domain_in_digest,
+        )
 
     async def rank_and_extract_facts(
         self,
@@ -686,12 +868,22 @@ class NewsResearchService:
         used_urls = await repo.get_recent_used_canonical_urls(
             days=self.settings.news_dedup_days
         )
+        shown_urls, shown_titles = await repo.get_recently_shown_news(
+            hours=self.settings.news_shown_cooldown_hours
+        )
+        combined_excluded = used_urls | shown_urls
         candidates = await self.fetch_verified_candidates(
-            excluded_canonical_urls=used_urls
+            excluded_canonical_urls=combined_excluded,
+            excluded_titles=shown_titles,
         )
 
-        # If strict dedup exhausted everything, allow re-checking with excluded=set()
-        # ONLY for unseen within-digest dedup? No — stay fail-closed or widen window carefully.
+        # If strict 36h shown-cooldown exhausted the fresh pool, retry excluding ONLY 7-day picked/published URLs
+        if not candidates and shown_urls:
+            logger.info("Shown-cooldown exhausted fresh pool; retrying with selected/published exclusion only.")
+            candidates = await self.fetch_verified_candidates(
+                excluded_canonical_urls=used_urls
+            )
+
         if not candidates:
             raise AppError(
                 "No verified fresh AI/IT/Tech/Data news articles passed checks.",
@@ -735,6 +927,7 @@ class NewsResearchService:
                     "summary": cand.summary,
                     "verified_facts": ranked.verified_facts,
                     "why_relevant": ranked.why_relevant,
+                    "image_url": cand.image_url,
                 }
             )
 
@@ -745,3 +938,166 @@ class NewsResearchService:
             telegram_chat_id=telegram_chat_id,
             items=item_rows,
         )
+
+    @staticmethod
+    def _extract_meta_image_from_html(html_text: str, base_url: str) -> str | None:
+        patterns = (
+            r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
+            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']',
+            r'<meta[^>]+name=["\']twitter:image["\'][^>]+content=["\']([^"\']+)["\']',
+            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+name=["\']twitter:image["\']',
+        )
+        for pat in patterns:
+            m = re.search(pat, html_text, flags=re.IGNORECASE)
+            if m:
+                raw_url = html.unescape(m.group(1).strip())
+                resolved = urljoin(base_url, raw_url)
+                if resolved.startswith(("http://", "https://")) and not any(
+                    bad in resolved.lower()
+                    for bad in ("favicon", "logo-icon", "sprite", "1x1", "placeholder", "lh3.googleusercontent.com/J6_coFbogxhRI9iM")
+                ):
+                    return resolved
+        return None
+
+    @classmethod
+    def _extract_lead_paragraphs_from_html(cls, html_text: str) -> str:
+        raw_ps = re.findall(r"<p\b[^>]*>(.*?)</p>", html_text, flags=re.IGNORECASE | re.DOTALL)
+        cleaned: list[str] = []
+        for raw_p in raw_ps:
+            text = cls.clean_html_text(raw_p)
+            if len(text) < 45:
+                continue
+            low = text.lower()
+            if any(
+                skip in low
+                for skip in (
+                    "cookie",
+                    "subscribe",
+                    "sign up",
+                    "javascript",
+                    "all rights reserved",
+                    "privacy policy",
+                )
+            ):
+                continue
+            cleaned.append(text)
+            if len(" ".join(cleaned)) >= 900 or len(cleaned) >= 4:
+                break
+        return "\n".join(cleaned)
+
+    @staticmethod
+    def _validate_official_image_bytes(raw_bytes: bytes) -> bytes | None:
+        try:
+            with Image.open(io.BytesIO(raw_bytes)) as img:
+                img.load()
+                if img.width < 520 or img.height < 250:
+                    return None
+                if img.format not in ("JPEG", "PNG", "WEBP"):
+                    return None
+                rgb = img.convert("RGB")
+                extrema = rgb.getextrema()
+                if all((hi - lo) < 8 for lo, hi in extrema):
+                    return None
+                out = io.BytesIO()
+                rgb.save(out, format="PNG")
+                return out.getvalue()
+        except Exception:
+            return None
+
+    @staticmethod
+    async def resolve_google_news_url(url: str) -> str:
+        """Resolve JS-based news.google.com/rss/articles redirects cleanly via headless browser."""
+        if urlparse(url).netloc.lower() != "news.google.com":
+            return url
+        try:
+            from app.image_processing.story_editorial_renderer import (
+                _find_browser_executable,
+            )
+            from playwright.async_api import async_playwright
+
+            executable = _find_browser_executable()
+            async with async_playwright() as p:
+                launch_kwargs: dict = {
+                    "headless": True,
+                    "args": ["--no-sandbox", "--disable-gpu"],
+                }
+                if executable:
+                    launch_kwargs["executable_path"] = executable
+                browser = await p.chromium.launch(**launch_kwargs)
+                try:
+                    page = await browser.new_page()
+                    await page.goto(url, wait_until="domcontentloaded", timeout=10000)
+                    if "news.google.com" in page.url:
+                        await page.wait_for_url(
+                            lambda u: "news.google.com" not in u,
+                            wait_until="domcontentloaded",
+                            timeout=8000,
+                        )
+                    resolved = (page.url or "").strip()
+                    if resolved.startswith(("http://", "https://")) and "news.google.com" not in resolved:
+                        return resolved
+                finally:
+                    await browser.close()
+        except Exception as exc:
+            logger.debug("Google News URL resolution fallback triggered: %s", exc)
+        return url
+
+    async def enrich_selected_article(
+        self,
+        snapshot: NewsSourceSnapshot,
+        *,
+        fetch_image: bool = True,
+    ) -> tuple[NewsSourceSnapshot, bytes | None]:
+        """Fetch verified article page metadata (og:image + lead facts) when selected."""
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        }
+        timeout = httpx.Timeout(self.settings.news_fetch_timeout_seconds)
+        target_url = await self.resolve_google_news_url(snapshot.source_url)
+        if self.is_domain_blocked(target_url):
+            target_url = snapshot.source_url
+
+        official_url = snapshot.official_image_url
+        excerpt = snapshot.article_excerpt or ""
+        img_bytes: bytes | None = None
+
+        try:
+            async with httpx.AsyncClient(timeout=timeout, headers=headers) as client:
+                if not official_url or not excerpt:
+                    try:
+                        resp = await client.get(target_url, follow_redirects=True)
+                        if resp.status_code == 200 and "text/html" in (
+                            resp.headers.get("content-type") or ""
+                        ):
+                            final_url = str(resp.url)
+                            page_html = resp.text[:350_000]
+                            if not official_url:
+                                official_url = self._extract_meta_image_from_html(
+                                    page_html, final_url
+                                )
+                            if not excerpt:
+                                excerpt = self._extract_lead_paragraphs_from_html(page_html)
+                    except Exception as exc:
+                        logger.debug("Article HTML enrichment skipped for %s: %s", target_url, exc)
+
+                if fetch_image and official_url:
+                    try:
+                        img_resp = await client.get(official_url, follow_redirects=True)
+                        if img_resp.status_code == 200 and len(img_resp.content) <= 10 * 1024 * 1024:
+                            img_bytes = self._validate_official_image_bytes(img_resp.content)
+                            if img_bytes is None:
+                                official_url = None
+                    except Exception as exc:
+                        logger.debug("Failed downloading official image %s: %s", official_url, exc)
+                        official_url = None
+        except Exception as exc:
+            logger.debug("Enrichment client error: %s", exc)
+
+        updated = snapshot.model_copy(
+            update={
+                "source_url": target_url,
+                "official_image_url": official_url,
+                "article_excerpt": excerpt,
+            }
+        )
+        return updated, img_bytes

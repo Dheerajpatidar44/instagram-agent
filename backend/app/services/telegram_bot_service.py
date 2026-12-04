@@ -12,6 +12,11 @@ from app.config import Settings, get_settings
 from app.database.models import GenerationRecord, NewsDigestRecord
 from app.database.repository import GenerationRepository
 from app.database.session import get_session_factory
+from app.image_processing.story_editorial_renderer import (
+    StoryEditorialRenderer,
+    resolve_story_spec,
+)
+from app.schemas.content_plan import StoryEditorialSpec
 from app.schemas.news import CaptionRewriteOutput, NewsSourceSnapshot
 from app.services.gemini_service import GeminiService
 from app.services.instagram_publisher_service import InstagramPublisherService
@@ -51,6 +56,7 @@ class TelegramBotService:
         self._polling_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
         self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._active_render_locks: set[str] = set()
 
     def configure(self, settings: Settings) -> None:
         """Update settings across child services consistently."""
@@ -259,6 +265,24 @@ class TelegramBotService:
         )
         return int((resp.get("result") or {}).get("message_id") or 0)
 
+    async def _send_hd_document(
+        self, *, chat_id: str, image_uri: str, filename: str, caption: str
+    ) -> None:
+        """Send uncompressed 1080x1920 PNG as a Telegram document so text stays crisp."""
+        try:
+            img_bytes = await self.storage.fetch_image_bytes(image_uri)
+            await self._api_call(
+                "sendDocument",
+                data={
+                    "chat_id": chat_id,
+                    "caption": caption[:1024],
+                    "disable_notification": "true",
+                },
+                files={"document": (filename, img_bytes, "image/png")},
+            )
+        except Exception as exc:
+            logger.debug("Optional HD document send skipped: %s", exc)
+
     async def _send_carousel_album(
         self, *, chat_id: str, image_uris: list[str]
     ) -> None:
@@ -288,22 +312,41 @@ class TelegramBotService:
         )
 
     @staticmethod
-    def _review_keyboard(generation_id: str, content_type: str) -> dict[str, Any]:
+    def _review_keyboard(
+        generation_id: str,
+        content_type: str,
+        *,
+        is_story_editorial: bool = False,
+    ) -> dict[str, Any]:
         if content_type == "story":
-            return {
-                "inline_keyboard": [
+            rows: list[list[dict[str, str]]] = [
+                [
+                    {
+                        "text": "Approve & Post Story",
+                        "callback_data": f"appr:{generation_id}",
+                    }
+                ]
+            ]
+            if is_story_editorial:
+                rows.append(
                     [
                         {
-                            "text": "Approve & Post Story",
-                            "callback_data": f"appr:{generation_id}",
-                        }
-                    ],
-                    [
-                        {"text": "Edit Image", "callback_data": f"edimg:{generation_id}"},
-                        {"text": "Cancel", "callback_data": f"canc:{generation_id}"},
-                    ],
+                            "text": "Switch Style",
+                            "callback_data": f"swsty:{generation_id}",
+                        },
+                        {
+                            "text": "New AI Visual",
+                            "callback_data": f"swai:{generation_id}",
+                        },
+                    ]
+                )
+            rows.append(
+                [
+                    {"text": "Edit Image", "callback_data": f"edimg:{generation_id}"},
+                    {"text": "Cancel", "callback_data": f"canc:{generation_id}"},
                 ]
-            }
+            )
+            return {"inline_keyboard": rows}
         return {
             "inline_keyboard": [
                 [
@@ -359,6 +402,11 @@ class TelegramBotService:
 
             content_type = record.content_type
             ig_caption = (record.ig_caption or "").strip()
+            plans_blob = json.loads(record.plans_json) if record.plans_json else {}
+            is_story_editorial = bool(
+                content_type == "story"
+                and (plans_blob.get("content_plan") or {}).get("story_editorial")
+            )
             source_line = ""
             if news_meta:
                 s_name = html.escape(news_meta.get("source_name") or "")
@@ -366,7 +414,9 @@ class TelegramBotService:
                 s_title = html.escape(news_meta.get("title") or "")
                 source_line = f"\n\n<b>Source:</b> {s_name} · <a href=\"{s_url}\">Original Article</a>\n<b>Topic:</b> {s_title}"
 
-        keyboard = self._review_keyboard(generation_id, content_type)
+        keyboard = self._review_keyboard(
+            generation_id, content_type, is_story_editorial=is_story_editorial
+        )
         msg_id = 0
 
         if content_type == "story" and not caption_only:
@@ -382,6 +432,13 @@ class TelegramBotService:
                 caption=review_caption,
                 reply_markup=keyboard,
             )
+            if self.settings.telegram_send_hd_document and photo_uri:
+                await self._send_hd_document(
+                    chat_id=chat_id,
+                    image_uri=photo_uri,
+                    filename=f"{generation_id}_story_1080x1920.png",
+                    caption="Full HD uncompressed PNG (1080x1920)",
+                )
         else:
             if not caption_only:
                 image_uris = [img.final_image_path or "" for img in completed_imgs]
@@ -512,6 +569,7 @@ class TelegramBotService:
                     published_at=item.published_at.isoformat(),
                     verified_facts=facts,
                     why_relevant=item.why_relevant,
+                    official_image_url=item.image_url,
                 )
                 item_id = item.id
 
@@ -577,12 +635,151 @@ class TelegramBotService:
                 )
             except Exception as exc:
                 err = html.escape(exc.user_message if isinstance(exc, AppError) else str(exc))
+                retry_type = "story"
+                is_story_ed = False
+                factory = get_session_factory()
+                async with factory() as session:
+                    rec = await GenerationRepository(session).get_generation(gen_id)
+                    if rec:
+                        retry_type = rec.content_type
+                        plans_blob = json.loads(rec.plans_json) if rec.plans_json else {}
+                        is_story_ed = bool(
+                            retry_type == "story"
+                            and (plans_blob.get("content_plan") or {}).get("story_editorial")
+                        )
                 await self.send_message(
                     chat_id,
                     f"<b>Instagram Publish Failed</b> (<code>{html.escape(gen_id)}</code>)\n"
                     f"Error: {err}\n\nYou can retry or inspect settings.",
-                    reply_markup=self._review_keyboard(gen_id, "carousel" if "carousel" in err.lower() else "story"),
+                    reply_markup=self._review_keyboard(
+                        gen_id, retry_type, is_story_editorial=is_story_ed
+                    ),
                 )
+            return
+
+        if action == "swsty" and len(parts) == 2:
+            gen_id = parts[1]
+            if gen_id in self._active_render_locks:
+                await _ack("Already updating this Story, please wait...")
+                return
+            self._active_render_locks.add(gen_id)
+            try:
+                await _ack("Switching Story layout style...")
+                factory = get_session_factory()
+                async with factory() as session:
+                    repo = GenerationRepository(session)
+                    record = await repo.get_generation(gen_id)
+                    if not record or not record.plans_json:
+                        await self.send_message(chat_id, "Story plan not found.")
+                        return
+                    if record.ig_publish_status == "published":
+                        await self.send_message(
+                            chat_id,
+                            f"Generation <code>{html.escape(gen_id)}</code> is already published to Instagram and cannot be modified.",
+                        )
+                        return
+                    plans_blob = json.loads(record.plans_json)
+                    cp_data = plans_blob.get("content_plan") or {}
+                    se_raw = cp_data.get("story_editorial")
+                    if not se_raw:
+                        await self.send_message(
+                            chat_id, "Style switching is available for editorial Story cards only."
+                        )
+                        return
+                    spec = resolve_story_spec(StoryEditorialSpec.model_validate(se_raw))
+                    style_presets = [
+                        ("top_fade_editorial", "modern_sans", "#050E26", "#FFFFFF", "#FFFFFF", "#00E5FF"),
+                        ("split_editorial", "editorial_serif", "#F7F3EE", "#081229", "#18181B", "#08405D"),
+                        ("inset_framed_card", "condensed_tech", "#0B1320", "#FFFFFF", "#FFFFFF", "#38BDF8"),
+                        ("centered_showcase", "punchy_geometric", "#071E22", "#FFFFFF", "#FFFFFF", "#34D399"),
+                        ("full_bleed_overlay", "condensed_tech", "#090D16", "#FFFFFF", "#FFFFFF", "#F59E0B"),
+                    ]
+                    cur_idx = next(
+                        (i for i, p in enumerate(style_presets) if p[0] == spec.layout_archetype),
+                        0,
+                    )
+                    nxt = style_presets[(cur_idx + 1) % len(style_presets)]
+                    updated_spec = spec.model_copy(
+                        update={
+                            "template_style": None,
+                            "layout_archetype": nxt[0],
+                            "font_pair": nxt[1],
+                            "bg_color": nxt[2],
+                            "text_color": nxt[3],
+                            "body_color": nxt[4],
+                            "accent_color": nxt[5],
+                        }
+                    )
+                    cp_data["story_editorial"] = updated_spec.model_dump()
+                    plans_blob["content_plan"] = cp_data
+
+                    slide_1 = next((i for i in record.images if i.slide_number == 1), None)
+                    hero_uri = (
+                        (slide_1.original_generated_path or slide_1.final_image_path)
+                        if slide_1
+                        else None
+                    )
+                    if not hero_uri:
+                        await self.send_message(chat_id, "Hero image missing for re-render.")
+                        return
+
+                    hero_bytes = await self.storage.fetch_image_bytes(hero_uri)
+                    w, h = self.settings.get_dimensions("story")
+                    renderer = StoryEditorialRenderer(self.settings)
+                    new_png = await renderer.render_story_card(
+                        spec=updated_spec,
+                        hero_image_bytes=hero_bytes,
+                        target_width=w,
+                        target_height=h,
+                    )
+                    new_url = await self.storage.upload_slide_bytes(gen_id, 1, new_png)
+                    await repo.save_generation_plans(
+                        gen_id,
+                        content_plan=cp_data,
+                        design_system=plans_blob.get("design_system") or {},
+                        visual_plans=plans_blob.get("visual_plans") or [],
+                    )
+                    await repo.update_slide_image(
+                        gen_id, 1, status="completed", final_image_path=new_url, clear_error=True
+                    )
+
+                await self.send_generation_review(gen_id)
+            finally:
+                self._active_render_locks.discard(gen_id)
+            return
+
+        if action == "swai" and len(parts) == 2:
+            gen_id = parts[1]
+            if gen_id in self._active_render_locks:
+                await _ack("Already updating this Story, please wait...")
+                return
+            factory = get_session_factory()
+            async with factory() as session:
+                rec = await GenerationRepository(session).get_generation(gen_id)
+                if rec and rec.ig_publish_status == "published":
+                    await _ack("Already published to Instagram. Locked.", alert=True)
+                    return
+            self._active_render_locks.add(gen_id)
+            await _ack("Generating a fresh AI editorial visual...")
+            await self.send_message(
+                chat_id,
+                f"Generating a new clean visual for <code>{html.escape(gen_id)}</code>...",
+            )
+            from app.workers.generation_worker import run_single_slide_regeneration
+
+            try:
+                await run_single_slide_regeneration(
+                    generation_id=gen_id,
+                    slide_number=1,
+                    correction_instructions="Generate a fresh concrete text-free editorial visual matching the topic (no cubes, no diagonal neon lines, no logos).",
+                    edit_current_image=False,
+                    settings=self.settings,
+                )
+            except Exception as exc:
+                err = html.escape(exc.user_message if isinstance(exc, AppError) else str(exc))
+                await self.send_message(chat_id, f"<b>Visual refresh failed:</b> {err}")
+            finally:
+                self._active_render_locks.discard(gen_id)
             return
 
         if action == "edimg" and len(parts) == 2:
@@ -593,6 +790,9 @@ class TelegramBotService:
                 record = await repo.get_generation(gen_id)
                 if not record:
                     await _ack("Generation not found.", alert=True)
+                    return
+                if record.ig_publish_status == "published":
+                    await _ack("Already published to Instagram. Editing is locked.", alert=True)
                     return
                 if record.content_type == "story" or record.image_count == 1:
                     await repo.set_telegram_pending_action(
@@ -608,7 +808,10 @@ class TelegramBotService:
                     await self.send_message(
                         chat_id,
                         f"<b>Edit Story Image</b> (<code>{html.escape(gen_id)}</code>)\n"
-                        "Reply with what you want changed (for example: <i>make the headline larger and background darker</i>).\n"
+                        "Reply with ANY design, spacing, text, or visual instruction, for example:\n"
+                        "• <i>space kam kro, text bada kro</i>\n"
+                        "• <i>font serif rakho aur cream theme karo</i>\n"
+                        "• <i>upar ki photo change karke dark server room lagao</i>\n"
                         "Send /cancel to abort.",
                     )
                 else:

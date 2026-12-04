@@ -45,6 +45,7 @@ class DesignAndVisualPlannerAgent:
         reference_files: list[UploadedReferenceInput],
         ref_bytes: list[bytes] | None = None,
         news_meta: NewsSourceSnapshot | None = None,
+        hero_tone_hint: str | None = None,
     ) -> UnifiedPlanBundle:
         """Execute a single lean multimodal Gemini call and hydrate full downstream structures."""
         prompt = build_unified_planning_prompt(
@@ -56,6 +57,7 @@ class DesignAndVisualPlannerAgent:
             height=height,
             reference_files=reference_files,
             news_meta=news_meta,
+            hero_tone_hint=hero_tone_hint,
         )
 
         loaded_bytes = (
@@ -118,6 +120,7 @@ class DesignAndVisualPlannerAgent:
             content_summary=original_input.strip()[:280],
             instagram_caption=lean.instagram_caption,
             hashtags=list(lean.hashtags or []),
+            story_editorial=lean.story_editorial,
             slides=slide_plans,
         )
         normalized_plan = ContentPlannerAgent._enforce_exact_slide_count(
@@ -167,11 +170,23 @@ class DesignAndVisualPlannerAgent:
                 color_palette=f"{lean.primary_color}, {lean.accent_color}, {lean.background_color}",
                 typography_direction="Integrated typography" if s.render_text_in_image else "No text",
                 text_safe_area="bottom",
-                image_prompt=s.image_prompt,
+                image_prompt=(
+                    lean.story_editorial.top_visual_prompt
+                    if (content_type == "story" and s.slide_number == 1 and lean.story_editorial is not None)
+                    else s.image_prompt
+                ),
                 negative_prompt=s.negative_prompt,
                 layout_type="editorial",
-                aspect_ratio=aspect_ratio,
-                render_text_in_image=s.render_text_in_image,
+                aspect_ratio=(
+                    "4:3"
+                    if (content_type == "story" and s.slide_number == 1 and lean.story_editorial is not None)
+                    else aspect_ratio
+                ),
+                render_text_in_image=(
+                    False
+                    if (content_type == "story" and s.slide_number == 1 and lean.story_editorial is not None)
+                    else s.render_text_in_image
+                ),
                 use_reference_ids=s.use_reference_ids,
             )
             for s in lean.slides
@@ -292,8 +307,18 @@ class DesignAndVisualPlannerAgent:
                     use_reference_ids=[],
                 )
             else:
+                target_ratio = (
+                    vp.aspect_ratio
+                    if (
+                        idx == 1
+                        and content_plan.story_editorial is not None
+                        and content_plan.content_type == "story"
+                        and vp.aspect_ratio
+                    )
+                    else aspect_ratio
+                )
                 vp = vp.model_copy(
-                    update={"slide_number": idx, "aspect_ratio": aspect_ratio}
+                    update={"slide_number": idx, "aspect_ratio": target_ratio}
                 )
             result.append(vp)
 

@@ -33,6 +33,7 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("INSTAGRAM_ENABLED", "false")
     monkeypatch.setenv("INSTAGRAM_IG_USER_ID", "")
     monkeypatch.setenv("INSTAGRAM_ACCESS_TOKEN", "")
+    monkeypatch.setenv("STORY_RENDERER_ENGINE", "pillow")
 
     clear_memory_store()
     get_settings.cache_clear()

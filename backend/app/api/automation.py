@@ -147,6 +147,7 @@ async def generate_from_digest_item(
         published_at=item.published_at.isoformat(),
         verified_facts=json.loads(item.verified_facts_json or "[]"),
         why_relevant=item.why_relevant,
+        official_image_url=item.image_url,
     )
 
     service = GenerationService(session, settings=settings)

@@ -36,6 +36,7 @@ class NormalizedGenerationRequest(BaseModel):
     telegram_chat_id: Optional[str] = None
     news_item_id: Optional[str] = None
     news_meta: Optional[NewsSourceSnapshot] = None
+    official_image_bytes: Optional[bytes] = Field(default=None, exclude=True)
 
 
 class RegenerateSlideRequest(BaseModel):

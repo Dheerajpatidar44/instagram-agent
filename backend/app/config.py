@@ -108,6 +108,27 @@ class Settings(BaseSettings):
         default=48, ge=1, le=168, alias="NEWS_FRESHNESS_HOURS"
     )
     news_dedup_days: int = Field(default=7, ge=1, le=60, alias="NEWS_DEDUP_DAYS")
+    news_shown_cooldown_hours: int = Field(
+        default=36, ge=0, le=168, alias="NEWS_SHOWN_COOLDOWN_HOURS"
+    )
+    news_max_per_domain_in_digest: int = Field(
+        default=2, ge=1, le=5, alias="NEWS_MAX_PER_DOMAIN_IN_DIGEST"
+    )
+    prefer_official_article_image: bool = Field(
+        default=True, alias="PREFER_OFFICIAL_ARTICLE_IMAGE"
+    )
+    default_story_template: str = Field(
+        default="dark_hero_fade", alias="DEFAULT_STORY_TEMPLATE"
+    )
+    story_renderer_engine: str = Field(
+        default="auto", alias="STORY_RENDERER_ENGINE"
+    )
+    story_renderer_dpi_scale: int = Field(
+        default=2, ge=1, le=3, alias="STORY_RENDERER_DPI_SCALE"
+    )
+    telegram_send_hd_document: bool = Field(
+        default=True, alias="TELEGRAM_SEND_HD_DOCUMENT"
+    )
     news_fetch_timeout_seconds: float = Field(
         default=12.0, ge=2.0, le=60.0, alias="NEWS_FETCH_TIMEOUT_SECONDS"
     )

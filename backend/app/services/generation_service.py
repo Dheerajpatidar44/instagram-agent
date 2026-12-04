@@ -21,6 +21,7 @@ from app.schemas.generation import (
 from app.schemas.news import NewsSourceSnapshot
 from app.schemas.quality import QualityReview
 from app.schemas.request import ContentType, NormalizedGenerationRequest
+from app.services.news_research_service import NewsResearchService
 from app.services.reference_service import ReferenceService
 from app.services.storage_service import StorageService
 from app.utils.errors import ConflictAppError, NotFoundAppError, ValidationAppError
@@ -137,10 +138,23 @@ class GenerationService:
         telegram_chat_id: str | None = None,
     ) -> CreateGenerationResponse:
         """Create and enqueue a Story or Carousel generation anchored to a verified news story."""
-        facts_text = "\n".join(f"- {f}" for f in news_snapshot.verified_facts)
+        enriched_snapshot = news_snapshot
+        official_image_bytes: bytes | None = None
+        if content_type == "story" and self.settings.prefer_official_article_image:
+            news_svc = NewsResearchService(settings=self.settings)
+            enriched_snapshot, official_image_bytes = (
+                await news_svc.enrich_selected_article(news_snapshot, fetch_image=True)
+            )
+        else:
+            news_svc = NewsResearchService(settings=self.settings)
+            enriched_snapshot, _ = await news_svc.enrich_selected_article(
+                news_snapshot, fetch_image=False
+            )
+
+        facts_text = "\n".join(f"- {f}" for f in enriched_snapshot.verified_facts)
         content_brief = (
             f"Create an editorial Instagram {content_type} about this verified tech news:\n"
-            f"Headline: {news_snapshot.title}\n"
+            f"Headline: {enriched_snapshot.title}\n"
             f"Verified Facts:\n{facts_text}"
         )
         validated_type = self.validate_request_inputs(
@@ -157,7 +171,7 @@ class GenerationService:
             content_type=validated_type,
             image_count=image_count,
             news_item_id=news_item_id,
-            news_meta_json=news_snapshot.model_dump_json(),
+            news_meta_json=enriched_snapshot.model_dump_json(),
             trigger_source=trigger_source,
             telegram_chat_id=telegram_chat_id,
             approval_status="pending_review" if trigger_source == "telegram" else "none",
@@ -175,7 +189,8 @@ class GenerationService:
             trigger_source=trigger_source,  # type: ignore[arg-type]
             telegram_chat_id=telegram_chat_id,
             news_item_id=news_item_id,
-            news_meta=news_snapshot,
+            news_meta=enriched_snapshot,
+            official_image_bytes=official_image_bytes,
         )
 
         self.job_manager.enqueue(generation_id, run_generation_workflow(normalized))

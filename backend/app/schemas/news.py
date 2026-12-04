@@ -21,6 +21,7 @@ class RawNewsCandidate(BaseModel):
     summary: str = ""
     category: NewsCategory = "tech"
     score_hint: int = 0
+    image_url: Optional[str] = None
 
 
 class RankedNewsItemOutput(BaseModel):
@@ -70,6 +71,8 @@ class NewsSourceSnapshot(BaseModel):
     published_at: str
     verified_facts: list[str] = Field(default_factory=list)
     why_relevant: str = ""
+    official_image_url: Optional[str] = None
+    article_excerpt: str = ""
 
 
 class NewsItemSummary(BaseModel):
@@ -86,6 +89,8 @@ class NewsItemSummary(BaseModel):
     published_at: datetime
     verified_facts: list[str] = Field(default_factory=list)
     why_relevant: str = ""
+    official_image_url: Optional[str] = None
+    article_excerpt: str = ""
     status: str
 
 
