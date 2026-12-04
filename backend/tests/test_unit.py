@@ -354,3 +354,26 @@ def test_genai_client_auth_modes(monkeypatch: pytest.MonkeyPatch):
     assert vx_adc_client._api_client.project == "avgo-511405"
     assert vx_adc_client._api_client.location == "us-central1"
     assert vx_adc_client._api_client._http_options.base_url == "https://us-central1-aiplatform.googleapis.com/"
+
+
+def test_reference_downscaling_and_edit_prompt():
+    from app.prompts.correction import build_edit_image_prompt
+    from app.services.reference_service import ReferenceService
+
+    # Large 2400x1600 reference is resized cleanly to max 1024px preserving aspect ratio
+    large = Image.new("RGB", (2400, 1600), (80, 120, 160))
+    buf = io.BytesIO()
+    large.save(buf, format="PNG")
+    resized_bytes = ReferenceService._verify_and_resize_reference(
+        buf.getvalue(), "big.png", max_dim=1024
+    )
+    with Image.open(io.BytesIO(resized_bytes)) as out_img:
+        assert max(out_img.size) == 1024
+        assert out_img.size == (1024, 683)
+
+    edit_prompt = build_edit_image_prompt(
+        correction_instructions="Fix headline spelling",
+        design_system=_sample_design_system(),
+    )
+    assert "current slide artwork" in edit_prompt.lower()
+    assert "Fix headline spelling" in edit_prompt

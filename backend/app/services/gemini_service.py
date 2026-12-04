@@ -23,6 +23,8 @@ from app.schemas.design_system import ColorPalette, DesignSystem
 from app.schemas.quality import QualityReview, SlideReview
 from app.schemas.visual_plan import (
     DesignAndVisualPlanBundle,
+    LeanSlideOutput,
+    LeanUnifiedPlanBundle,
     ReferenceMetadata,
     SlideVisualPlan,
     UnifiedPlanBundle,
@@ -60,6 +62,7 @@ class GeminiService:
         image_paths: list[Path] | None = None,
         image_bytes_list: list[bytes] | None = None,
         temperature: float = 0.3,
+        thinking_budget: int | None = None,
     ) -> T:
         """Call Gemini asynchronously and return a validated Pydantic model instance."""
         target_model = (model or self.settings.text_model).strip()
@@ -95,10 +98,16 @@ class GeminiService:
                     contents.append(img)
             contents.append(prompt)
 
+            thinking_cfg = (
+                types.ThinkingConfig(thinking_budget=thinking_budget)
+                if thinking_budget is not None and thinking_budget >= 0
+                else None
+            )
             config = types.GenerateContentConfig(
                 response_mime_type="application/json",
                 response_schema=response_schema,
                 temperature=temperature,
+                thinking_config=thinking_cfg,
             )
 
             max_retries = self.settings.max_api_retries
@@ -140,6 +149,20 @@ class GeminiService:
                         retryable=True,
                     )
                 except Exception as exc:
+                    if (
+                        config.thinking_config is not None
+                        and "thinking" in str(exc).lower()
+                    ):
+                        logger.info(
+                            "Model %s rejected thinking_config; retrying without it.",
+                            target_model,
+                        )
+                        config = types.GenerateContentConfig(
+                            response_mime_type="application/json",
+                            response_schema=response_schema,
+                            temperature=temperature,
+                        )
+                        continue
                     classified = classify_genai_error(exc, model_name=target_model)
                     last_error = classified
                     logger.warning(
@@ -169,6 +192,48 @@ class GeminiService:
     ) -> T:
         """Deterministic mock outputs used ONLY when DEV_MOCK_MODE=true."""
         import re
+
+        if response_schema is LeanUnifiedPlanBundle:
+            count_match = re.search(r"Create a cohesive plan for\s+(\d+)", prompt)
+            count = int(count_match.group(1)) if count_match else 3
+            ref_ids = re.findall(r"reference_id='([^']+)'", prompt)
+            ref_names = re.findall(r"filename='([^']+)'", prompt)
+            refs = [
+                ReferenceMetadata(
+                    reference_id=rid,
+                    filename=ref_names[idx] if idx < len(ref_names) else f"ref_{idx + 1}.png",
+                    inferred_role="style",
+                    description="Mock reference visual style and palette guide.",
+                    preservation_instructions="Preserve key visual motif and palette harmony.",
+                    apply_to_slides=list(range(1, count + 1)),
+                )
+                for idx, rid in enumerate(ref_ids)
+            ]
+            slides = [
+                LeanSlideOutput(
+                    slide_number=i,
+                    headline=f"Studio Concept {i}",
+                    supporting_text="Concise visual storytelling aligned with your prompt.",
+                    cta=None,
+                    render_text_in_image=False,
+                    image_prompt=f"Editorial studio artwork for slide {i}, clean atmospheric lighting.",
+                    negative_prompt="watermark, blurry, distorted",
+                    use_reference_ids=ref_ids if i == 1 else [],
+                )
+                for i in range(1, count + 1)
+            ]
+            return LeanUnifiedPlanBundle(
+                mode="creative",
+                title="Mock Editorial Series",
+                language="English",
+                tone="Editorial and modern",
+                design_theme="Warm Editorial Studio (DEV MOCK)",
+                design_description="Clean studio minimalism with warm neutrals and amber accents.",
+                visual_art_style="Minimalist studio photography",
+                lighting_style="Soft diffused directional studio lighting",
+                references=refs,
+                slides=slides,
+            )  # type: ignore[return-value]
 
         if response_schema is UnifiedPlanBundle:
             content_bundle = self._mock_structured_response(

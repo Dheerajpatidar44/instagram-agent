@@ -6,10 +6,12 @@ from app.prompts.visual_planner import (
     build_unified_planning_prompt,
     build_visual_planning_prompt,
 )
-from app.schemas.content_plan import ContentPlan
+from app.schemas.content_plan import ContentPlan, ContentUnderstanding, SlidePlan
+from app.schemas.design_system import ColorPalette, DesignSystem
 from app.schemas.request import ContentType, UploadedReferenceInput
 from app.schemas.visual_plan import (
     DesignAndVisualPlanBundle,
+    LeanUnifiedPlanBundle,
     SlideVisualPlan,
     UnifiedPlanBundle,
 )
@@ -40,8 +42,9 @@ class DesignAndVisualPlannerAgent:
         height: int,
         aspect_ratio: str,
         reference_files: list[UploadedReferenceInput],
+        ref_bytes: list[bytes] | None = None,
     ) -> UnifiedPlanBundle:
-        """Execute a single multimodal Gemini call for content, design system, references, and visual prompts."""
+        """Execute a single lean multimodal Gemini call and hydrate full downstream structures."""
         prompt = build_unified_planning_prompt(
             original_input=original_input,
             content_type=content_type,
@@ -52,34 +55,145 @@ class DesignAndVisualPlannerAgent:
             reference_files=reference_files,
         )
 
-        ref_bytes = await self.reference_service.load_all_reference_bytes(reference_files)
-
-        bundle = await self.gemini.generate_structured(
-            prompt=prompt,
-            response_schema=UnifiedPlanBundle,
-            model=self.settings.text_model,
-            image_bytes_list=ref_bytes or None,
-            temperature=0.35,
+        loaded_bytes = (
+            ref_bytes
+            if ref_bytes is not None
+            else await self.reference_service.load_all_reference_bytes(reference_files)
         )
 
+        lean = await self.gemini.generate_structured(
+            prompt=prompt,
+            response_schema=LeanUnifiedPlanBundle,
+            model=self.settings.text_model,
+            image_bytes_list=loaded_bytes or None,
+            temperature=0.35,
+            thinking_budget=self.settings.planner_thinking_budget,
+        )
+
+        hydrated = self._hydrate_lean_bundle(
+            lean,
+            original_input=original_input,
+            content_type=content_type,
+            requested_image_count=requested_image_count,
+            aspect_ratio=aspect_ratio,
+            reference_files=reference_files,
+        )
+        return hydrated
+
+    def _hydrate_lean_bundle(
+        self,
+        lean: LeanUnifiedPlanBundle,
+        *,
+        original_input: str,
+        content_type: ContentType,
+        requested_image_count: int,
+        aspect_ratio: str,
+        reference_files: list[UploadedReferenceInput],
+    ) -> UnifiedPlanBundle:
+        """Expand compact LLM output into full ContentPlan, DesignSystem, and SlideVisualPlan models."""
+        slide_plans = [
+            SlidePlan(
+                slide_number=s.slide_number,
+                slide_role="Frame" if content_type == "story" else "Slide",
+                headline=s.headline,
+                supporting_text=s.supporting_text,
+                key_message=s.headline,
+                cta=s.cta,
+                visual_direction=s.image_prompt[:180],
+            )
+            for s in lean.slides
+        ]
+        raw_content_plan = ContentPlan(
+            title=lean.title,
+            content_type=content_type,
+            language=lean.language,
+            topic=lean.title,
+            audience="Instagram audience",
+            tone=lean.tone,
+            objective="Deliver high-impact Instagram visuals aligned with the user prompt.",
+            total_slides=requested_image_count,
+            content_summary=original_input.strip()[:280],
+            slides=slide_plans,
+        )
         normalized_plan = ContentPlannerAgent._enforce_exact_slide_count(
-            bundle.content_plan,
+            raw_content_plan,
             content_type=content_type,
             requested_image_count=requested_image_count,
         )
-        resolved_refs = self.reference_service.attach_paths_to_metadata(
-            reference_files, bundle.references
+
+        design_system = DesignSystem(
+            design_theme=lean.design_theme,
+            design_description=lean.design_description,
+            color_palette=ColorPalette(
+                primary=lean.primary_color,
+                secondary=lean.primary_color,
+                accent=lean.accent_color,
+                background=lean.background_color,
+                surface=lean.background_color,
+                text_primary=lean.text_color,
+                text_secondary=lean.text_color,
+            ),
+            background_style=lean.design_description,
+            typography_style="Natural integrated editorial typography matching user intent",
+            visual_art_style=lean.visual_art_style,
+            lighting_style=lean.lighting_style,
+            composition_rules="Unified full-frame composition",
+            spacing_rules="Balanced visual breathing room",
+            branding_rules="Include brand mark only when explicitly requested",
+            visual_consistency_rules=f"Cohesive {lean.design_theme} aesthetic across frames",
+            text_rendering_rules="Integrate text seamlessly only when requested",
+            negative_visual_rules="No unrequested badges, watermarks, or split text boxes",
         )
+
+        resolved_refs = self.reference_service.attach_paths_to_metadata(
+            reference_files, lean.references
+        )
+
+        raw_visuals = [
+            SlideVisualPlan(
+                slide_number=s.slide_number,
+                visual_concept=s.headline,
+                subject=s.headline,
+                environment=lean.design_description,
+                composition="Unified full-frame composition",
+                camera_view="Editorial framing",
+                lighting=lean.lighting_style,
+                background=lean.design_description,
+                color_palette=f"{lean.primary_color}, {lean.accent_color}, {lean.background_color}",
+                typography_direction="Integrated typography" if s.render_text_in_image else "No text",
+                text_safe_area="bottom",
+                image_prompt=s.image_prompt,
+                negative_prompt=s.negative_prompt,
+                layout_type="editorial",
+                aspect_ratio=aspect_ratio,
+                render_text_in_image=s.render_text_in_image,
+                use_reference_ids=s.use_reference_ids,
+            )
+            for s in lean.slides
+        ]
         normalized_visuals = self._normalize_visual_plans(
-            bundle.visual_plans,
+            raw_visuals,
             content_plan=normalized_plan,
             aspect_ratio=aspect_ratio,
         )
 
+        understanding = ContentUnderstanding(
+            mode=lean.mode,
+            topic=lean.title,
+            content_intent="Create Instagram visual assets",
+            target_audience="Instagram audience",
+            language=lean.language,
+            tone=lean.tone,
+            content_category="creative",
+            main_message=lean.title,
+            desired_outcome="Engaging visual delivery",
+            cta=next((s.cta for s in lean.slides if s.cta), None),
+        )
+
         return UnifiedPlanBundle(
-            understanding=bundle.understanding,
+            understanding=understanding,
             content_plan=normalized_plan,
-            design_system=bundle.design_system,
+            design_system=design_system,
             references=resolved_refs,
             visual_plans=normalized_visuals,
         )

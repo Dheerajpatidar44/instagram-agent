@@ -124,6 +124,7 @@ async def test_workflow_fast_pipeline_skips_qc_by_default(initialized_db):
             image_paths=None,
             image_bytes_list=None,
             temperature=0.3,
+            thinking_budget=None,
         ):
             planner_calls["count"] += 1
             return await super().generate_structured(
@@ -133,6 +134,7 @@ async def test_workflow_fast_pipeline_skips_qc_by_default(initialized_db):
                 image_paths=image_paths,
                 image_bytes_list=image_bytes_list,
                 temperature=temperature,
+                thinking_budget=thinking_budget,
             )
 
     nodes = WorkflowNodes(
@@ -174,6 +176,7 @@ async def test_workflow_retry_and_quality_correction_loop(initialized_db, monkey
             image_paths=None,
             image_bytes_list=None,
             temperature=0.3,
+            thinking_budget=None,
         ):
             if response_schema is QualityReview:
                 return QualityReview(
@@ -208,6 +211,7 @@ async def test_workflow_retry_and_quality_correction_loop(initialized_db, monkey
                 image_paths=image_paths,
                 image_bytes_list=image_bytes_list,
                 temperature=temperature,
+                thinking_budget=thinking_budget,
             )
 
     nodes = WorkflowNodes(

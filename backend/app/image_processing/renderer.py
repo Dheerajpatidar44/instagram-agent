@@ -34,7 +34,7 @@ class ImageRenderer:
                 artwork.load()
                 fitted = fit_cover(artwork, target_width, target_height).convert("RGB")
                 out = io.BytesIO()
-                fitted.save(out, format="PNG", optimize=True)
+                fitted.save(out, format="PNG", compress_level=3)
                 return out.getvalue()
         except Exception as exc:
             raise ImageProcessingError(

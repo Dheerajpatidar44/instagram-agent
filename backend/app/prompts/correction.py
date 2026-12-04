@@ -27,3 +27,18 @@ def build_corrected_image_prompt(
         f"Refinement requested: {correction_instructions.strip()}\n"
         f"{text_guidance}"
     )
+
+
+def build_edit_image_prompt(
+    *,
+    correction_instructions: str,
+    design_system: DesignSystem,
+) -> str:
+    """Prompt for image-to-image targeted editing using the current slide as base image."""
+    return (
+        "The first attached image is the current slide artwork. Preserve its overall layout, "
+        "subject, composition, typography style, and color palette, and apply ONLY the following "
+        f"requested fix or improvement:\n{correction_instructions.strip()}\n\n"
+        f"Keep the aesthetic consistent with {design_system.design_theme} "
+        f"({design_system.visual_art_style}). Do not alter unrelated parts of the image."
+    )

@@ -44,13 +44,16 @@ class Settings(BaseSettings):
     # Concurrency & Retry Settings
     max_active_workflows: int = Field(default=1, ge=1, le=5, alias="MAX_ACTIVE_WORKFLOWS")
     max_concurrent_image_generations: int = Field(
-        default=2, ge=1, le=5, alias="MAX_CONCURRENT_IMAGE_GENERATIONS"
+        default=3, ge=1, le=6, alias="MAX_CONCURRENT_IMAGE_GENERATIONS"
     )
     max_regeneration_attempts: int = Field(
         default=1, ge=0, le=3, alias="MAX_REGENERATION_ATTEMPTS"
     )
     enable_ai_quality_review: bool = Field(
         default=False, alias="ENABLE_AI_QUALITY_REVIEW"
+    )
+    planner_thinking_budget: int = Field(
+        default=0, ge=-1, le=24576, alias="PLANNER_THINKING_BUDGET"
     )
     max_api_retries: int = Field(default=2, ge=0, le=5, alias="MAX_API_RETRIES")
 

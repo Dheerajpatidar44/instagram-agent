@@ -230,6 +230,7 @@ class GenerationService:
         generation_id: str,
         slide_number: int,
         correction_instructions: str | None = None,
+        edit_current_image: bool = True,
     ) -> RegenerateSlideResponse:
         record = await self.repo.get_generation(generation_id)
         if not record:
@@ -259,6 +260,7 @@ class GenerationService:
                 generation_id=generation_id,
                 slide_number=slide_number,
                 correction_instructions=correction_instructions,
+                edit_current_image=edit_current_image,
                 settings=self.settings,
             ),
         )

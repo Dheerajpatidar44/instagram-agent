@@ -55,12 +55,16 @@ class ReferenceService:
                     f"Reference file '{upload.filename}' exceeds the {self.settings.max_upload_size_mb} MB limit."
                 )
 
-            self._verify_image_bytes(raw_bytes, upload.filename or f"reference_{idx}")
+            normalized_bytes = self._verify_and_resize_reference(
+                raw_bytes,
+                upload.filename or f"reference_{idx}",
+                max_dim=1024,
+            )
 
             stored_url = await self.storage.upload_reference_bytes(
                 generation_id=generation_id,
                 index=idx,
-                image_bytes=raw_bytes,
+                image_bytes=normalized_bytes,
             )
             processed.append(
                 UploadedReferenceInput(
@@ -71,17 +75,28 @@ class ReferenceService:
                     ),
                     safe_filename=f"reference_{idx:02d}.png",
                     file_path=stored_url,
-                    mime_type=upload.content_type or "image/png",
-                    size_bytes=len(raw_bytes),
+                    mime_type="image/png",
+                    size_bytes=len(normalized_bytes),
                 )
             )
         return processed
 
     @staticmethod
-    def _verify_image_bytes(raw_bytes: bytes, label: str) -> None:
+    def _verify_and_resize_reference(
+        raw_bytes: bytes, label: str, *, max_dim: int = 1024
+    ) -> bytes:
         try:
             with Image.open(io.BytesIO(raw_bytes)) as img:
                 img.verify()
+            with Image.open(io.BytesIO(raw_bytes)) as img:
+                img.load()
+                rgb = img.convert("RGB")
+                w, h = rgb.size
+                if max(w, h) > max_dim:
+                    rgb.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+                out = io.BytesIO()
+                rgb.save(out, format="PNG", compress_level=3)
+                return out.getvalue()
         except (UnidentifiedImageError, OSError, ValueError) as exc:
             raise ValidationAppError(
                 f"Uploaded file '{label}' is not a valid or readable image."

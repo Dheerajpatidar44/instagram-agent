@@ -1,14 +1,15 @@
 "use client";
 
 import React, { useState } from "react";
-import { Loader2, RefreshCw } from "lucide-react";
+import { Loader2, RefreshCw, Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
+import { cn } from "@/lib/utils/cn";
 import type { SlideResultItem } from "@/types/generation";
 
 const SUGGESTIONS = [
-  "Reduce the amount of text",
+  "Fix text spelling or wording",
   "Change the background",
   "Make the visual more premium",
   "Improve the lighting",
@@ -19,7 +20,11 @@ interface RegenerateDialogProps {
   slide: SlideResultItem | null;
   isSubmitting: boolean;
   onClose: () => void;
-  onConfirm: (slideNumber: number, instructions: string) => Promise<void>;
+  onConfirm: (
+    slideNumber: number,
+    instructions: string,
+    editCurrentImage: boolean
+  ) => Promise<void>;
 }
 
 export function RegenerateDialog({
@@ -29,12 +34,16 @@ export function RegenerateDialog({
   onConfirm,
 }: RegenerateDialogProps) {
   const [instructions, setInstructions] = useState("");
+  const [editCurrentImage, setEditCurrentImage] = useState(true);
 
   if (!slide) return null;
 
+  const canEditExisting = slide.status === "completed" && Boolean(slide.image_url);
+  const activeEditMode = canEditExisting && editCurrentImage;
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    await onConfirm(slide.slide_number, instructions);
+    await onConfirm(slide.slide_number, instructions, activeEditMode);
     setInstructions("");
   };
 
@@ -50,9 +59,43 @@ export function RegenerateDialog({
       title={`Regenerate Slide ${slide.slide_number}`}
     >
       <form onSubmit={handleSubmit} className="space-y-4">
+        {canEditExisting && (
+          <div className="grid grid-cols-2 gap-2 rounded-xl border border-zinc-800 bg-zinc-950 p-1">
+            <button
+              type="button"
+              disabled={isSubmitting}
+              onClick={() => setEditCurrentImage(true)}
+              className={cn(
+                "flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium transition-colors cursor-pointer",
+                activeEditMode
+                  ? "bg-zinc-100 text-zinc-950 shadow-sm"
+                  : "text-zinc-400 hover:text-zinc-100"
+              )}
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>Edit Current Image</span>
+            </button>
+            <button
+              type="button"
+              disabled={isSubmitting}
+              onClick={() => setEditCurrentImage(false)}
+              className={cn(
+                "flex items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium transition-colors cursor-pointer",
+                !activeEditMode
+                  ? "bg-zinc-100 text-zinc-950 shadow-sm"
+                  : "text-zinc-400 hover:text-zinc-100"
+              )}
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>Fresh Variation</span>
+            </button>
+          </div>
+        )}
+
         <p className="text-xs leading-relaxed text-zinc-400">
-          Only Slide {slide.slide_number} will be regenerated using your
-          existing content plan, design style, and uploaded references.
+          {activeEditMode
+            ? `Preserves Slide ${slide.slide_number} and applies only the fix you describe below.`
+            : `Generates a fresh version of Slide ${slide.slide_number} using your existing plan and references.`}
         </p>
 
         <div className="space-y-2">
@@ -60,8 +103,10 @@ export function RegenerateDialog({
             htmlFor="regen-instructions"
             className="block text-sm font-medium text-zinc-200"
           >
-            Tell AI what to improve{" "}
-            <span className="font-normal text-zinc-500">(optional)</span>
+            {activeEditMode ? "Describe what to fix" : "Tell AI what to improve"}{" "}
+            <span className="font-normal text-zinc-500">
+              {activeEditMode ? "(recommended)" : "(optional)"}
+            </span>
           </label>
           <Textarea
             id="regen-instructions"
@@ -70,7 +115,11 @@ export function RegenerateDialog({
             value={instructions}
             onChange={(e) => setInstructions(e.target.value)}
             disabled={isSubmitting}
-            placeholder="Describe visual or composition improvements for this slide..."
+            placeholder={
+              activeEditMode
+                ? "e.g., Fix the headline spelling to '...' or make the background darker..."
+                : "Describe visual or composition improvements for this slide..."
+            }
           />
           <div className="flex flex-wrap gap-1.5 pt-0.5">
             {SUGGESTIONS.map((item) => (
@@ -107,12 +156,16 @@ export function RegenerateDialog({
             {isSubmitting ? (
               <>
                 <Loader2 className="h-4 w-4 animate-spin" />
-                <span>Regenerating...</span>
+                <span>Applying...</span>
               </>
             ) : (
               <>
                 <RefreshCw className="h-4 w-4" />
-                <span>Regenerate Slide {slide.slide_number}</span>
+                <span>
+                  {activeEditMode
+                    ? `Fix Slide ${slide.slide_number}`
+                    : `Regenerate Slide ${slide.slide_number}`}
+                </span>
               </>
             )}
           </Button>

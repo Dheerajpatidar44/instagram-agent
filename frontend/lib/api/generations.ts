@@ -58,7 +58,8 @@ export async function fetchGenerationResults(
 export async function regenerateSlide(
   generationId: string,
   slideNumber: number,
-  correctionInstructions?: string
+  correctionInstructions?: string,
+  editCurrentImage: boolean = true
 ): Promise<RegenerateSlideResponse> {
   return apiRequest<RegenerateSlideResponse>(
     `/api/generations/${encodeURIComponent(generationId)}/slides/${slideNumber}/regenerate`,
@@ -69,6 +70,7 @@ export async function regenerateSlide(
       },
       body: JSON.stringify({
         correction_instructions: correctionInstructions?.trim() || null,
+        edit_current_image: editCurrentImage,
       }),
     }
   );

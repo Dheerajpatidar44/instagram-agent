@@ -32,6 +32,7 @@ class NormalizedGenerationRequest(BaseModel):
 
 
 class RegenerateSlideRequest(BaseModel):
-    """Optional payload for regenerating a single slide."""
+    """Optional payload for regenerating or editing a single slide."""
 
     correction_instructions: Optional[str] = Field(default=None, max_length=1000)
+    edit_current_image: bool = Field(default=True)

@@ -97,10 +97,13 @@ async def test_api_full_generation_download_and_single_slide_regeneration(initia
         with zipfile.ZipFile(io.BytesIO(zip_resp.content)) as zf:
             assert sorted(zf.namelist()) == ["slide_01.png", "slide_02.png"]
 
-        # Regenerate only slide 2
+        # Regenerate only slide 2 (with targeted edit mode)
         regen_resp = await client.post(
             f"/api/generations/{gen_id}/slides/2/regenerate",
-            json={"correction_instructions": "Make the lighting warmer"},
+            json={
+                "correction_instructions": "Make the lighting warmer",
+                "edit_current_image": True,
+            },
         )
         assert regen_resp.status_code == 202
 

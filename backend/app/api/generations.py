@@ -88,6 +88,7 @@ async def regenerate_slide(
         generation_id=generation_id,
         slide_number=slide_number,
         correction_instructions=body.correction_instructions if body else None,
+        edit_current_image=body.edit_current_image if body else True,
     )
 
 

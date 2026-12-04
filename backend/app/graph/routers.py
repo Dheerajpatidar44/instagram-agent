@@ -26,6 +26,9 @@ def after_validate_images_router(state: GenerationState) -> str:
     return "finalize"
 
 
+after_generate_images_router = after_validate_images_router
+
+
 def correction_router(state: GenerationState) -> str:
     """Route to targeted correction if needed and budget allows, otherwise finalize."""
     settings = get_settings()

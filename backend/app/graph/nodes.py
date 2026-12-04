@@ -162,6 +162,13 @@ class WorkflowNodes:
         await self._update_job(gen_id, stage="Planning visuals", progress=22)
 
         try:
+            ref_files = list(state.get("reference_images") or [])
+            ref_bytes_list = await self.reference_service.load_all_reference_bytes(ref_files)
+            ref_bytes_map = {
+                ref.reference_id: raw
+                for ref, raw in zip(ref_files, ref_bytes_list)
+            }
+
             bundle = await self.visual_planner.plan_unified(
                 original_input=state["original_input"],
                 content_type=state["content_type"],
@@ -169,7 +176,8 @@ class WorkflowNodes:
                 width=state["target_width"],
                 height=state["target_height"],
                 aspect_ratio=state["aspect_ratio"],
-                reference_files=list(state.get("reference_images") or []),
+                reference_files=ref_files,
+                ref_bytes=ref_bytes_list,
             )
 
             factory = get_session_factory()
@@ -202,6 +210,7 @@ class WorkflowNodes:
                 "language": bundle.content_plan.language,
                 "design_system": bundle.design_system,
                 "reference_metadata": bundle.references,
+                "reference_bytes_map": ref_bytes_map,
                 "visual_plans": bundle.visual_plans,
                 "current_stage": "Generating images",
                 "progress": 40,
@@ -223,17 +232,35 @@ class WorkflowNodes:
             }
 
     async def generate_images_node(self, state: GenerationState) -> dict[str, Any]:
-        """Generate slide artwork concurrently in memory using bounded semaphore concurrency."""
+        """Stream each slide end-to-end in parallel: generate -> fit -> validate -> Cloudinary -> DB."""
         gen_id = state["generation_id"]
         visual_plans = state.get("visual_plans") or []
         ref_meta = state.get("reference_metadata") or []
+        ref_bytes_map = dict(state.get("reference_bytes_map") or {})
         total = max(1, len(visual_plans))
 
         statuses = dict(state.get("image_generation_status") or {})
         generated: dict[int, bytes | str] = dict(state.get("generated_images") or {})
+        final_images = dict(state.get("final_images") or {})
+        final_image_bytes = dict(state.get("final_image_bytes") or {})
+        validation_results: dict[int, dict[str, Any]] = {}
         errors = list(state.get("errors") or [])
         completed_count = 0
         lock = asyncio.Lock()
+
+        async def _get_ref_bytes(slide_num: int, use_ids: list[str]) -> list[bytes]:
+            if ref_bytes_map:
+                id_set = set(use_ids)
+                selected: list[bytes] = []
+                for ref in ref_meta:
+                    if ref.reference_id in id_set or slide_num in ref.apply_to_slides:
+                        raw = ref_bytes_map.get(ref.reference_id)
+                        if raw is not None:
+                            selected.append(raw)
+                return selected
+            return await self.reference_service.load_reference_bytes_for_slide(
+                slide_num, use_ids, ref_meta
+            )
 
         async def _generate_one(vp: Any) -> None:
             nonlocal completed_count
@@ -241,9 +268,7 @@ class WorkflowNodes:
             statuses[slide_num] = "generating"
             await self._update_slide(gen_id, slide_num, status="generating", clear_error=True)
 
-            ref_bytes = await self.reference_service.load_reference_bytes_for_slide(
-                slide_num, vp.use_reference_ids, ref_meta
-            )
+            ref_bytes = await _get_ref_bytes(slide_num, vp.use_reference_ids)
             payload = self.image_gen.build_request(
                 generation_id=gen_id,
                 slide_number=slide_num,
@@ -262,15 +287,51 @@ class WorkflowNodes:
                     if isinstance(raw_output, Path)
                     else bytes(raw_output)
                 )
+                final_bytes = self.compositor.finalize_slide_bytes(
+                    raw_bytes=raw_bytes,
+                    slide_number=slide_num,
+                    target_width=state["target_width"],
+                    target_height=state["target_height"],
+                )
+                val = ImageValidator.validate_image_bytes(
+                    slide_number=slide_num,
+                    image_bytes=final_bytes,
+                    expected_width=state["target_width"],
+                    expected_height=state["target_height"],
+                )
+                val_entry = {
+                    "passed": val.passed,
+                    "errors": val.errors,
+                    "width": val.width,
+                    "height": val.height,
+                    "file_size_bytes": val.file_size_bytes,
+                }
+                if not val.passed:
+                    msg = f"Slide {slide_num}: " + "; ".join(val.errors)
+                    async with lock:
+                        statuses[slide_num] = "failed"
+                        validation_results[slide_num] = val_entry
+                        errors.append(msg)
+                        completed_count += 1
+                    await self._update_slide(gen_id, slide_num, status="failed", error=msg)
+                    return
+
+                stored_url = await self.storage.upload_slide_bytes(
+                    gen_id, slide_num, final_bytes
+                )
                 async with lock:
                     generated[slide_num] = raw_bytes
-                    statuses[slide_num] = "generated"
+                    final_images[slide_num] = stored_url
+                    final_image_bytes[slide_num] = final_bytes
+                    validation_results[slide_num] = val_entry
+                    statuses[slide_num] = "completed"
                     completed_count += 1
-                    pct = 40 + int((completed_count / total) * 35)
+                    pct = 40 + int((completed_count / total) * 52)
                 await self._update_slide(
                     gen_id,
                     slide_num,
-                    status="generated",
+                    status="completed",
+                    final_image_path=stored_url,
                     clear_error=True,
                 )
                 await self._update_job(gen_id, stage="Generating images", progress=pct)
@@ -299,9 +360,12 @@ class WorkflowNodes:
         return {
             "image_generation_status": statuses,
             "generated_images": generated,
+            "final_images": final_images,
+            "final_image_bytes": final_image_bytes,
+            "validation_results": validation_results,
             "errors": errors,
-            "current_stage": "Validating images",
-            "progress": 78,
+            "current_stage": "Finalizing",
+            "progress": 94,
         }
 
     async def finalize_dimensions_node(self, state: GenerationState) -> dict[str, Any]:

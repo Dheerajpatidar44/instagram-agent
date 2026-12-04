@@ -1,11 +1,12 @@
 """Pydantic schemas for reference image metadata and per-slide visual plans."""
 
-from typing import Literal
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
-from app.schemas.content_plan import ContentPlan, ContentUnderstanding
+from app.schemas.content_plan import ContentMode, ContentPlan, ContentUnderstanding
 from app.schemas.design_system import DesignSystem
+from app.schemas.request import ContentType
 
 LayoutType = Literal[
     "hero",
@@ -108,3 +109,46 @@ class UnifiedPlanBundle(BaseModel):
     design_system: DesignSystem
     references: list[ReferenceMetadata] = Field(default_factory=list)
     visual_plans: list[SlideVisualPlan]
+
+
+class LeanSlideOutput(BaseModel):
+    """Compact per-slide planning schema minimizing LLM output tokens and latency."""
+
+    slide_number: int = Field(..., ge=1, le=10)
+    headline: str = Field(description="Short title/caption for UI metadata or slide headline.")
+    supporting_text: str = Field(default="", description="Concise supporting copy if applicable.")
+    cta: Optional[str] = Field(
+        default=None,
+        description="Only if explicitly requested by the user; otherwise null.",
+    )
+    render_text_in_image: bool = Field(
+        default=False,
+        description="True when the user's brief calls for typography on the image; false for pure visuals.",
+    )
+    image_prompt: str = Field(
+        description=(
+            "Rich, self-contained prompt for the image model. Treat the full frame as one unified "
+            "composition, integrating any requested copy naturally when render_text_in_image=true."
+        )
+    )
+    negative_prompt: str = Field(default="blurry, distorted, watermark")
+    use_reference_ids: list[str] = Field(default_factory=list)
+
+
+class LeanUnifiedPlanBundle(BaseModel):
+    """Ultra-lean single-call planning output converted to UnifiedPlanBundle downstream."""
+
+    mode: ContentMode
+    title: str
+    language: str = "English"
+    tone: str
+    design_theme: str
+    design_description: str
+    primary_color: str = "#18181B"
+    accent_color: str = "#F59E0B"
+    background_color: str = "#09090B"
+    text_color: str = "#FAFAFA"
+    visual_art_style: str
+    lighting_style: str
+    references: list[ReferenceMetadata] = Field(default_factory=list)
+    slides: list[LeanSlideOutput]

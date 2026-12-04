@@ -66,7 +66,7 @@ Planning Guidelines:
    - Set `aspect_ratio="{aspect_ratio}"` and include only relevant `use_reference_ids` per slide.
 
 Output Format:
-Return strictly valid JSON conforming to the `UnifiedPlanBundle` schema."""
+Return strictly valid JSON conforming to the `LeanUnifiedPlanBundle` schema with EXACTLY {requested_image_count} items in `slides` numbered 1..{requested_image_count}."""
 
 
 def build_visual_planning_prompt(

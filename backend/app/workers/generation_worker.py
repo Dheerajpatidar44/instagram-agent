@@ -9,7 +9,10 @@ from app.database.session import get_session_factory
 from app.graph.state import GenerationState
 from app.graph.workflow import build_generation_workflow
 from app.image_processing.validator import ImageValidator
-from app.prompts.correction import build_corrected_image_prompt
+from app.prompts.correction import (
+    build_corrected_image_prompt,
+    build_edit_image_prompt,
+)
 from app.schemas.content_plan import ContentPlan
 from app.schemas.design_system import DesignSystem
 from app.schemas.request import NormalizedGenerationRequest
@@ -67,6 +70,7 @@ async def run_single_slide_regeneration(
     generation_id: str,
     slide_number: int,
     correction_instructions: str | None = None,
+    edit_current_image: bool = True,
     settings: Settings | None = None,
 ) -> None:
     """Regenerate only the requested slide while preserving all other slides and plans."""
@@ -93,6 +97,10 @@ async def run_single_slide_regeneration(
             gen_record = await repo.get_generation(generation_id)
             if not gen_record:
                 return
+            current_slide_rec = next(
+                (i for i in gen_record.images if i.slide_number == slide_number), None
+            )
+            current_image_uri = current_slide_rec.final_image_path if current_slide_rec else None
             plans_blob = json.loads(gen_record.plans_json) if gen_record.plans_json else {}
             content_data = plans_blob.get("content_plan")
             design_data = plans_blob.get("design_system")
@@ -126,18 +134,29 @@ async def run_single_slide_regeneration(
             raise AppError(f"Slide {slide_number} not found in saved plans.")
 
         target_w, target_h = cfg.get_dimensions(content_plan.content_type)
-        prompt = visual_plan.image_prompt
-        if correction_instructions and correction_instructions.strip():
+        ref_bytes = await ref_service.load_reference_bytes_for_slide(
+            slide_number, visual_plan.use_reference_ids, refs
+        )
+
+        has_fix_text = bool(correction_instructions and correction_instructions.strip())
+        should_edit = bool(edit_current_image and has_fix_text and current_image_uri)
+        if should_edit:
+            current_bytes = await storage.fetch_image_bytes(current_image_uri)  # type: ignore[arg-type]
+            ref_bytes = [current_bytes, *ref_bytes]
+            prompt = build_edit_image_prompt(
+                correction_instructions=correction_instructions or "",
+                design_system=design_system,
+            )
+        elif has_fix_text:
             prompt = build_corrected_image_prompt(
                 visual_plan=visual_plan,
                 slide_plan=slide_plan,
                 design_system=design_system,
-                correction_instructions=correction_instructions,
+                correction_instructions=correction_instructions or "",
             )
+        else:
+            prompt = visual_plan.image_prompt
 
-        ref_bytes = await ref_service.load_reference_bytes_for_slide(
-            slide_number, visual_plan.use_reference_ids, refs
-        )
         payload = image_gen.build_request(
             generation_id=generation_id,
             slide_number=slide_number,

@@ -181,13 +181,19 @@ export function GenerationWorkspace() {
 
   const handleConfirmRegenerate = async (
     slideNumber: number,
-    instructions: string
+    instructions: string,
+    editCurrentImage: boolean
   ) => {
     if (!generationId) return;
     setIsRegenerating(true);
     setErrorMessages([]);
     try {
-      await regenerateSlide(generationId, slideNumber, instructions);
+      await regenerateSlide(
+        generationId,
+        slideNumber,
+        instructions,
+        editCurrentImage
+      );
 
       setResultsData((prev) => {
         if (!prev) return prev;

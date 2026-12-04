@@ -23,6 +23,7 @@ class GenerationState(TypedDict, total=False):
 
     reference_images: list[UploadedReferenceInput]
     reference_metadata: list[ReferenceMetadata]
+    reference_bytes_map: dict[str, bytes]
 
     content_understanding: ContentUnderstanding | None
     content_plan: ContentPlan | None

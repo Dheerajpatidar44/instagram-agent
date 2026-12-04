@@ -1,4 +1,4 @@
-"""FastAPI application entry point with CORS, exception handlers, and lifecycle hooks."""
+"""FastAPI application entry point with CORS, exception handlers, and lifecycle hooks.""" 
 
 from contextlib import asynccontextmanager
  
@@ -14,7 +14,7 @@ from app.schemas.generation import HealthResponse
 from app.utils.errors import AppError
 from app.utils.logging import get_logger, setup_logging
 from app.workers.job_manager import get_job_manager
-
+ 
 setup_logging()
 logger = get_logger(__name__)
 
