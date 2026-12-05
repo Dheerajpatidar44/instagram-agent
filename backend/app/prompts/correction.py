@@ -135,12 +135,13 @@ User's Edit Request:
 
 Instructions:
 Return strictly valid JSON conforming to `StoryEditDecision`:
-1. Carefully interpret what the user wants changed, applying ALL requested layout, typography, spacing, color, copy, or visual adjustments to `updated_spec`:
-   - Spacing requests (e.g., "space kam karo", "reduce gap", "tighten spacing"): reduce `logo_gap_px` (e.g., 20-34), `content_gap_px` (e.g., 14-20), and/or increase `hero_height_pct` (e.g., 48-56) so text and logo sit closely and cleanly.
-   - Larger text requests (e.g., "text bada karo", "make headline/body bigger"): increase `headline_size_px` (up to 116) and/or `body_size_px` (up to 56).
-   - Font / layout requests: adjust `font_pair` (`modern_sans`, `condensed_tech`, `editorial_serif`, `punchy_geometric`) or `layout_archetype` (`top_fade_editorial`, `split_editorial`, `inset_framed_card`, `centered_showcase`, `full_bleed_overlay`) and `text_align` (`left` / `center`).
-   - Color / theme requests: update `bg_color`, `text_color`, `body_color`, `accent_color` while keeping high legibility contrast.
-   - Copy requests: edit `headline`, `headline_highlights`, `callout_pill`, `body_paragraphs`, `body_highlights` faithfully (NEVER add "Source:" or "TECH NEWS" tags).
+1. Carefully interpret EVERY change the user asked for and apply it cleanly to `updated_spec`:
+   - **Always set `updated_spec.template_style = null`** so layout/theme changes are applied directly without legacy preset overrides.
+   - **Spacing requests** (e.g., "space kam karo", "reduce gap", "tighten spacing", "logo upar/niche"): reduce/adjust `logo_gap_px` (e.g., 20-34), `content_gap_px` (e.g., 14-22), `logo_bottom_margin_px` (e.g., 75-130), and/or `hero_height_pct` (e.g., 38-52) cleanly.
+   - **Text size requests** (e.g., "text bada karo", "headline/body size increase/decrease"): increase `headline_size_px` (e.g., 94-112) and/or `body_size_px` (e.g., 46-54), and proportionally set `hero_height_pct` (e.g., 38-44) so big text has plenty of vertical space without getting shrunk.
+   - **Layout / badge requests** (e.g., "layout sahi kro", "clean top photo layout", "badge/pill hatao", "center/left text"): switch `layout_archetype` cleanly (`top_fade_editorial` or `split_editorial` for classic Hero-Top framing unless user specifically asks for `inset_framed_card`/`centered_showcase`/`full_bleed_overlay`), set `text_align` (`left` or `center`), and set `callout_pill = null` whenever user wants a cleaner layout or asks to remove badges.
+   - **Font / color / theme requests**: adjust `font_pair` (`modern_sans`, `condensed_tech`, `editorial_serif`, `punchy_geometric`) and `bg_color`, `text_color`, `body_color`, `accent_color` while keeping high legibility contrast (`#FFFFFF` on dark, dark ink on light).
+   - **Copy requests**: edit `headline`, `headline_highlights`, `callout_pill`, `body_paragraphs`, `body_highlights` faithfully (NEVER add "Source:" or "TECH NEWS" tags).
 2. Set `edit_visual = true` whenever the user asks to change, replace, regenerate, improve, or fix the photo/image/artwork (even broad requests like "image change kro", "new news image lagao", "photo achi nahi hai", "make visual match the news"). Keep `edit_visual = false` ONLY for pure spacing, font, color, or copy tweaks where the existing photo should remain untouched.
 3. When `edit_visual = true`:
    - Set `regenerate_fresh_visual = true` whenever they want a better/different/new/news-matching image (and `false` only if tweaking the existing image's crop/brightness/detail).

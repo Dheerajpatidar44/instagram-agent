@@ -17,8 +17,10 @@ from app.image_processing.story_editorial_renderer import (
     StoryEditorialRenderer,
     resolve_story_spec,
 )
+from app.schemas.carousel_comparison import CarouselComparisonScript
 from app.schemas.content_plan import StoryEditorialSpec
 from app.schemas.news import CaptionRewriteOutput, NewsSourceSnapshot
+from app.services.carousel_research_service import CarouselResearchService
 from app.services.gemini_service import GeminiService
 from app.services.instagram_publisher_service import InstagramPublisherService
 from app.services.news_research_service import IST_TZ, NewsResearchService
@@ -40,6 +42,7 @@ class TelegramBotService:
         storage: StorageService | None = None,
         gemini: GeminiService | None = None,
         news_service: NewsResearchService | None = None,
+        carousel_service: CarouselResearchService | None = None,
         ig_publisher: InstagramPublisherService | None = None,
         generation_starter: Callable[..., Awaitable[str]] | None = None,
         slide_regenerator: Callable[..., Awaitable[None]] | None = None,
@@ -52,6 +55,9 @@ class TelegramBotService:
         self.gemini = gemini or GeminiService(self.settings)
         self.news_service = news_service or NewsResearchService(
             gemini=self.gemini, settings=self.settings
+        )
+        self.carousel_service = carousel_service or CarouselResearchService(
+            settings=self.settings, gemini=self.gemini, storage=self.storage
         )
         self.ig_publisher = ig_publisher or InstagramPublisherService(self.settings)
         self._generation_starter = generation_starter
@@ -67,6 +73,7 @@ class TelegramBotService:
         self.storage.settings = settings
         self.gemini.settings = settings
         self.news_service.settings = settings
+        self.carousel_service.configure(settings)
         self.ig_publisher.settings = settings
 
     def _bot_api_url(self, method: str) -> str:
@@ -172,6 +179,45 @@ class TelegramBotService:
         return task
 
     @staticmethod
+    def _is_comparison_carousel(record: GenerationRecord | None) -> bool:
+        if not record or not record.plans_json:
+            return False
+        try:
+            blob = json.loads(record.plans_json)
+            return bool(
+                blob.get("carousel_comparison")
+                or (blob.get("content_plan") or {}).get("carousel_comparison")
+            )
+        except Exception:
+            return False
+
+    @staticmethod
+    def _wants_ai_caption_rewrite(raw_text: str) -> bool:
+        low = (raw_text or "").strip().lower()
+        if low.startswith("/ai"):
+            return True
+        if len(low) <= 120 and any(
+            kw in low
+            for kw in (
+                "new caption",
+                "generate",
+                "banao",
+                "badiya",
+                "better",
+                "rewrite",
+                "emoji",
+                "shorter",
+                "punchier",
+                "hashtag",
+                "hinglish",
+                "ai caption",
+                "change caption",
+            )
+        ):
+            return True
+        return False
+
+    @staticmethod
     def _format_time_ago(published_at: datetime) -> str:
         now = datetime.now(timezone.utc)
         pub = (
@@ -191,10 +237,10 @@ class TelegramBotService:
     def build_digest_message_and_keyboard(
         digest: NewsDigestRecord,
     ) -> tuple[str, dict[str, Any]]:
-        """Format daily news digest HTML message and per-item Story/Carousel buttons."""
+        """Format daily news digest HTML message and per-item Story buttons."""
         lines = [
             f"<b>Verified Daily Tech &amp; AI Digest ({html.escape(digest.digest_date)})</b>",
-            "<i>Fresh from trusted AI, IT, Tech &amp; Data sources:</i>\n",
+            "<i>Fresh from trusted AI, IT, Tech &amp; Data sources (use /carousel for educational carousels):</i>\n",
         ]
         keyboard_rows: list[list[dict[str, str]]] = []
 
@@ -221,19 +267,75 @@ class TelegramBotService:
                     {
                         "text": f"#{item.rank} Story (9:16)",
                         "callback_data": f"pick:{digest.id}:{item.rank}:story",
-                    },
-                    {
-                        "text": f"#{item.rank} Carousel (4:5)",
-                        "callback_data": f"pick:{digest.id}:{item.rank}:carousel",
-                    },
+                    }
                 ]
             )
 
-        lines.append("\nSelect any story below to generate your Instagram visual:")
+        lines.append("\nSelect any story below to generate your Instagram Story visual:")
         keyboard_rows.append(
             [{"text": "Refresh Latest News", "callback_data": f"refresh:{digest.id}"}]
         )
         return "\n\n".join(lines)[:4090], {"inline_keyboard": keyboard_rows}
+
+    @staticmethod
+    def build_carousel_draft_message_and_keyboard(
+        generation_id: str,
+        script: CarouselComparisonScript,
+    ) -> tuple[str, dict[str, Any]]:
+        """Format 10-slide comparison script draft for user review BEFORE generating images."""
+        header = (
+            f"<b>Carousel Content Draft</b> (<code>{html.escape(generation_id)}</code>)\n"
+            f"<b>Track:</b> {html.escape(script.domain)}\n"
+            f"<b>Topic:</b> {html.escape(script.topic_title)}\n"
+            f"<b>Audience:</b> {html.escape(script.target_audience_segment)}\n"
+        )
+        slide_blocks: list[str] = []
+        for s in script.slides:
+            tag = "CTA" if s.slide_number == 10 else html.escape(s.concept_title)
+            slide_blocks.append(
+                f"<b>Slide {s.slide_number} ({tag})</b>\n"
+                f"❌ {html.escape(s.wrong_text)}\n"
+                f"✅ {html.escape(s.right_text)}"
+            )
+        caption_line = f"<b>Draft Caption:</b> {html.escape(script.instagram_caption[:260])}"
+        full_text = header + "\n" + "\n\n".join(slide_blocks) + "\n\n" + caption_line
+        keyboard = {
+            "inline_keyboard": [
+                [
+                    {
+                        "text": "Approve Content & Generate Images",
+                        "callback_data": f"cgen:{generation_id}",
+                    }
+                ],
+                [
+                    {
+                        "text": "Edit Slide Content",
+                        "callback_data": f"cedit:{generation_id}",
+                    },
+                    {
+                        "text": "Regenerate New Topic",
+                        "callback_data": f"cregen:{generation_id}",
+                    },
+                ],
+                [{"text": "Cancel", "callback_data": f"canc:{generation_id}"}],
+            ]
+        }
+        return full_text[:4090], keyboard
+
+    async def send_carousel_draft_to_telegram(
+        self,
+        generation_id: str,
+        script: CarouselComparisonScript,
+        *,
+        chat_id: str | None = None,
+    ) -> int:
+        """Send researched 10-slide Carousel text script for human approval before rendering PNGs."""
+        target_chat = (chat_id or self.settings.primary_telegram_chat_id).strip()
+        if not target_chat:
+            raise RuntimeError("No TELEGRAM_ALLOWED_CHAT_ID configured.")
+        text, keyboard = self.build_carousel_draft_message_and_keyboard(generation_id, script)
+        resp = await self.send_message(target_chat, text, reply_markup=keyboard)
+        return int((resp.get("result") or {}).get("message_id") or 0)
 
     async def send_message(
         self,
@@ -327,8 +429,23 @@ class TelegramBotService:
     async def _send_hd_document(
         self, *, chat_id: str, image_uri: str, filename: str, caption: str
     ) -> None:
-        """Send uncompressed 1080x1920 PNG as a Telegram document so text stays crisp."""
+        """Send uncompressed 1080x1920 PNG as a Telegram document (URL-first for speed)."""
         try:
+            if image_uri.startswith(("https://", "http://")):
+                try:
+                    await self._api_call(
+                        "sendDocument",
+                        json_body={
+                            "chat_id": chat_id,
+                            "document": image_uri,
+                            "caption": caption[:1024],
+                            "disable_notification": True,
+                        },
+                    )
+                    return
+                except Exception as url_exc:
+                    logger.debug("URL sendDocument fallback to multipart upload: %s", url_exc)
+
             img_bytes = await self.storage.fetch_image_bytes(image_uri)
             await self._api_call(
                 "sendDocument",
@@ -338,6 +455,7 @@ class TelegramBotService:
                     "disable_notification": "true",
                 },
                 files={"document": (filename, img_bytes, "image/png")},
+                timeout_seconds=60.0,
             )
         except Exception as exc:
             logger.debug("Optional HD document send skipped: %s", exc)
@@ -598,7 +716,13 @@ class TelegramBotService:
 
         if action == "pick" and len(parts) == 4:
             _, digest_id, rank_str, content_type = parts
-            if content_type not in ("story", "carousel") or not rank_str.isdigit():
+            if content_type == "carousel":
+                await _ack(
+                    "News digest creates Stories (9:16) only. Use /carousel for educational carousels.",
+                    alert=True,
+                )
+                return
+            if content_type != "story" or not rank_str.isdigit():
                 await _ack("Invalid selection.", alert=True)
                 return
             rank = int(rank_str)
@@ -881,7 +1005,7 @@ class TelegramBotService:
                         "Send /cancel to abort.",
                     )
                 else:
-                    await _ack("Choose a slide to edit.")
+                    await _ack("Choose a slide or All Slides to edit.")
                     slide_btns = [
                         {
                             "text": f"Slide {img.slide_number}",
@@ -890,6 +1014,16 @@ class TelegramBotService:
                         for img in sorted(record.images, key=lambda x: x.slide_number)
                     ]
                     rows = [slide_btns[i : i + 3] for i in range(0, len(slide_btns), 3)]
+                    if self._is_comparison_carousel(record):
+                        rows.insert(
+                            0,
+                            [
+                                {
+                                    "text": "All Slides (Font / Icons / Global Fix)",
+                                    "callback_data": f"edsl:{gen_id}:0",
+                                }
+                            ],
+                        )
                     await self.send_message(
                         chat_id,
                         f"Which slide of <code>{html.escape(gen_id)}</code> do you want to edit?",
@@ -912,12 +1046,25 @@ class TelegramBotService:
                 await repo.update_generation_automation(
                     gen_id, approval_status="awaiting_edit"
                 )
-            await _ack(f"Reply with changes for Slide {slide_num}.")
-            await self.send_message(
-                chat_id,
-                f"<b>Edit Slide {slide_num}</b> (<code>{html.escape(gen_id)}</code>)\n"
-                "Reply with what to change in this slide image, or send /cancel to abort.",
-            )
+            if slide_num == 0:
+                await _ack("Reply with your global edit instruction.")
+                await self.send_message(
+                    chat_id,
+                    f"<b>Edit ALL Slides</b> (<code>{html.escape(gen_id)}</code>)\n"
+                    "Reply with ANY design or multi-slide change, for example:\n"
+                    "• <i>font style serif / rounded / condensed tech kro</i>\n"
+                    "• <i>cross aur right icons thode bold / circle badge / thin kro</i>\n"
+                    "• <i>text size bada / chota kro</i>\n"
+                    "• <i>sabhi slides me phrasing aur simple / fix kro</i>\n"
+                    "Send /cancel to abort.",
+                )
+            else:
+                await _ack(f"Reply with changes for Slide {slide_num}.")
+                await self.send_message(
+                    chat_id,
+                    f"<b>Edit Slide {slide_num}</b> (<code>{html.escape(gen_id)}</code>)\n"
+                    "Reply with what to change in this slide (or font/icon styling across all slides). Send /cancel to abort.",
+                )
             return
 
         if action == "edcap" and len(parts) == 2:
@@ -925,6 +1072,10 @@ class TelegramBotService:
             factory = get_session_factory()
             async with factory() as session:
                 repo = GenerationRepository(session)
+                rec = await repo.get_generation(gen_id)
+                if rec and rec.ig_publish_status == "published":
+                    await _ack("Already published to Instagram. Editing is locked.", alert=True)
+                    return
                 await repo.set_telegram_pending_action(
                     chat_id=chat_id,
                     pending_action="awaiting_caption_edit",
@@ -934,13 +1085,156 @@ class TelegramBotService:
                 await repo.update_generation_automation(
                     gen_id, approval_status="awaiting_edit"
                 )
-            await _ack("Reply with your new caption.")
+            await _ack("Reply with your new caption or tap Generate.")
             await self.send_message(
                 chat_id,
                 f"<b>Edit Instagram Caption</b> (<code>{html.escape(gen_id)}</code>)\n"
                 "Reply with:\n"
-                "• The exact new caption + hashtags, <b>OR</b>\n"
-                "• <code>/ai make it shorter and punchier</code> to rewrite with AI.\n"
+                "• Your exact new caption text, <b>OR</b>\n"
+                "• Instructions like <i>make it punchier with emojis and no hashtags</i>, <b>OR</b>\n"
+                "• Tap <b>Generate New AI Caption</b> below.\n"
+                "Send /cancel to abort.",
+                reply_markup={
+                    "inline_keyboard": [
+                        [
+                            {
+                                "text": "Generate New AI Caption",
+                                "callback_data": f"capai:{gen_id}",
+                            }
+                        ]
+                    ]
+                },
+            )
+            return
+
+        if action == "capai" and len(parts) == 2:
+            gen_id = parts[1]
+            await _ack("Generating a fresh AI caption...")
+            factory = get_session_factory()
+            async with factory() as session:
+                repo = GenerationRepository(session)
+                rec = await repo.get_generation(gen_id)
+                if not rec:
+                    await self.send_message(chat_id, "Generation not found.")
+                    return
+                if rec.ig_publish_status == "published":
+                    await self.send_message(chat_id, "Already published to Instagram.")
+                    return
+                await repo.set_telegram_pending_action(
+                    chat_id=chat_id, pending_action=None
+                )
+                is_comp = self._is_comparison_carousel(rec)
+                current_caption = rec.ig_caption or ""
+                news_meta = rec.news_meta_json or ""
+
+            try:
+                if is_comp:
+                    await self.carousel_service.rewrite_carousel_caption(
+                        gen_id,
+                        "Write a brand-new, engaging, emoji-rich Instagram caption tailored directly to the 10-slide Carousel content.",
+                    )
+                else:
+                    rewrite_prompt = (
+                        "Write a fresh, engaging Instagram caption with natural emojis grounded in this context.\n\n"
+                        f"Current Caption:\n{current_caption}\n\nContext:\n{news_meta[:1200]}"
+                    )
+                    rewritten = await self.gemini.generate_structured(
+                        prompt=rewrite_prompt,
+                        response_schema=CaptionRewriteOutput,
+                        model=self.settings.text_model,
+                        temperature=0.5,
+                        thinking_budget=0,
+                    )
+                    new_cap = CarouselResearchService.format_caption_with_handle(
+                        rewritten.instagram_caption,
+                        rewritten.hashtags,
+                        brand_handle=self.settings.carousel_brand_handle,
+                    )
+                    async with factory() as session:
+                        await GenerationRepository(session).update_generation_automation(
+                            gen_id, ig_caption=new_cap, approval_status="pending_review"
+                        )
+                await self.send_generation_review(gen_id, caption_only=True)
+            except Exception as exc:
+                err = html.escape(exc.user_message if isinstance(exc, AppError) else str(exc))
+                await self.send_message(chat_id, f"<b>Caption generation failed:</b> {err}")
+            return
+
+        if action == "cgen" and len(parts) == 2:
+            gen_id = parts[1]
+            if gen_id in self._active_render_locks:
+                await _ack("Rendering Carousel slides, please wait...")
+                return
+            factory = get_session_factory()
+            async with factory() as session:
+                rec = await GenerationRepository(session).get_generation(gen_id)
+                if not rec:
+                    await _ack("Carousel draft not found.", alert=True)
+                    return
+                if rec.ig_publish_status == "published":
+                    await _ack("Already published to Instagram.", alert=True)
+                    return
+            self._active_render_locks.add(gen_id)
+            await _ack("Generating all 10 Carousel slides...")
+            await self.send_message(
+                chat_id,
+                f"Rendering all 10 comparison slides for <code>{html.escape(gen_id)}</code>...",
+            )
+            try:
+                await self.carousel_service.render_carousel_slides(gen_id)
+                await self.send_generation_review(gen_id)
+            except Exception as exc:
+                err = html.escape(exc.user_message if isinstance(exc, AppError) else str(exc))
+                await self.send_message(chat_id, f"<b>Carousel render failed:</b> {err}")
+            finally:
+                self._active_render_locks.discard(gen_id)
+            return
+
+        if action == "cregen" and len(parts) == 2:
+            gen_id = parts[1]
+            if gen_id in self._active_render_locks:
+                await _ack("Already updating this draft, please wait...")
+                return
+            self._active_render_locks.add(gen_id)
+            await _ack("Researching a brand-new Carousel topic...")
+            try:
+                new_script = await self.carousel_service.regenerate_carousel_draft(gen_id)
+                await self.send_carousel_draft_to_telegram(gen_id, new_script, chat_id=chat_id)
+            except Exception as exc:
+                err = html.escape(exc.user_message if isinstance(exc, AppError) else str(exc))
+                await self.send_message(chat_id, f"<b>Topic regeneration failed:</b> {err}")
+            finally:
+                self._active_render_locks.discard(gen_id)
+            return
+
+        if action == "cedit" and len(parts) == 2:
+            gen_id = parts[1]
+            factory = get_session_factory()
+            async with factory() as session:
+                repo = GenerationRepository(session)
+                rec = await repo.get_generation(gen_id)
+                if not rec:
+                    await _ack("Draft not found.", alert=True)
+                    return
+                if rec.ig_publish_status == "published":
+                    await _ack("Already published to Instagram. Editing is locked.", alert=True)
+                    return
+                await repo.set_telegram_pending_action(
+                    chat_id=chat_id,
+                    pending_action="awaiting_carousel_content_edit",
+                    target_generation_id=gen_id,
+                    target_slide_number=None,
+                )
+                await repo.update_generation_automation(
+                    gen_id, approval_status="awaiting_content_edit"
+                )
+            await _ack("Reply with your script changes.")
+            await self.send_message(
+                chat_id,
+                f"<b>Edit Carousel Content</b> (<code>{html.escape(gen_id)}</code>)\n"
+                "Reply with what to change (Slide 10 CTA stays locked), for example:\n"
+                "• <i>Slide 3 aur Slide 5 me SQL/Excel examples add kro</i>\n"
+                "• <i>MIS Executive beginners ke liye aur simple bhasha rakho</i>\n"
                 "Send /cancel to abort.",
             )
             return
@@ -1017,12 +1311,14 @@ class TelegramBotService:
         if lower.startswith("/start") or lower.startswith("/help"):
             await self.send_message(
                 chat_id,
-                "<b>Instagram Tech News Automation Bot</b>\n\n"
+                "<b>Instagram AI Automation Bot</b>\n\n"
                 "Commands:\n"
-                "• /news — Fetch verified daily AI, IT, Tech &amp; Data news now\n"
-                "• /news &lt;topic&gt; — Prioritize a topic (e.g. <code>/news AI agents</code>)\n"
-                "• /status — Check scheduler &amp; Instagram publishing config\n"
-                "• /cancel — Cancel an active image or caption edit prompt",
+                "• /news — Verified daily AI, IT, Tech &amp; Data news digest (Stories 9:16)\n"
+                "• /news &lt;topic&gt; — Prioritize a news topic\n"
+                "• /carousel — Research a fresh 10-slide comparison Carousel (Data/Business Analytics, MIS, Data Science, Tech Jobs)\n"
+                "• /carousel &lt;topic&gt; — Focus Carousel research on a specific topic\n"
+                "• /status — Check scheduler, presenter assets &amp; Instagram publishing config\n"
+                "• /cancel — Cancel an active edit prompt",
             )
             return
 
@@ -1047,13 +1343,21 @@ class TelegramBotService:
                 if self.settings.daily_news_scheduler_enabled
                 else "Disabled"
             )
+            has_wrong = self.settings.resolve_carousel_wrong_person_path() is not None
+            has_right = self.settings.resolve_carousel_right_person_path() is not None
+            assets_state = (
+                "Ready (wrong_pose + right_pose)"
+                if (has_wrong and has_right)
+                else "Missing pose PNG(s) in app/assets/carousel/"
+            )
             now_ist = datetime.now(IST_TZ).strftime("%Y-%m-%d %H:%M IST")
             await self.send_message(
                 chat_id,
                 f"<b>Automation Status</b> ({now_ist})\n"
-                f"• Daily News Scheduler: <b>{html.escape(sched_state)}</b>\n"
+                f"• Daily News Scheduler (Stories): <b>{html.escape(sched_state)}</b>\n"
                 f"• Instagram Publisher: <b>{html.escape(ig_state)}</b>\n"
-                f"• Default Carousel Slides: <b>{self.settings.default_carousel_slide_count}</b>\n"
+                f"• Carousel Format: <b>{self.settings.default_carousel_slide_count} Slides Comparison</b>\n"
+                f"• Carousel Presenter Assets: <b>{html.escape(assets_state)}</b>\n"
                 f"• News Freshness Window: <b>{self.settings.news_freshness_hours}h</b>",
             )
             return
@@ -1062,13 +1366,30 @@ class TelegramBotService:
             focus = text[5:].strip() or None
             await self.send_message(
                 chat_id,
-                "Searching verified AI, IT, Tech &amp; Data sources...",
+                "Searching verified AI, IT, Tech &amp; Data sources for Stories...",
             )
             await self._trigger_and_send_digest(
                 chat_id=chat_id,
                 trigger_source="telegram_cmd",
                 focus_hint=focus,
             )
+            return
+
+        if lower.startswith("/carousel"):
+            topic_hint = text[9:].strip() or None
+            await self.send_message(
+                chat_id,
+                "Researching a fresh 10-slide comparison Carousel topic for Tier 1 &amp; Tier 2 beginners/job seekers...",
+            )
+            try:
+                gen_id, script = await self.carousel_service.create_carousel_draft(
+                    chat_id=chat_id,
+                    topic_hint=topic_hint,
+                )
+                await self.send_carousel_draft_to_telegram(gen_id, script, chat_id=chat_id)
+            except Exception as exc:
+                err = html.escape(exc.user_message if isinstance(exc, AppError) else str(exc))
+                await self.send_message(chat_id, f"<b>Carousel Research Notice:</b> {err}")
             return
 
         # Check active conversational edit state
@@ -1084,19 +1405,66 @@ class TelegramBotService:
                 return
             pending_action = state.pending_action
             gen_id = state.target_generation_id
-            slide_num = state.target_slide_number or 1
+            slide_num = state.target_slide_number if state.target_slide_number is not None else 1
             await repo.set_telegram_pending_action(chat_id=chat_id, pending_action=None)
 
-        if pending_action == "awaiting_image_edit":
+        if pending_action == "awaiting_carousel_content_edit":
             await self.send_message(
                 chat_id,
-                f"Regenerating Slide {slide_num} for <code>{html.escape(gen_id)}</code>...",
+                f"Updating draft content for <code>{html.escape(gen_id)}</code>...",
             )
+            try:
+                updated_script, _ = await self.carousel_service.edit_carousel_script(
+                    gen_id, text
+                )
+                async with factory() as session:
+                    await GenerationRepository(session).update_generation_automation(
+                        gen_id, approval_status="awaiting_content_approval"
+                    )
+                await self.send_carousel_draft_to_telegram(
+                    gen_id, updated_script, chat_id=chat_id
+                )
+            except Exception as exc:
+                err = html.escape(exc.user_message if isinstance(exc, AppError) else str(exc))
+                await self.send_message(chat_id, f"<b>Draft edit failed:</b> {err}")
+            return
+
+        if pending_action == "awaiting_image_edit":
+            async with factory() as session:
+                rec = await GenerationRepository(session).get_generation(gen_id)
+                is_comparison_carousel = self._is_comparison_carousel(rec)
+
+            target_label = "ALL Carousel slides" if slide_num == 0 else f"Slide {slide_num}"
+            await self.send_message(
+                chat_id,
+                f"Updating {target_label} for <code>{html.escape(gen_id)}</code>...",
+            )
+            if is_comparison_carousel and self._slide_regenerator is None:
+                try:
+                    _, edit_res = await self.carousel_service.edit_carousel_script(
+                        gen_id,
+                        text,
+                        target_slide_number=slide_num,
+                    )
+                    if slide_num == 0 or edit_res.apply_to_all_slides:
+                        render_targets = None
+                    else:
+                        edited = [n for n in edit_res.edited_slide_numbers if 1 <= n <= 10]
+                        render_targets = edited or [slide_num]
+                    await self.carousel_service.render_carousel_slides(
+                        gen_id, slide_numbers=render_targets
+                    )
+                    await self.send_generation_review(gen_id)
+                except Exception as exc:
+                    err = html.escape(exc.user_message if isinstance(exc, AppError) else str(exc))
+                    await self.send_message(chat_id, f"<b>Slide edit failed:</b> {err}")
+                return
+
             regenerator = self._slide_regenerator or self._default_regenerate_slide
             try:
                 await regenerator(
                     generation_id=gen_id,
-                    slide_number=slide_num,
+                    slide_number=max(1, slide_num),
                     correction_instructions=text,
                 )
             except Exception as exc:
@@ -1116,33 +1484,47 @@ class TelegramBotService:
                     return
                 current_caption = record.ig_caption or ""
                 news_meta = record.news_meta_json or ""
+                is_comparison_carousel = self._is_comparison_carousel(record)
 
-            new_caption = text
-            if lower.startswith("/ai "):
-                instruction = text[4:].strip()
-                rewrite_prompt = (
-                    "Rewrite this Instagram Carousel caption faithfully following the user instruction. "
-                    "Strictly preserve verified facts and never invent fake stats or sources.\n\n"
-                    f"Instruction: {instruction}\n\n"
-                    f"Current Caption:\n{current_caption}\n\n"
-                    f"Verified News Context:\n{news_meta[:1200]}"
+            if is_comparison_carousel:
+                if self._wants_ai_caption_rewrite(text):
+                    instruction = text[4:].strip() if lower.startswith("/ai ") else text.strip()
+                    await self.carousel_service.rewrite_carousel_caption(
+                        gen_id,
+                        instruction or "Write a fresh, emoji-rich engaging caption matching the Carousel slides.",
+                    )
+                    await self.send_generation_review(gen_id, caption_only=True)
+                    return
+                new_caption = CarouselResearchService.format_caption_with_handle(
+                    text, brand_handle=self.settings.carousel_brand_handle
                 )
-                rewritten = await self.gemini.generate_structured(
-                    prompt=rewrite_prompt,
-                    response_schema=CaptionRewriteOutput,
-                    model=self.settings.text_model,
-                    temperature=0.3,
-                    thinking_budget=0,
-                )
-                tags = " ".join(
-                    t if t.startswith("#") else f"#{t.lstrip('#')}"
-                    for t in rewritten.hashtags
-                )
-                new_caption = (
-                    f"{rewritten.instagram_caption.strip()}\n\n{tags}".strip()
-                    if tags
-                    else rewritten.instagram_caption.strip()
-                )
+            else:
+                new_caption = text
+                if self._wants_ai_caption_rewrite(text):
+                    instruction = text[4:].strip() if lower.startswith("/ai ") else text.strip()
+                    rewrite_prompt = (
+                        "Rewrite this Instagram caption faithfully following the user instruction with natural emojis. "
+                        "Strictly preserve verified facts and never invent fake stats or sources.\n\n"
+                        f"Instruction: {instruction}\n\n"
+                        f"Current Caption:\n{current_caption}\n\n"
+                        f"Verified News Context:\n{news_meta[:1200]}"
+                    )
+                    rewritten = await self.gemini.generate_structured(
+                        prompt=rewrite_prompt,
+                        response_schema=CaptionRewriteOutput,
+                        model=self.settings.text_model,
+                        temperature=0.4,
+                        thinking_budget=0,
+                    )
+                    tags = " ".join(
+                        t if t.startswith("#") else f"#{t.lstrip('#')}"
+                        for t in rewritten.hashtags
+                    )
+                    new_caption = (
+                        f"{rewritten.instagram_caption.strip()}\n\n{tags}".strip()
+                        if tags
+                        else rewritten.instagram_caption.strip()
+                    )
 
             async with factory() as session:
                 repo = GenerationRepository(session)

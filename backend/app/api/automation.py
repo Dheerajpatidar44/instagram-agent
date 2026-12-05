@@ -118,7 +118,11 @@ async def generate_from_digest_item(
     image_count: Optional[int] = Query(default=None, ge=1, le=10),
     session: AsyncSession = Depends(get_db_session),
 ) -> CreateGenerationResponse:
-    """Generate a Story or Carousel directly from a verified digest item."""
+    """Generate a Story directly from a verified news digest item."""
+    if content_type != "story":
+        raise ValidationAppError(
+            "Verified news digests are reserved for Stories (9:16). Use /carousel for comparison Carousels."
+        )
     settings = get_settings()
     repo = GenerationRepository(session)
     item = await repo.get_news_item_by_rank(digest_id, rank)
@@ -128,14 +132,7 @@ async def generate_from_digest_item(
     if not await repo.claim_news_item_for_generation(item.id):
         raise ConflictAppError("This news item was already selected.")
 
-    resolved_count = (
-        image_count
-        if image_count is not None
-        else (1 if content_type == "story" else settings.default_carousel_slide_count)
-    )
-    if content_type == "carousel" and resolved_count < 2:
-        await repo.update_news_item_status(item.id, "available")
-        raise ValidationAppError("Carousel generations require at least 2 images.")
+    resolved_count = image_count if image_count is not None else 1
 
     snapshot = NewsSourceSnapshot(
         news_item_id=item.id,

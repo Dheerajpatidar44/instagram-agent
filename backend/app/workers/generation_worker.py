@@ -204,7 +204,7 @@ async def run_single_slide_regeneration(
                     temperature=0.2,
                     thinking_budget=0,
                 )
-                active_spec = decision.updated_spec
+                active_spec = decision.updated_spec.model_copy(update={"template_style": None})
                 should_edit_visual = decision.edit_visual or (current_hero_uri is None)
                 regenerate_fresh_visual = decision.regenerate_fresh_visual
                 visual_fix_prompt = (

@@ -13,6 +13,13 @@ from pydantic import BaseModel
 
 from app.config import Settings, get_settings
 from app.services.genai_client import create_genai_client
+from app.schemas.carousel_comparison import (
+    CarouselComparisonScript,
+    CarouselDesignSpec,
+    CarouselScriptEditResult,
+    CarouselTopicPitch,
+    ComparisonSlideItem,
+)
 from app.schemas.content_plan import (
     ContentAnalysisAndPlan,
     ContentPlan,
@@ -479,9 +486,15 @@ class GeminiService:
             return NewsRankingBundle(selected_items=ranked)  # type: ignore[return-value]
 
         if response_schema is CaptionRewriteOutput:
+            no_tags = "empty" in prompt.lower() or "no hashtags" in prompt.lower()
+            topic_m = re.search(r"- Topic:\s*(.+)", prompt)
+            topic_txt = topic_m.group(1).strip() if topic_m else "Verified Tech Insights"
             return CaptionRewriteOutput(
-                instagram_caption="Updated verified tech breakdown tailored to your instructions.",
-                hashtags=["#AI", "#TechNews", "#DataAnalytics", "#Innovation"],
+                instagram_caption=(
+                    f"🚀 Level up your prep on {topic_txt}!\n\n"
+                    "💡 Save these practical shifts before your next interview or office review."
+                ),
+                hashtags=[] if no_tags else ["#DataAnalytics", "#MISExecutive", "#FreshersJobs"],
             )  # type: ignore[return-value]
 
         if response_schema is StoryEditDecision:
@@ -556,6 +569,136 @@ class GeminiService:
                 ),
                 negative_prompt="text, watermarks, logos, wireframe cubes, generic neon lines, cement, construction site",
                 scene_angle=f"Editorial focus on {news_topic[:36]}",
+            )  # type: ignore[return-value]
+
+        if response_schema is CarouselTopicPitch:
+            dom_m = re.search(r"Domain Pillar:\s*\*\*([^*]+)\*\*", prompt)
+            domain = dom_m.group(1).strip() if dom_m else "Data Analytics"
+            focus_m = re.search(r"User Requested Topic Focus[^:]*:\s*(.+)", prompt)
+            base_candidates = [
+                f"{domain} Interview Mistakes That Cost Freshers Offers",
+                f"{domain} Metrics vs Business Impact Comparison",
+                f"{domain} Daily Workflow Mistakes Beginners Make",
+                f"Real {domain} Concepts Tier 1 & Tier 2 Freshers Confuse",
+            ]
+            chosen = (
+                focus_m.group(1).strip()
+                if focus_m
+                else next((c for c in base_candidates if c not in prompt), base_candidates[-1])
+            )
+            return CarouselTopicPitch(
+                domain=domain,
+                target_audience_segment="Beginners & job seekers in Tier 1 & Tier 2 cities",
+                topic_title=chosen,
+                target_angle=f"Practical {domain} mindset shift helping freshers stand out in interviews.",
+                sub_concepts=[
+                    "Scroll Hook Misconception",
+                    "Tool vs Business Value",
+                    "Edge Case Handling",
+                    "Metric Interpretation Trap",
+                    "Automated vs Manual Workflow",
+                    "Accuracy & Validation Habit",
+                    "Scale & Comparison Rule",
+                    "Outlier & Exception Mindset",
+                    "Senior Interview Phrasing",
+                ],
+            )  # type: ignore[return-value]
+
+        if response_schema is CarouselComparisonScript:
+            dom_m = re.search(r"- Domain:\s*(.+)", prompt)
+            topic_m = re.search(r"- Topic Title:\s*(.+)", prompt)
+            domain = dom_m.group(1).strip() if dom_m else "Data Analytics"
+            topic = topic_m.group(1).strip() if topic_m else "Mock Comparison Topic"
+            slides = [
+                ComparisonSlideItem(
+                    slide_number=i,
+                    concept_title=f"Concept {i}" if i < 10 else "Follow CTA",
+                    wrong_text=(
+                        "If you're not following us, you're probably never going to see us again."
+                        if i == 10
+                        else f"I just memorize tools without knowing why {domain} uses concept {i}."
+                    ),
+                    right_text=(
+                        "If you are, then Congratulations! You're growing every day..."
+                        if i == 10
+                        else f"I focus on business impact and real metrics when applying concept {i}."
+                    ),
+                )
+                for i in range(1, 11)
+            ]
+            want_tags = "return an **empty list `[]`**" not in prompt
+            return CarouselComparisonScript(
+                domain=domain,
+                topic_title=topic,
+                target_audience_segment="Beginners & job seekers in Tier 1 & Tier 2 cities",
+                hook_summary=f"Practical {domain} shifts every beginner and job seeker needs.",
+                design_spec=CarouselDesignSpec(),
+                slides=slides,
+                instagram_caption=(
+                    f"📊 Save this {domain} checklist before your next Tier 1 / Tier 2 interview!\n\n"
+                    "💡 Small phrasing & mindset upgrades make a massive difference on Day 1."
+                ),
+                hashtags=(
+                    ["#DataAnalytics", "#BusinessAnalytics", "#MISExecutive", "#FreshersJobs"]
+                    if want_tags
+                    else []
+                ),
+            )  # type: ignore[return-value]
+
+        if response_schema is CarouselScriptEditResult:
+            json_m = re.search(r"Current Script & Design Spec \(JSON\):\s*(\{.*?\})\s*\n\n(?:SCOPE:|User's Edit Instructions:)", prompt, flags=re.DOTALL)
+            req_m = re.search(r'User\'s Edit Instructions:\s*"""\s*(.*?)\s*"""', prompt, flags=re.DOTALL)
+            edit_note = (req_m.group(1).strip() if req_m else "Refined")
+            low_edit = edit_note.lower()
+            base_script = (
+                CarouselComparisonScript.model_validate_json(json_m.group(1))
+                if json_m
+                else self._mock_structured_response(prompt="", response_schema=CarouselComparisonScript)
+            )
+            design = base_script.design_spec
+            is_global = False
+            if "serif" in low_edit:
+                design = design.model_copy(update={"font_pair": "editorial_serif"})
+                is_global = True
+            elif "round" in low_edit:
+                design = design.model_copy(update={"font_pair": "rounded_clean"})
+                is_global = True
+            elif "tech" in low_edit or "condensed" in low_edit:
+                design = design.model_copy(update={"font_pair": "condensed_tech"})
+                is_global = True
+            if any(k in low_edit for k in ("icon", "cross", "right", "bold", "circle", "badge")):
+                is_global = True
+                if "circle" in low_edit or "badge" in low_edit:
+                    design = design.model_copy(update={"icon_style": "badge_circle"})
+                elif "thin" in low_edit or "minimal" in low_edit:
+                    design = design.model_copy(update={"icon_style": "minimal_thin", "icon_stroke_width": 12})
+                else:
+                    design = design.model_copy(update={"icon_style": "bold_heavy", "icon_stroke_width": 26})
+            if any(k in low_edit for k in ("iotaacademy", "footer", "handle", "bada", "bigger", "size")):
+                is_global = True
+                if "iotaacademy" in low_edit or "footer" in low_edit or "handle" in low_edit:
+                    design = design.model_copy(update={"footer_size_px": 42})
+                else:
+                    design = design.model_copy(update={"font_size_px": 62})
+            if "green" in low_edit:
+                is_global = True
+                design = design.model_copy(update={"right_color": "#149E1A"})
+            if "all slides" in low_edit or "sab" in low_edit:
+                is_global = True
+
+            updated_slides = [
+                s.model_copy(update={"right_text": f"{s.right_text} ({edit_note[:32]})"})
+                if (s.slide_number == 2 and not is_global)
+                else s
+                for s in base_script.slides
+            ]
+            return CarouselScriptEditResult(
+                updated_script=base_script.model_copy(
+                    update={"slides": updated_slides, "design_spec": design}
+                ),
+                edited_slide_numbers=list(range(1, 11)) if is_global else [2],
+                apply_to_all_slides=is_global,
+                change_summary=f"Applied requested edit: {edit_note[:45]}",
             )  # type: ignore[return-value]
 
         raise ConfigurationAppError(f"Unsupported mock schema: {response_schema.__name__}")

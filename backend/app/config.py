@@ -8,6 +8,22 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+def normalize_instagram_access_token(raw_token: str) -> str:
+    """Strip whitespace, quotes, and optional 'Bearer ' prefix from an IG access token."""
+    token = (raw_token or "").strip().strip('"').strip("'").strip()
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip().strip('"').strip("'").strip()
+    return token
+
+
+def is_instagram_login_token(raw_token: str) -> bool:
+    """Return True for Instagram API with Instagram Login tokens (IGAA.../IGQV...)."""
+    token = normalize_instagram_access_token(raw_token)
+    return token.startswith(("IGAA", "IGAAR", "IGQV")) or (
+        token.startswith("IG") and len(token) > 15
+    )
+
+
 class Settings(BaseSettings):
     """Centralized configuration for the Instagram AI Image Generation Agent."""
 
@@ -95,7 +111,7 @@ class Settings(BaseSettings):
     cloudinary_folder: str = Field(
         default="instagram_agent", alias="CLOUDINARY_FOLDER"
     )
-
+ 
     # Server & Security
     frontend_origin: str = Field(
         default="http://localhost:3000", alias="FRONTEND_ORIGIN"
@@ -134,7 +150,27 @@ class Settings(BaseSettings):
     )
     news_digest_count: int = Field(default=5, ge=1, le=10, alias="NEWS_DIGEST_COUNT")
     default_carousel_slide_count: int = Field(
-        default=4, ge=2, le=10, alias="DEFAULT_CAROUSEL_SLIDE_COUNT"
+        default=10, ge=2, le=10, alias="DEFAULT_CAROUSEL_SLIDE_COUNT"
+    )
+    carousel_wrong_person_path: str = Field(
+        default="app/assets/carousel/wrong_pose.png",
+        alias="CAROUSEL_WRONG_PERSON_PATH",
+    )
+    carousel_right_person_path: str = Field(
+        default="app/assets/carousel/right_pose.png",
+        alias="CAROUSEL_RIGHT_PERSON_PATH",
+    )
+    carousel_cta_wrong_text: str = Field(
+        default="If you're not following us, you're probably never going to see us again.",
+        alias="CAROUSEL_CTA_WRONG_TEXT",
+    )
+    carousel_cta_right_text: str = Field(
+        default="If you are, then Congratulations! You're growing every day...",
+        alias="CAROUSEL_CTA_RIGHT_TEXT",
+    )
+    carousel_brand_handle: str = Field(
+        default="@iotaacademy.in",
+        alias="CAROUSEL_BRAND_HANDLE",
     )
 
     # Daily News Scheduler Settings (IST)
@@ -256,13 +292,12 @@ class Settings(BaseSettings):
     @property
     def has_instagram_config(self) -> bool:
         uid = (self.instagram_ig_user_id or "").strip()
-        token = (self.instagram_access_token or "").strip()
-        return (
-            bool(uid)
-            and bool(token)
-            and uid != "YOUR_IG_USER_ID"
-            and token != "YOUR_IG_ACCESS_TOKEN"
-        )
+        token = normalize_instagram_access_token(self.instagram_access_token)
+        if not token or token == "YOUR_IG_ACCESS_TOKEN":
+            return False
+        if is_instagram_login_token(token):
+            return True
+        return bool(uid) and uid != "YOUR_IG_USER_ID"
 
     def get_dimensions(
         self, content_type: Literal["carousel", "story"]
@@ -274,9 +309,9 @@ class Settings(BaseSettings):
     def get_aspect_ratio(self, content_type: Literal["carousel", "story"]) -> str:
         return "4:5" if content_type == "carousel" else "9:16"
 
-    def resolve_story_brand_logo_path(self) -> Path | None:
-        """Resolve the Story brand logo PNG path across repository working directories."""
-        raw = (self.story_brand_logo_path or "").strip()
+    def resolve_asset_path(self, raw_path: str) -> Path | None:
+        """Resolve a configured relative or absolute asset file across working directories."""
+        raw = (raw_path or "").strip()
         if not raw:
             return None
         candidate = Path(raw)
@@ -287,6 +322,18 @@ class Settings(BaseSettings):
         if anchored.is_file():
             return anchored
         return None
+
+    def resolve_story_brand_logo_path(self) -> Path | None:
+        """Resolve the Story brand logo PNG path across repository working directories."""
+        return self.resolve_asset_path(self.story_brand_logo_path)
+
+    def resolve_carousel_wrong_person_path(self) -> Path | None:
+        """Resolve the top-left stressed/wrong presenter image path."""
+        return self.resolve_asset_path(self.carousel_wrong_person_path)
+
+    def resolve_carousel_right_person_path(self) -> Path | None:
+        """Resolve the bottom-left smiling/right presenter image path."""
+        return self.resolve_asset_path(self.carousel_right_person_path)
 
 
 @lru_cache

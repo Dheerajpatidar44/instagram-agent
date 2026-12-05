@@ -7,7 +7,12 @@ from urllib.parse import urlparse
 
 import httpx
 
-from app.config import Settings, get_settings
+from app.config import (
+    Settings,
+    get_settings,
+    is_instagram_login_token,
+    normalize_instagram_access_token,
+)
 from app.database.repository import GenerationRepository
 from app.database.session import get_session_factory
 from app.schemas.news import PublishInstagramResponse
@@ -58,14 +63,17 @@ class InstagramPublisherService:
             url = url.replace(marker, "/image/upload/f_jpg,q_95/", 1)
         return url
 
-    def _base_graph_url(self) -> str:
+    def _base_graph_url(self, access_token: str = "") -> str:
         ver = (self.settings.instagram_graph_api_version or "v22.0").strip().lstrip("/")
+        if is_instagram_login_token(access_token):
+            return f"https://graph.instagram.com/{ver}"
         return f"https://graph.facebook.com/{ver}"
 
     async def _post_form(
         self, client: httpx.AsyncClient, path: str, data: dict[str, Any]
     ) -> dict[str, Any]:
-        url = f"{self._base_graph_url()}/{path.lstrip('/')}"
+        token = str(data.get("access_token") or "")
+        url = f"{self._base_graph_url(token)}/{path.lstrip('/')}"
         resp = await client.post(url, data=data)
         try:
             payload = resp.json()
@@ -90,7 +98,8 @@ class InstagramPublisherService:
     async def _get_json(
         self, client: httpx.AsyncClient, path: str, params: dict[str, Any]
     ) -> dict[str, Any]:
-        url = f"{self._base_graph_url()}/{path.lstrip('/')}"
+        token = str(params.get("access_token") or "")
+        url = f"{self._base_graph_url(token)}/{path.lstrip('/')}"
         resp = await client.get(url, params=params)
         try:
             payload = resp.json()
@@ -147,6 +156,38 @@ class InstagramPublisherService:
                 )
             await asyncio.sleep(self._poll_interval_seconds)
 
+    async def _resolve_ig_user_id(
+        self,
+        *,
+        client: httpx.AsyncClient,
+        configured_id: str,
+        access_token: str,
+    ) -> str:
+        """Resolve the IG User ID for Instagram Login (IGAA...) tokens via /me."""
+        if not is_instagram_login_token(access_token):
+            return configured_id
+        try:
+            me_data = await self._get_json(
+                client,
+                "me",
+                {"fields": "user_id,username", "access_token": access_token},
+            )
+            resolved = ""
+            if isinstance(me_data, dict):
+                resolved = str(me_data.get("user_id") or me_data.get("id") or "").strip()
+                if not resolved and isinstance(me_data.get("data"), list) and me_data["data"]:
+                    first = me_data["data"][0]
+                    if isinstance(first, dict):
+                        resolved = str(first.get("user_id") or first.get("id") or "").strip()
+            if resolved:
+                return resolved
+        except AppError as exc:
+            msg_lower = str(exc).lower()
+            if "oauth" in msg_lower or "access token" in msg_lower or "expired" in msg_lower:
+                raise
+            logger.debug("Optional IG /me user_id lookup skipped: %s", exc)
+        return configured_id or "me"
+
     async def _publish_with_client(
         self,
         *,
@@ -157,10 +198,15 @@ class InstagramPublisherService:
         jpeg_urls: list[str],
         caption: str,
     ) -> tuple[str, str]:
+        target_user_id = await self._resolve_ig_user_id(
+            client=client,
+            configured_id=ig_user_id,
+            access_token=access_token,
+        )
         if content_type == "story":
             container = await self._post_form(
                 client,
-                f"{ig_user_id}/media",
+                f"{target_user_id}/media",
                 {
                     "image_url": jpeg_urls[0],
                     "media_type": "STORIES",
@@ -171,7 +217,7 @@ class InstagramPublisherService:
             await self._wait_for_container_ready(client, container_id, access_token)
             published = await self._post_form(
                 client,
-                f"{ig_user_id}/media_publish",
+                f"{target_user_id}/media_publish",
                 {"creation_id": container_id, "access_token": access_token},
             )
             return container_id, str(published["id"])
@@ -181,7 +227,7 @@ class InstagramPublisherService:
         for idx, url in enumerate(jpeg_urls, start=1):
             child = await self._post_form(
                 client,
-                f"{ig_user_id}/media",
+                f"{target_user_id}/media",
                 {
                     "image_url": url,
                     "is_carousel_item": "true",
@@ -203,13 +249,13 @@ class InstagramPublisherService:
         if caption.strip():
             parent_data["caption"] = caption.strip()[:2200]
 
-        parent = await self._post_form(client, f"{ig_user_id}/media", parent_data)
+        parent = await self._post_form(client, f"{target_user_id}/media", parent_data)
         parent_id = str(parent["id"])
         await self._wait_for_container_ready(client, parent_id, access_token)
 
         published = await self._post_form(
             client,
-            f"{ig_user_id}/media_publish",
+            f"{target_user_id}/media_publish",
             {"creation_id": parent_id, "access_token": access_token},
         )
         return parent_id, str(published["id"])
@@ -295,7 +341,9 @@ class InstagramPublisherService:
                 )
             else:
                 ig_user_id = self.settings.instagram_ig_user_id.strip()
-                access_token = self.settings.instagram_access_token.strip()
+                access_token = normalize_instagram_access_token(
+                    self.settings.instagram_access_token
+                )
                 if self._external_client is not None:
                     container_id, media_id = await self._publish_with_client(
                         client=self._external_client,

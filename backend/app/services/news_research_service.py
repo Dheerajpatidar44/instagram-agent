@@ -860,6 +860,7 @@ class NewsResearchService:
         trigger_source: str = "api",
         telegram_chat_id: str | None = None,
         focus_hint: str | None = None,
+        digest_date: str | None = None,
     ) -> NewsDigestRecord:
         """Fetch verified news, deduplicate against DB, rank, and persist a digest.
 
@@ -909,7 +910,7 @@ class NewsResearchService:
             )
 
         digest_id = generate_prefixed_id("dig")
-        today_ist = datetime.now(IST_TZ).strftime("%Y-%m-%d")
+        today_ist = digest_date or datetime.now(IST_TZ).strftime("%Y-%m-%d")
 
         item_rows = []
         for idx, (cand, ranked) in enumerate(selected, start=1):
@@ -1007,40 +1008,9 @@ class NewsResearchService:
     @staticmethod
     async def resolve_google_news_url(url: str) -> str:
         """Resolve JS-based news.google.com/rss/articles redirects cleanly via headless browser."""
-        if urlparse(url).netloc.lower() != "news.google.com":
-            return url
-        try:
-            from app.image_processing.story_editorial_renderer import (
-                _find_browser_executable,
-            )
-            from playwright.async_api import async_playwright
+        from app.image_processing.playwright_helper import resolve_redirect_url
 
-            executable = _find_browser_executable()
-            async with async_playwright() as p:
-                launch_kwargs: dict = {
-                    "headless": True,
-                    "args": ["--no-sandbox", "--disable-gpu"],
-                }
-                if executable:
-                    launch_kwargs["executable_path"] = executable
-                browser = await p.chromium.launch(**launch_kwargs)
-                try:
-                    page = await browser.new_page()
-                    await page.goto(url, wait_until="domcontentloaded", timeout=10000)
-                    if "news.google.com" in page.url:
-                        await page.wait_for_url(
-                            lambda u: "news.google.com" not in u,
-                            wait_until="domcontentloaded",
-                            timeout=8000,
-                        )
-                    resolved = (page.url or "").strip()
-                    if resolved.startswith(("http://", "https://")) and "news.google.com" not in resolved:
-                        return resolved
-                finally:
-                    await browser.close()
-        except Exception as exc:
-            logger.debug("Google News URL resolution fallback triggered: %s", exc)
-        return url
+        return await resolve_redirect_url(url, source_host="news.google.com")
 
     async def enrich_selected_article(
         self,

@@ -4,7 +4,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -348,17 +348,25 @@ class GenerationRepository:
 
     async def claim_generation_for_ig_publish(self, generation_id: str) -> bool:
         """Atomically claim a generation for Instagram publishing to enforce idempotency."""
+        now = datetime.now(timezone.utc)
+        stale_cutoff = now - timedelta(minutes=5)
         stmt = (
             update(GenerationRecord)
             .where(
                 GenerationRecord.id == generation_id,
-                GenerationRecord.ig_publish_status.in_(["not_published", "failed"]),
+                or_(
+                    GenerationRecord.ig_publish_status.in_(["not_published", "failed"]),
+                    and_(
+                        GenerationRecord.ig_publish_status == "publishing",
+                        GenerationRecord.updated_at < stale_cutoff,
+                    ),
+                ),
             )
             .values(
                 ig_publish_status="publishing",
                 approval_status="approved",
                 ig_error=None,
-                updated_at=datetime.now(timezone.utc),
+                updated_at=now,
             )
         )
         res = await self.session.execute(stmt)
@@ -597,3 +605,33 @@ class GenerationRepository:
             except Exception:
                 continue
         return themes
+
+    async def get_recent_carousel_topics(self, *, limit: int = 25) -> list[dict[str, str]]:
+        """Return recent Carousel comparison topics and domains so research never repeats."""
+        stmt = (
+            select(GenerationRecord.plans_json, GenerationRecord.original_input)
+            .where(GenerationRecord.content_type == "carousel")
+            .order_by(GenerationRecord.created_at.desc())
+            .limit(max(1, limit))
+        )
+        rows = (await self.session.execute(stmt)).all()
+        topics: list[dict[str, str]] = []
+        for raw_plans, raw_input in rows:
+            domain = ""
+            topic_title = ""
+            if raw_plans:
+                try:
+                    blob = json.loads(raw_plans)
+                    comp = blob.get("carousel_comparison")
+                    if isinstance(comp, dict):
+                        domain = str(comp.get("domain") or "").strip()
+                        topic_title = str(comp.get("topic_title") or "").strip()
+                    elif isinstance(blob.get("content_plan"), dict):
+                        topic_title = str(blob["content_plan"].get("title") or "").strip()
+                except Exception:
+                    pass
+            if not topic_title and raw_input:
+                topic_title = " ".join(str(raw_input).split())[:100]
+            if topic_title:
+                topics.append({"domain": domain, "topic_title": topic_title})
+        return topics

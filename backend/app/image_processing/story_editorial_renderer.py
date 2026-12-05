@@ -1,5 +1,6 @@
 """Token-driven high-DPI HTML/CSS + Pillow editorial renderer for Instagram Stories."""
 
+import asyncio
 import base64
 import html
 import io
@@ -11,6 +12,10 @@ from typing import Any, Literal
 from PIL import Image, ImageDraw, ImageFont
 
 from app.config import Settings, get_settings
+from app.image_processing.playwright_helper import (
+    find_browser_executable as _find_browser_executable,
+    render_html_to_png_bytes,
+)
 from app.image_processing.renderer import ImageRenderer
 from app.image_processing.utils import fit_cover
 from app.schemas.content_plan import StoryEditorialSpec, StoryFontPair
@@ -66,49 +71,61 @@ STORY_STYLE_THEMES: tuple[dict[str, Any], ...] = (
         "text_color": "#081229",
         "body_color": "#18181B",
         "accent_color": "#08405D",
-        "hero_height_pct": 44,
+        "hero_height_pct": 46,
         "text_align": "left",
         "tone": "light",
     },
     {
-        "key": "slate_inset_tech",
-        "layout_archetype": "inset_framed_card",
+        "key": "slate_top_fade",
+        "layout_archetype": "top_fade_editorial",
         "font_pair": "condensed_tech",
         "bg_color": "#0B1320",
         "text_color": "#FFFFFF",
         "body_color": "#FFFFFF",
         "accent_color": "#38BDF8",
-        "hero_height_pct": 44,
+        "hero_height_pct": 46,
         "text_align": "left",
         "tone": "dark",
     },
     {
-        "key": "emerald_centered",
-        "layout_archetype": "centered_showcase",
+        "key": "light_fade_serif",
+        "layout_archetype": "top_fade_editorial",
+        "font_pair": "editorial_serif",
+        "bg_color": "#F4F6FA",
+        "text_color": "#0F172A",
+        "body_color": "#1E293B",
+        "accent_color": "#0284C7",
+        "hero_height_pct": 46,
+        "text_align": "left",
+        "tone": "light",
+    },
+    {
+        "key": "wine_top_fade",
+        "layout_archetype": "top_fade_editorial",
+        "font_pair": "modern_sans",
+        "bg_color": "#22050B",
+        "text_color": "#FFFFFF",
+        "body_color": "#FFFFFF",
+        "accent_color": "#F59E0B",
+        "hero_height_pct": 46,
+        "text_align": "left",
+        "tone": "dark",
+    },
+    {
+        "key": "emerald_split_tech",
+        "layout_archetype": "split_editorial",
         "font_pair": "punchy_geometric",
         "bg_color": "#071E22",
         "text_color": "#FFFFFF",
         "body_color": "#FFFFFF",
         "accent_color": "#34D399",
-        "hero_height_pct": 42,
-        "text_align": "center",
-        "tone": "dark",
-    },
-    {
-        "key": "obsidian_full_bleed",
-        "layout_archetype": "full_bleed_overlay",
-        "font_pair": "condensed_tech",
-        "bg_color": "#090D16",
-        "text_color": "#FFFFFF",
-        "body_color": "#FFFFFF",
-        "accent_color": "#F59E0B",
-        "hero_height_pct": 58,
+        "hero_height_pct": 45,
         "text_align": "left",
         "tone": "dark",
     },
     {
-        "key": "indigo_split_modern",
-        "layout_archetype": "split_editorial",
+        "key": "indigo_top_fade",
+        "layout_archetype": "top_fade_editorial",
         "font_pair": "punchy_geometric",
         "bg_color": "#11132A",
         "text_color": "#FFFFFF",
@@ -117,18 +134,6 @@ STORY_STYLE_THEMES: tuple[dict[str, Any], ...] = (
         "hero_height_pct": 46,
         "text_align": "left",
         "tone": "dark",
-    },
-    {
-        "key": "light_inset_clean",
-        "layout_archetype": "inset_framed_card",
-        "font_pair": "editorial_serif",
-        "bg_color": "#F4F6FA",
-        "text_color": "#0F172A",
-        "body_color": "#1E293B",
-        "accent_color": "#0284C7",
-        "hero_height_pct": 45,
-        "text_align": "left",
-        "tone": "light",
     },
 )
 
@@ -313,25 +318,45 @@ def build_story_editorial_html(
 (() => {{
   const H = {height};
   const canvas = document.querySelector('.canvas');
+  const hero = document.querySelector('.hero-wrap, .top-photo-wrap, .frame-wrap, .center-visual-wrap');
   const footer = document.querySelector('.brand-footer');
   const h1 = document.querySelector('.headline');
   const bodyPs = document.querySelectorAll('.body-p');
   if (!canvas || !footer) return;
+  const minHeroH = Math.floor(H * 0.34);
   let tries = 0;
-  while (tries < 8 && (canvas.scrollHeight > H || footer.getBoundingClientRect().bottom > H - 16)) {{
+  while (tries < 12 && (canvas.scrollHeight > H || footer.getBoundingClientRect().bottom > H - 16)) {{
     tries++;
+    // Step 1: Adjust hero image height & footer padding first so text stays large and crisp
+    if (hero) {{
+      const curHeroH = hero.getBoundingClientRect().height;
+      if (curHeroH > minHeroH) {{
+        const nextHeroH = Math.max(minHeroH, Math.floor(curHeroH * 0.90));
+        hero.style.flex = '0 0 ' + nextHeroH + 'px';
+        hero.style.minHeight = nextHeroH + 'px';
+        hero.style.maxHeight = nextHeroH + 'px';
+        continue;
+      }}
+    }}
+    const curGap = parseFloat(getComputedStyle(footer).marginTop);
+    if (curGap > 24) {{
+      footer.style.marginTop = Math.floor(curGap * 0.85) + 'px';
+      continue;
+    }}
+    const curPad = parseFloat(getComputedStyle(footer).paddingBottom);
+    if (curPad > 64) {{
+      footer.style.paddingBottom = Math.floor(curPad * 0.88) + 'px';
+      continue;
+    }}
+    // Step 2: Enforce generous readable font floors so headlines/body never collapse tiny
     if (h1) {{
       const curH = parseFloat(getComputedStyle(h1).fontSize);
-      if (curH > 46) h1.style.fontSize = Math.floor(curH * 0.92) + 'px';
+      if (curH > 70) h1.style.fontSize = Math.max(70, Math.floor(curH * 0.94)) + 'px';
     }}
     bodyPs.forEach(p => {{
       const curB = parseFloat(getComputedStyle(p).fontSize);
-      if (curB > 28) p.style.fontSize = Math.floor(curB * 0.92) + 'px';
+      if (curB > 36) p.style.fontSize = Math.max(36, Math.floor(curB * 0.94)) + 'px';
     }});
-    const curGap = parseFloat(getComputedStyle(footer).marginTop);
-    if (curGap > 18) footer.style.marginTop = Math.floor(curGap * 0.85) + 'px';
-    const curPad = parseFloat(getComputedStyle(footer).paddingBottom);
-    if (curPad > 56) footer.style.paddingBottom = Math.floor(curPad * 0.90) + 'px';
   }}
 }})();
 </script>"""
@@ -358,7 +383,7 @@ def build_story_editorial_html(
     margin-bottom: {s.content_gap_px}px;
     text-align: {align_css};
   }}
-  .hl-accent {{ color: {s.accent_color}; }}
+  .hl-accent {{ color: inherit; }}
   .callout-wrap {{
     margin-bottom: {s.content_gap_px}px;
     display: flex;
@@ -378,13 +403,13 @@ def build_story_editorial_html(
     font-family: {body_font};
     font-size: {s.body_size_px}px;
     line-height: {body_line_height};
-    font-weight: {600 if is_dark else 500};
+    font-weight: {500 if is_dark else 400};
     color: {s.body_color};
     margin-bottom: {max(12, int(round(s.content_gap_px * 0.78)))}px;
     text-align: {align_css};
   }}
   .body-p:last-child {{ margin-bottom: 0; }}
-  .body-accent {{ color: {s.accent_color}; font-weight: 700; }}
+  .body-accent {{ color: inherit; font-weight: {600 if is_dark else 500}; }}
   .brand-footer {{
     width: 100%;
     margin-top: {s.logo_gap_px}px;
@@ -640,7 +665,7 @@ def build_story_editorial_html(
     width: 100%;
     height: 100%;
     object-fit: cover;
-    object-position: center 22%;
+    object-position: center center;
     display: block;
   }}
   .hero-scrim {{
@@ -648,16 +673,16 @@ def build_story_editorial_html(
     inset: 0;
     background: linear-gradient(
       to bottom,
-      rgba({bg_r}, {bg_g}, {bg_b}, 0.08) 0%,
-      rgba({bg_r}, {bg_g}, {bg_b}, 0.12) 48%,
-      rgba({bg_r}, {bg_g}, {bg_b}, 0.72) 78%,
-      rgba({bg_r}, {bg_g}, {bg_b}, 1.0) 99%
+      rgba({bg_r}, {bg_g}, {bg_b}, 0.00) 0%,
+      rgba({bg_r}, {bg_g}, {bg_b}, 0.04) 48%,
+      rgba({bg_r}, {bg_g}, {bg_b}, 0.68) 76%,
+      rgba({bg_r}, {bg_g}, {bg_b}, 1.00) 97%
     );
   }}
   .lower-stack {{
     position: relative;
     z-index: 2;
-    margin-top: -78px;
+    margin-top: -86px;
     padding: 0 68px;
     flex-shrink: 0;
     display: flex;
@@ -751,42 +776,12 @@ class StoryEditorialRenderer:
         target_height: int,
         dpi_scale: int = 2,
     ) -> bytes:
-        from playwright.async_api import async_playwright
-
-        executable = _find_browser_executable()
-        scale = max(1, min(3, dpi_scale))
-        async with async_playwright() as p:
-            launch_kwargs: dict = {
-                "headless": True,
-                "args": ["--no-sandbox", "--disable-gpu"],
-            }
-            if executable:
-                launch_kwargs["executable_path"] = executable
-            browser = await p.chromium.launch(**launch_kwargs)
-            try:
-                page = await browser.new_page(
-                    viewport={"width": target_width, "height": target_height},
-                    device_scale_factor=scale,
-                )
-                await page.set_content(html_doc, wait_until="load")
-                raw_png = await page.screenshot(type="png")
-            finally:
-                await browser.close()
-
-        if scale == 1:
-            return raw_png
-
-        # Supersampled high-DPI downscale for razor-sharp typography at exact 1080x1920
-        with Image.open(io.BytesIO(raw_png)) as hi_img:
-            hi_img.load()
-            if hi_img.size == (target_width, target_height):
-                return raw_png
-            sharp = hi_img.convert("RGB").resize(
-                (target_width, target_height), Image.Resampling.LANCZOS
-            )
-            out = io.BytesIO()
-            sharp.save(out, format="PNG", compress_level=3)
-            return out.getvalue()
+        return await render_html_to_png_bytes(
+            html_doc,
+            target_width=target_width,
+            target_height=target_height,
+            dpi_scale=dpi_scale,
+        )
 
     @staticmethod
     def _load_font(

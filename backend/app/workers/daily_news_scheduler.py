@@ -71,6 +71,7 @@ class DailyNewsScheduler:
                 repo,
                 trigger_source="scheduler",
                 telegram_chat_id=chat_id or None,
+                digest_date=today_str,
             )
 
         if self.settings.telegram_enabled and self.settings.has_telegram_config:

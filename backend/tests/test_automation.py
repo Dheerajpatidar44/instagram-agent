@@ -247,6 +247,103 @@ async def test_instagram_publisher_story_carousel_jpeg_and_idempotency(
 
 
 @pytest.mark.asyncio
+async def test_instagram_publisher_igaa_login_routes_to_graph_instagram_and_resolves_me(
+    initialized_db, monkeypatch
+):
+    from urllib.parse import parse_qs
+
+    monkeypatch.setenv("DEV_MOCK_MODE", "false")
+    monkeypatch.setenv("INSTAGRAM_ENABLED", "true")
+    monkeypatch.setenv("INSTAGRAM_IG_USER_ID", "")
+    monkeypatch.setenv("INSTAGRAM_ACCESS_TOKEN", "Bearer IGAA1234567890ABCDEF")
+    get_settings.cache_clear()
+    settings = get_settings()
+    assert settings.has_instagram_config is True
+
+    calls: list[tuple[str, str, str, dict]] = []
+    seq = {"n": 0}
+
+    def _igaa_handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        path = request.url.path
+        if request.method == "GET" and path.endswith("/me"):
+            params = dict(request.url.params)
+            calls.append(("GET", host, path, params))
+            return httpx.Response(200, json={"user_id": "279988776655", "username": "iota"})
+        if request.method == "POST" and path.endswith("/media"):
+            seq["n"] += 1
+            form = {k: v[0] for k, v in parse_qs(request.content.decode("utf-8")).items()}
+            calls.append(("POST", host, path, form))
+            return httpx.Response(200, json={"id": f"ig_cont_{seq['n']}"})
+        if request.method == "GET":
+            params = dict(request.url.params)
+            calls.append(("GET", host, path, params))
+            return httpx.Response(200, json={"status_code": "FINISHED"})
+        if request.method == "POST" and path.endswith("/media_publish"):
+            form = {k: v[0] for k, v in parse_qs(request.content.decode("utf-8")).items()}
+            calls.append(("POST", host, path, form))
+            return httpx.Response(200, json={"id": "igaa_published_999"})
+        return httpx.Response(404, json={"error": {"message": "Unknown route"}})
+
+    factory = get_session_factory()
+    async with factory() as session:
+        repo = GenerationRepository(session)
+        await repo.create_generation(
+            generation_id="gen_igaa_story",
+            original_input="Verified Story",
+            content_type="story",
+            image_count=1,
+        )
+        await repo.update_slide_image(
+            "gen_igaa_story",
+            1,
+            status="completed",
+            final_image_path="https://res.cloudinary.com/demo/image/upload/v1/story.png",
+        )
+        await repo.update_generation_status(
+            "gen_igaa_story", status="completed", current_stage="Completed", progress=100
+        )
+
+        await repo.create_generation(
+            generation_id="gen_igaa_car",
+            original_input="Verified Carousel",
+            content_type="carousel",
+            image_count=2,
+            ig_caption="Learn SQL today\n\n@iotaacademy.in",
+        )
+        for idx in (1, 2):
+            await repo.update_slide_image(
+                "gen_igaa_car",
+                idx,
+                status="completed",
+                final_image_path=f"https://res.cloudinary.com/demo/image/upload/v1/s{idx}.png",
+            )
+        await repo.update_generation_status(
+            "gen_igaa_car", status="completed", current_stage="Completed", progress=100
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_igaa_handler)) as mock_http:
+        pub = InstagramPublisherService(
+            settings=settings, http_client=mock_http, poll_interval_seconds=0.01
+        )
+        assert pub._base_graph_url("IGAA1234567890ABCDEF") == "https://graph.instagram.com/v22.0"
+        assert pub._base_graph_url("EAA1234567890ABCDEF") == "https://graph.facebook.com/v22.0"
+
+        story_res = await pub.publish_generation("gen_igaa_story")
+        assert story_res.ig_publish_status == "published"
+        assert story_res.ig_media_id == "igaa_published_999"
+
+        car_res = await pub.publish_generation("gen_igaa_car")
+        assert car_res.ig_publish_status == "published"
+
+    assert all(host == "graph.instagram.com" for _, host, _, _ in calls)
+    assert any(path.endswith("/279988776655/media") for _, _, path, _ in calls)
+    assert any(path.endswith("/279988776655/media_publish") for _, _, path, _ in calls)
+    for _, _, _, payload in calls:
+        assert payload.get("access_token") == "IGAA1234567890ABCDEF"
+
+
+@pytest.mark.asyncio
 async def test_telegram_bot_digest_selection_edit_loop_and_approval(
     initialized_db, monkeypatch
 ):
@@ -343,12 +440,30 @@ async def test_telegram_bot_digest_selection_edit_loop_and_approval(
         )
         msg_id = await bot.send_digest_to_telegram("dig_tg_1")
         assert msg_id == 501
+        async with factory() as session:
+            dig = await GenerationRepository(session).get_news_digest("dig_tg_1")
+            _, digest_kb = TelegramBotService.build_digest_message_and_keyboard(dig)
+            assert "#1 Story (9:16)" in json.dumps(digest_kb)
+            assert "#1 Carousel (4:5)" not in json.dumps(digest_kb)
 
         # Unauthorized chat is ignored
         await bot.process_update(
             {
                 "update_id": 1,
                 "message": {"chat": {"id": 111111}, "text": "/news"},
+            }
+        )
+        assert not started_jobs
+
+        # Legacy #1 Carousel pick on news digest is rejected (Story-only digest)
+        await bot.process_update(
+            {
+                "update_id": 3,
+                "callback_query": {
+                    "id": "cb_car_rej",
+                    "data": "pick:dig_tg_1:1:carousel",
+                    "message": {"message_id": 501, "chat": {"id": 999888}},
+                },
             }
         )
         assert not started_jobs
@@ -365,19 +480,6 @@ async def test_telegram_bot_digest_selection_edit_loop_and_approval(
             }
         )
         assert started_jobs == [("news_tg_1", "story", 1)]
-
-        # Duplicate click on #1 Carousel rejected gracefully
-        await bot.process_update(
-            {
-                "update_id": 3,
-                "callback_query": {
-                    "id": "cb2",
-                    "data": "pick:dig_tg_1:1:carousel",
-                    "message": {"message_id": 501, "chat": {"id": 999888}},
-                },
-            }
-        )
-        assert len(started_jobs) == 1
 
         # Step 5: Send preview to Telegram
         await bot.send_generation_review("gen_tg_story_1")
@@ -1345,6 +1447,32 @@ async def test_news_grounded_new_ai_visual_and_smart_edit(initialized_db, monkey
     assert len(captured_prompts) == 2
     assert "OpenAI Launches GPT-5 Developer Voice API" in captured_prompts[1]
 
+    # 3) Layout/text Edit Image preserves hero visual and clears any legacy template_style
+    async with factory() as session:
+        rec = await GenerationRepository(session).get_generation("gen_swai_test")
+        plans = json.loads(rec.plans_json)
+        plans["content_plan"]["story_editorial"]["template_style"] = "dark_centered_visual"
+        await GenerationRepository(session).save_generation_plans(
+            "gen_swai_test",
+            content_plan=plans["content_plan"],
+            design_system=plans["design_system"],
+            visual_plans=plans["visual_plans"],
+        )
+
+    await run_single_slide_regeneration(
+        generation_id="gen_swai_test",
+        slide_number=1,
+        correction_instructions="text size badhao aur logo spacing kam kro",
+        edit_current_image=True,
+        settings=settings,
+    )
+    assert len(captured_prompts) == 2
+    async with factory() as session:
+        rec = await GenerationRepository(session).get_generation("gen_swai_test")
+        saved_spec = json.loads(rec.plans_json)["content_plan"]["story_editorial"]
+        assert saved_spec.get("template_style") is None
+        assert saved_spec["headline_size_px"] >= 90
+
 
 @pytest.mark.asyncio
 async def test_auto_story_theme_rotation_avoids_repeats(initialized_db):
@@ -1375,6 +1503,12 @@ async def test_auto_story_theme_rotation_avoids_repeats(initialized_db):
         nxt = pick_next_rotated_theme(recent, hero_tone_hint="dark")
         assert nxt["layout_archetype"] != recent[0]["layout_archetype"]
         assert nxt["bg_color"].upper() != recent[0]["bg_color"].upper()
+        assert all(
+            t["layout_archetype"] in {"top_fade_editorial", "split_editorial"}
+            and t.get("text_align", "left") == "left"
+            and t.get("callout_pill") is None
+            for t in STORY_STYLE_THEMES
+        )
 
 
 @pytest.mark.asyncio
@@ -1417,3 +1551,294 @@ async def test_telegram_api_call_auto_retry_on_connect_error(monkeypatch):
         with pytest.raises(RuntimeError, match="Bad Request"):
             await bot2.send_message("777", "Should fail once")
         assert bad_attempts["count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_carousel_research_tier_audience_rotation_and_locked_cta(
+    initialized_db, monkeypatch
+):
+    from app.prompts.carousel_comparison import build_carousel_topic_pitch_prompt
+    from app.services.carousel_research_service import CarouselResearchService
+
+    monkeypatch.setenv("DEV_MOCK_MODE", "true")
+    get_settings.cache_clear()
+    settings = get_settings()
+
+    pitch_prompt = build_carousel_topic_pitch_prompt(
+        target_domain="MIS Executive",
+        domain_focus="Automated MIS reporting, XLOOKUP, Pivot tables",
+    )
+    assert "Tier 1 & Tier 2" in pitch_prompt
+    assert "MIS Executive" in pitch_prompt
+
+    svc = CarouselResearchService(settings=settings)
+    gen_id_1, script_1 = await svc.create_carousel_draft(chat_id="777")
+    gen_id_2, script_2 = await svc.create_carousel_draft(chat_id="777")
+
+    assert gen_id_1 != gen_id_2
+    assert len(script_1.slides) == 10
+    assert len(script_2.slides) == 10
+    assert script_1.domain != script_2.domain
+    assert script_1.topic_title != script_2.topic_title
+    # Fixed Slide 10 CTA must stay exact verbatim across all Carousels
+    for sc in (script_1, script_2):
+        assert sc.slides[-1].slide_number == 10
+        assert sc.slides[-1].wrong_text == settings.carousel_cta_wrong_text
+        assert sc.slides[-1].right_text == settings.carousel_cta_right_text
+
+
+@pytest.mark.asyncio
+async def test_carousel_two_phase_telegram_workflow_and_1080x1350_rendering(
+    initialized_db, monkeypatch, tmp_path
+):
+    import io
+    import re
+    from PIL import Image
+
+    wrong_img = tmp_path / "wrong_pose.png"
+    right_img = tmp_path / "right_pose.png"
+    Image.new("RGBA", (500, 620), (245, 245, 245, 255)).save(wrong_img)
+    Image.new("RGBA", (500, 620), (245, 245, 245, 255)).save(right_img)
+
+    monkeypatch.setenv("DEV_MOCK_MODE", "true")
+    monkeypatch.setenv("TELEGRAM_ENABLED", "true")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:test")
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_ID", "777")
+    monkeypatch.setenv("CAROUSEL_WRONG_PERSON_PATH", str(wrong_img))
+    monkeypatch.setenv("CAROUSEL_RIGHT_PERSON_PATH", str(right_img))
+    monkeypatch.setenv("STORY_RENDERER_ENGINE", "auto")
+    get_settings.cache_clear()
+    settings = get_settings()
+
+    tg_events: list[dict] = []
+
+    def _tg_handler(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        raw = request.content.decode("utf-8", errors="ignore") if request.content else ""
+        tg_events.append({"method": method, "raw": raw})
+        if method == "sendMediaGroup":
+            return httpx.Response(200, json={"ok": True, "result": [{"message_id": 91}]})
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 90}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_tg_handler)) as mock_tg:
+        bot = TelegramBotService(settings=settings, http_client=mock_tg)
+
+        # Phase 1: /carousel generates text draft first (NO images yet)
+        await bot.process_update(
+            {
+                "update_id": 100,
+                "message": {"chat": {"id": 777}, "text": "/carousel MIS Executive"},
+            }
+        )
+        draft_msg = next(
+            e for e in tg_events if e["method"] == "sendMessage" and "Carousel Content Draft" in e["raw"]
+        )
+        assert "Approve Content & Generate Images" in draft_msg["raw"]
+        assert "Edit Slide Content" in draft_msg["raw"]
+        assert not any(e["method"] == "sendMediaGroup" for e in tg_events)
+
+        id_match = re.search(r"cgen:(car_[a-z0-9_]+)", draft_msg["raw"])
+        assert id_match is not None
+        gen_id = id_match.group(1)
+
+        # Edit Slide Content before rendering images
+        tg_events.clear()
+        await bot.process_update(
+            {
+                "update_id": 101,
+                "callback_query": {
+                    "id": "cb_cedit",
+                    "data": f"cedit:{gen_id}",
+                    "message": {"message_id": 90, "chat": {"id": 777}},
+                },
+            }
+        )
+        await bot.process_update(
+            {
+                "update_id": 102,
+                "message": {"chat": {"id": 777}, "text": "Use XLOOKUP KPI example"},
+            }
+        )
+        assert any("Use XLOOKUP KPI example" in e["raw"] for e in tg_events if e["method"] == "sendMessage")
+
+        # Phase 2: User approves content -> renders all 10 PNGs (1080x1350) & sends album
+        tg_events.clear()
+        await bot.process_update(
+            {
+                "update_id": 103,
+                "callback_query": {
+                    "id": "cb_cgen",
+                    "data": f"cgen:{gen_id}",
+                    "message": {"message_id": 90, "chat": {"id": 777}},
+                },
+            }
+        )
+        assert any(e["method"] == "sendMediaGroup" for e in tg_events)
+        assert any("Approve & Post Carousel" in e["raw"] for e in tg_events if e["method"] == "sendMessage")
+
+        factory = get_session_factory()
+        async with factory() as session:
+            rec = await GenerationRepository(session).get_generation(gen_id)
+            assert rec is not None
+            assert len(rec.images) == 10
+            assert all(img.status == "completed" and img.final_image_path for img in rec.images)
+
+        # Check rendered dimensions & single-slide post-render edit
+        from app.services.storage_service import _MEMORY_STORE
+
+        slide1_bytes = _MEMORY_STORE[f"memory://{gen_id}/slide_01.png"]
+        with Image.open(io.BytesIO(slide1_bytes)) as s1:
+            assert s1.size == (1080, 1350)
+
+        tg_events.clear()
+        await bot.process_update(
+            {
+                "update_id": 104,
+                "callback_query": {
+                    "id": "cb_edsl",
+                    "data": f"edsl:{gen_id}:2",
+                    "message": {"message_id": 90, "chat": {"id": 777}},
+                },
+            }
+        )
+        await bot.process_update(
+            {
+                "update_id": 105,
+                "message": {"chat": {"id": 777}, "text": "Highlight Power Query savings"},
+            }
+        )
+        assert any("Approve & Post Carousel" in e["raw"] for e in tg_events if e["method"] == "sendMessage")
+
+
+def test_carousel_missing_presenter_assets_raises_clean_config_error(monkeypatch, tmp_path):
+    from app.image_processing.carousel_comparison_renderer import CarouselComparisonRenderer
+    from app.utils.errors import ConfigurationAppError
+
+    monkeypatch.setenv("CAROUSEL_WRONG_PERSON_PATH", str(tmp_path / "missing_wrong.png"))
+    monkeypatch.setenv("CAROUSEL_RIGHT_PERSON_PATH", str(tmp_path / "missing_right.png"))
+    get_settings.cache_clear()
+    renderer = CarouselComparisonRenderer(settings=get_settings())
+    with pytest.raises(ConfigurationAppError, match="missing_wrong.png"):
+        renderer.load_presenter_images()
+
+
+@pytest.mark.asyncio
+async def test_carousel_footer_handle_global_style_edit_and_ai_caption(
+    initialized_db, monkeypatch, tmp_path
+):
+    from PIL import Image
+
+    from app.image_processing.carousel_comparison_renderer import (
+        build_carousel_comparison_html,
+    )
+    from app.schemas.carousel_comparison import CarouselDesignSpec, ComparisonSlideItem
+
+    wrong_img = tmp_path / "wrong_pose.png"
+    right_img = tmp_path / "right_pose.png"
+    Image.new("RGBA", (500, 620), (245, 245, 245, 255)).save(wrong_img)
+    Image.new("RGBA", (500, 620), (245, 245, 245, 255)).save(right_img)
+
+    # Verify non-bold bottom-center @iotaacademy.in footer & dynamic icon/font HTML
+    html_doc = build_carousel_comparison_html(
+        slide=ComparisonSlideItem(
+            slide_number=1,
+            concept_title="Hook",
+            wrong_text="Old habit text",
+            right_text="New smart habit text",
+        ),
+        wrong_pose_data_uri="data:image/png;base64,AA==",
+        right_pose_data_uri="data:image/png;base64,AA==",
+        design_spec=CarouselDesignSpec(
+            font_pair="editorial_serif",
+            icon_style="badge_circle",
+            footer_handle="@iotaacademy.in",
+        ),
+    )
+    assert "@iotaacademy.in" in html_doc
+    assert "font-weight: 400" in html_doc
+    assert '<circle cx="60" cy="60"' in html_doc
+    assert "Georgia" in html_doc
+
+    monkeypatch.setenv("DEV_MOCK_MODE", "true")
+    monkeypatch.setenv("TELEGRAM_ENABLED", "true")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:test")
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_ID", "777")
+    monkeypatch.setenv("CAROUSEL_WRONG_PERSON_PATH", str(wrong_img))
+    monkeypatch.setenv("CAROUSEL_RIGHT_PERSON_PATH", str(right_img))
+    monkeypatch.setenv("STORY_RENDERER_ENGINE", "pillow")
+    get_settings.cache_clear()
+    settings = get_settings()
+
+    tg_events: list[dict] = []
+
+    def _tg_handler(request: httpx.Request) -> httpx.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        raw = request.content.decode("utf-8", errors="ignore") if request.content else ""
+        tg_events.append({"method": method, "raw": raw})
+        if method == "sendMediaGroup":
+            return httpx.Response(200, json={"ok": True, "result": [{"message_id": 201}]})
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 200}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_tg_handler)) as mock_tg:
+        bot = TelegramBotService(settings=settings, http_client=mock_tg)
+        gen_id, _ = await bot.carousel_service.create_carousel_draft(chat_id="777")
+        await bot.carousel_service.render_carousel_slides(gen_id)
+
+        # Verify edimg offers "All Slides" button (edsl:<gen_id>:0)
+        tg_events.clear()
+        await bot.process_update(
+            {
+                "update_id": 200,
+                "callback_query": {
+                    "id": "cb_edimg_all",
+                    "data": f"edimg:{gen_id}",
+                    "message": {"message_id": 200, "chat": {"id": 777}},
+                },
+            }
+        )
+        assert any(f"edsl:{gen_id}:0" in e["raw"] for e in tg_events if e["method"] == "sendMessage")
+
+        # Select All Slides (slide 0) -> update font style & bold icons globally
+        await bot.process_update(
+            {
+                "update_id": 201,
+                "callback_query": {
+                    "id": "cb_all_pick",
+                    "data": f"edsl:{gen_id}:0",
+                    "message": {"message_id": 200, "chat": {"id": 777}},
+                },
+            }
+        )
+        await bot.process_update(
+            {
+                "update_id": 202,
+                "message": {"chat": {"id": 777}, "text": "font style serif rakho aur cross right icons bold kro aur @iotaacademy.in bada kro"},
+            }
+        )
+        factory = get_session_factory()
+        async with factory() as session:
+            rec = await GenerationRepository(session).get_generation(gen_id)
+            blob = json.loads(rec.plans_json)
+            ds = blob["carousel_comparison"]["design_spec"]
+            assert ds["font_pair"] == "editorial_serif"
+            assert ds["icon_style"] == "bold_heavy"
+            assert ds["footer_size_px"] >= 38
+            assert ds["right_color"] == "#149E1A"
+
+        # Verify Edit Caption offers AI button & rewrites grounded caption ending with @iotaacademy.in
+        tg_events.clear()
+        await bot.process_update(
+            {
+                "update_id": 203,
+                "callback_query": {
+                    "id": "cb_capai",
+                    "data": f"capai:{gen_id}",
+                    "message": {"message_id": 200, "chat": {"id": 777}},
+                },
+            }
+        )
+        async with factory() as session:
+            rec = await GenerationRepository(session).get_generation(gen_id)
+            assert rec.ig_caption is not None
+            assert rec.ig_caption.strip().endswith("@iotaacademy.in")
+            assert "🚀" in rec.ig_caption or "💡" in rec.ig_caption
