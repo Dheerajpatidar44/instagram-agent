@@ -13,9 +13,14 @@ from app.image_processing.validator import ImageValidator
 from app.prompts.correction import (
     build_corrected_image_prompt,
     build_edit_image_prompt,
+    build_fresh_story_visual_prompt,
     build_story_smart_edit_prompt,
 )
-from app.schemas.content_plan import ContentPlan, StoryEditDecision
+from app.schemas.content_plan import (
+    ContentPlan,
+    FreshStoryVisualPrompt,
+    StoryEditDecision,
+)
 from app.schemas.design_system import DesignSystem
 from app.schemas.request import NormalizedGenerationRequest
 from app.schemas.visual_plan import ReferenceMetadata, SlideVisualPlan
@@ -129,7 +134,9 @@ async def run_single_slide_regeneration(
             news_meta_blob = (
                 json.loads(gen_record.news_meta_json) if gen_record.news_meta_json else {}
             )
+            news_title = (news_meta_blob.get("title") or "").strip() or None
             verified_facts = list(news_meta_blob.get("verified_facts") or [])
+            article_excerpt = (news_meta_blob.get("article_excerpt") or "").strip() or None
             plans_blob = json.loads(gen_record.plans_json) if gen_record.plans_json else {}
             content_data = plans_blob.get("content_plan")
             design_data = plans_blob.get("design_system")
@@ -180,12 +187,15 @@ async def run_single_slide_regeneration(
             should_edit_visual = not edit_current_image
             regenerate_fresh_visual = not edit_current_image
             visual_fix_prompt = correction_instructions or ""
+            visual_negative_prompt = visual_plan.negative_prompt
 
             if has_fix_text and edit_current_image:
                 smart_prompt = build_story_smart_edit_prompt(
                     current_spec=active_spec,
                     user_instruction=correction_instructions or "",
                     verified_facts=verified_facts,
+                    news_title=news_title,
+                    article_excerpt=article_excerpt,
                 )
                 decision = await gemini.generate_structured(
                     prompt=smart_prompt,
@@ -202,7 +212,59 @@ async def run_single_slide_regeneration(
                     or correction_instructions
                     or active_spec.top_visual_prompt
                 )
+                if should_edit_visual and visual_fix_prompt.strip():
+                    active_spec = active_spec.model_copy(
+                        update={"top_visual_prompt": visual_fix_prompt.strip()}
+                    )
+                    visual_plan = visual_plan.model_copy(
+                        update={"image_prompt": visual_fix_prompt.strip()}
+                    )
+                    visual_plans = [
+                        visual_plan if vp.slide_number == slide_number else vp
+                        for vp in visual_plans
+                    ]
 
+                updated_cp = content_plan.model_copy(update={"story_editorial": active_spec})
+                async with factory() as session:
+                    repo = GenerationRepository(session)
+                    await repo.save_generation_plans(
+                        generation_id,
+                        content_plan=updated_cp.model_dump(),
+                        design_system=design_system.model_dump(),
+                        visual_plans=[vp.model_dump() for vp in visual_plans],
+                    )
+                content_plan = updated_cp
+            elif not edit_current_image:
+                fresh_req_prompt = build_fresh_story_visual_prompt(
+                    spec=active_spec,
+                    news_title=news_title,
+                    verified_facts=verified_facts,
+                    article_excerpt=article_excerpt,
+                )
+                if has_fix_text and correction_instructions:
+                    fresh_req_prompt += f"\n\nAdditional Visual Guidance: {correction_instructions.strip()}"
+                fresh_brief = await gemini.generate_structured(
+                    prompt=fresh_req_prompt,
+                    response_schema=FreshStoryVisualPrompt,
+                    model=cfg.text_model,
+                    temperature=0.45,
+                    thinking_budget=0,
+                )
+                visual_fix_prompt = fresh_brief.visual_prompt.strip()
+                visual_negative_prompt = fresh_brief.negative_prompt.strip() or visual_negative_prompt
+                active_spec = active_spec.model_copy(
+                    update={"top_visual_prompt": visual_fix_prompt}
+                )
+                visual_plan = visual_plan.model_copy(
+                    update={
+                        "image_prompt": visual_fix_prompt,
+                        "negative_prompt": visual_negative_prompt,
+                    }
+                )
+                visual_plans = [
+                    visual_plan if vp.slide_number == slide_number else vp
+                    for vp in visual_plans
+                ]
                 updated_cp = content_plan.model_copy(update={"story_editorial": active_spec})
                 async with factory() as session:
                     repo = GenerationRepository(session)
@@ -225,6 +287,8 @@ async def run_single_slide_regeneration(
                     prompt = build_edit_image_prompt(
                         correction_instructions=visual_fix_prompt,
                         design_system=design_system,
+                        news_title=news_title,
+                        verified_facts=verified_facts,
                     )
                 else:
                     prompt = (
@@ -232,12 +296,17 @@ async def run_single_slide_regeneration(
                         if visual_fix_prompt and visual_fix_prompt.strip()
                         else active_spec.top_visual_prompt
                     )
+                hero_aspect = (
+                    "9:16"
+                    if active_spec.layout_archetype == "full_bleed_overlay"
+                    else (visual_plan.aspect_ratio or "4:3")
+                )
                 payload = image_gen.build_request(
                     generation_id=generation_id,
                     slide_number=slide_number,
                     prompt=prompt,
-                    negative_prompt=visual_plan.negative_prompt,
-                    aspect_ratio=visual_plan.aspect_ratio,
+                    negative_prompt=visual_negative_prompt,
+                    aspect_ratio=hero_aspect,
                     target_width=target_w,
                     target_height=target_h,
                     reference_images_bytes=ref_bytes,
@@ -270,6 +339,8 @@ async def run_single_slide_regeneration(
                 prompt = build_edit_image_prompt(
                     correction_instructions=correction_instructions or "",
                     design_system=design_system,
+                    news_title=news_title,
+                    verified_facts=verified_facts,
                 )
             elif has_fix_text:
                 prompt = build_corrected_image_prompt(

@@ -13,6 +13,7 @@ from app.database.models import GenerationRecord, NewsDigestRecord
 from app.database.repository import GenerationRepository
 from app.database.session import get_session_factory
 from app.image_processing.story_editorial_renderer import (
+    STORY_STYLE_THEMES,
     StoryEditorialRenderer,
     resolve_story_spec,
 )
@@ -45,6 +46,8 @@ class TelegramBotService:
     ) -> None:
         self.settings = settings or get_settings()
         self._external_client = http_client
+        self._shared_client: httpx.AsyncClient | None = None
+        self._shared_client_loop: asyncio.AbstractEventLoop | None = None
         self.storage = storage or StorageService(self.settings)
         self.gemini = gemini or GeminiService(self.settings)
         self.news_service = news_service or NewsResearchService(
@@ -70,6 +73,34 @@ class TelegramBotService:
         token = (self.settings.telegram_bot_token or "").strip()
         return f"https://api.telegram.org/bot{token}/{method}"
 
+    async def _close_shared_client(self) -> None:
+        client = self._shared_client
+        self._shared_client = None
+        self._shared_client_loop = None
+        if client is not None and not client.is_closed:
+            try:
+                await client.aclose()
+            except Exception:
+                pass
+
+    async def _get_shared_client(self, timeout_seconds: float) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        if (
+            self._shared_client is not None
+            and not self._shared_client.is_closed
+            and self._shared_client_loop is loop
+        ):
+            return self._shared_client
+        await self._close_shared_client()
+        proxy = (self.settings.telegram_proxy_url or "").strip() or None
+        self._shared_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(timeout_seconds),
+            limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+            proxy=proxy,
+        )
+        self._shared_client_loop = loop
+        return self._shared_client
+
     async def _api_call(
         self,
         method: str,
@@ -83,20 +114,48 @@ class TelegramBotService:
 
         async def _execute(client: httpx.AsyncClient) -> dict[str, Any]:
             if files is not None:
-                resp = await client.post(url, data=data or {}, files=files)
+                resp = await client.post(
+                    url, data=data or {}, files=files, timeout=timeout_seconds
+                )
             else:
-                resp = await client.post(url, json=json_body or {})
+                resp = await client.post(
+                    url, json=json_body or {}, timeout=timeout_seconds
+                )
             payload = resp.json()
             if resp.status_code >= 400 or not payload.get("ok"):
                 desc = payload.get("description") or f"HTTP {resp.status_code}"
                 raise RuntimeError(f"Telegram API '{method}' failed: {desc}")
             return payload
 
-        if self._external_client is not None:
-            return await _execute(self._external_client)
+        max_retries = max(0, int(getattr(self.settings, "telegram_api_retries", 3)))
+        last_exc: Exception | None = None
+        for attempt in range(max_retries + 1):
+            try:
+                active_client = (
+                    self._external_client
+                    if self._external_client is not None
+                    else await self._get_shared_client(timeout_seconds)
+                )
+                return await _execute(active_client)
+            except httpx.TransportError as exc:
+                last_exc = exc
+                if self._external_client is None:
+                    await self._close_shared_client()
+                if attempt >= max_retries:
+                    raise
+                delay = min(4.0, 0.6 * (2**attempt))
+                logger.warning(
+                    "Telegram API '%s' transient network error (%s); retrying in %.1fs (%d/%d)",
+                    method,
+                    exc.__class__.__name__,
+                    delay,
+                    attempt + 1,
+                    max_retries,
+                )
+                await asyncio.sleep(delay)
 
-        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_seconds)) as client:
-            return await _execute(client)
+        assert last_exc is not None
+        raise last_exc
 
     def _spawn_background(self, coro: Awaitable[Any], name: str) -> asyncio.Task[Any]:
         async def _runner() -> Any:
@@ -687,27 +746,34 @@ class TelegramBotService:
                         )
                         return
                     spec = resolve_story_spec(StoryEditorialSpec.model_validate(se_raw))
-                    style_presets = [
-                        ("top_fade_editorial", "modern_sans", "#050E26", "#FFFFFF", "#FFFFFF", "#00E5FF"),
-                        ("split_editorial", "editorial_serif", "#F7F3EE", "#081229", "#18181B", "#08405D"),
-                        ("inset_framed_card", "condensed_tech", "#0B1320", "#FFFFFF", "#FFFFFF", "#38BDF8"),
-                        ("centered_showcase", "punchy_geometric", "#071E22", "#FFFFFF", "#FFFFFF", "#34D399"),
-                        ("full_bleed_overlay", "condensed_tech", "#090D16", "#FFFFFF", "#FFFFFF", "#F59E0B"),
-                    ]
                     cur_idx = next(
-                        (i for i, p in enumerate(style_presets) if p[0] == spec.layout_archetype),
-                        0,
+                        (
+                            i
+                            for i, t in enumerate(STORY_STYLE_THEMES)
+                            if t["layout_archetype"] == spec.layout_archetype
+                            and t["bg_color"].upper() == spec.bg_color.upper()
+                        ),
+                        next(
+                            (
+                                i
+                                for i, t in enumerate(STORY_STYLE_THEMES)
+                                if t["layout_archetype"] == spec.layout_archetype
+                            ),
+                            0,
+                        ),
                     )
-                    nxt = style_presets[(cur_idx + 1) % len(style_presets)]
+                    nxt = STORY_STYLE_THEMES[(cur_idx + 1) % len(STORY_STYLE_THEMES)]
                     updated_spec = spec.model_copy(
                         update={
                             "template_style": None,
-                            "layout_archetype": nxt[0],
-                            "font_pair": nxt[1],
-                            "bg_color": nxt[2],
-                            "text_color": nxt[3],
-                            "body_color": nxt[4],
-                            "accent_color": nxt[5],
+                            "layout_archetype": nxt["layout_archetype"],
+                            "font_pair": nxt["font_pair"],
+                            "bg_color": nxt["bg_color"],
+                            "text_color": nxt["text_color"],
+                            "body_color": nxt["body_color"],
+                            "accent_color": nxt["accent_color"],
+                            "hero_height_pct": nxt["hero_height_pct"],
+                            "text_align": nxt["text_align"],
                         }
                     )
                     cp_data["story_editorial"] = updated_spec.model_dump()
@@ -771,7 +837,7 @@ class TelegramBotService:
                 await run_single_slide_regeneration(
                     generation_id=gen_id,
                     slide_number=1,
-                    correction_instructions="Generate a fresh concrete text-free editorial visual matching the topic (no cubes, no diagonal neon lines, no logos).",
+                    correction_instructions=None,
                     edit_current_image=False,
                     settings=self.settings,
                 )
@@ -1198,6 +1264,7 @@ class TelegramBotService:
                 tasks.append(task)
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        await self._close_shared_client()
         self._polling_task = None
         self._background_tasks.clear()
 

@@ -6,7 +6,7 @@ import io
 import os
 import re
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -44,6 +44,131 @@ _FONT_CSS_MAP: dict[StoryFontPair, tuple[str, str]] = {
         '"Segoe UI", "Verdana", system-ui, sans-serif',
     ),
 }
+
+STORY_STYLE_THEMES: tuple[dict[str, Any], ...] = (
+    {
+        "key": "navy_top_fade",
+        "layout_archetype": "top_fade_editorial",
+        "font_pair": "modern_sans",
+        "bg_color": "#050E26",
+        "text_color": "#FFFFFF",
+        "body_color": "#FFFFFF",
+        "accent_color": "#00E5FF",
+        "hero_height_pct": 46,
+        "text_align": "left",
+        "tone": "dark",
+    },
+    {
+        "key": "cream_split_serif",
+        "layout_archetype": "split_editorial",
+        "font_pair": "editorial_serif",
+        "bg_color": "#F7F3EE",
+        "text_color": "#081229",
+        "body_color": "#18181B",
+        "accent_color": "#08405D",
+        "hero_height_pct": 44,
+        "text_align": "left",
+        "tone": "light",
+    },
+    {
+        "key": "slate_inset_tech",
+        "layout_archetype": "inset_framed_card",
+        "font_pair": "condensed_tech",
+        "bg_color": "#0B1320",
+        "text_color": "#FFFFFF",
+        "body_color": "#FFFFFF",
+        "accent_color": "#38BDF8",
+        "hero_height_pct": 44,
+        "text_align": "left",
+        "tone": "dark",
+    },
+    {
+        "key": "emerald_centered",
+        "layout_archetype": "centered_showcase",
+        "font_pair": "punchy_geometric",
+        "bg_color": "#071E22",
+        "text_color": "#FFFFFF",
+        "body_color": "#FFFFFF",
+        "accent_color": "#34D399",
+        "hero_height_pct": 42,
+        "text_align": "center",
+        "tone": "dark",
+    },
+    {
+        "key": "obsidian_full_bleed",
+        "layout_archetype": "full_bleed_overlay",
+        "font_pair": "condensed_tech",
+        "bg_color": "#090D16",
+        "text_color": "#FFFFFF",
+        "body_color": "#FFFFFF",
+        "accent_color": "#F59E0B",
+        "hero_height_pct": 58,
+        "text_align": "left",
+        "tone": "dark",
+    },
+    {
+        "key": "indigo_split_modern",
+        "layout_archetype": "split_editorial",
+        "font_pair": "punchy_geometric",
+        "bg_color": "#11132A",
+        "text_color": "#FFFFFF",
+        "body_color": "#FFFFFF",
+        "accent_color": "#A78BFA",
+        "hero_height_pct": 46,
+        "text_align": "left",
+        "tone": "dark",
+    },
+    {
+        "key": "light_inset_clean",
+        "layout_archetype": "inset_framed_card",
+        "font_pair": "editorial_serif",
+        "bg_color": "#F4F6FA",
+        "text_color": "#0F172A",
+        "body_color": "#1E293B",
+        "accent_color": "#0284C7",
+        "hero_height_pct": 45,
+        "text_align": "left",
+        "tone": "light",
+    },
+)
+
+
+def pick_next_rotated_theme(
+    recent_themes: list[dict[str, Any]] | None = None,
+    hero_tone_hint: str | None = None,
+) -> dict[str, Any]:
+    """Select the least-recently-used Story editorial theme matching hero image tone."""
+    history = list(recent_themes or [])
+    if hero_tone_hint == "light":
+        pool = [t for t in STORY_STYLE_THEMES if t["tone"] == "light"]
+    elif hero_tone_hint == "dark":
+        pool = [t for t in STORY_STYLE_THEMES if t["tone"] == "dark"]
+    else:
+        pool = list(STORY_STYLE_THEMES)
+
+    if not pool:
+        pool = list(STORY_STYLE_THEMES)
+
+    def _penalty(theme: dict[str, Any]) -> tuple[int, int]:
+        score = 0
+        for age, prev in enumerate(history):
+            weight = max(1, len(history) - age) * 10
+            if prev.get("layout_archetype") == theme["layout_archetype"]:
+                score += weight * 3
+            if prev.get("bg_color", "").upper() == theme["bg_color"].upper():
+                score += weight * 2
+            if prev.get("font_pair") == theme["font_pair"]:
+                score += weight
+        idx = next(
+            (i for i, item in enumerate(STORY_STYLE_THEMES) if item["key"] == theme["key"]),
+            0,
+        )
+        # Rotate tie-breaker offset monotonically as more stories exist
+        tie_order = (idx - len(history)) % len(STORY_STYLE_THEMES)
+        return (score, tie_order)
+
+    best = min(pool, key=_penalty)
+    return dict(best)
 
 
 def _find_browser_executable() -> str | None:

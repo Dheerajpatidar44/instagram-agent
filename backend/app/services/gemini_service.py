@@ -17,6 +17,7 @@ from app.schemas.content_plan import (
     ContentAnalysisAndPlan,
     ContentPlan,
     ContentUnderstanding,
+    FreshStoryVisualPrompt,
     SlidePlan,
     StoryEditDecision,
     StoryEditorialSpec,
@@ -231,8 +232,20 @@ class GeminiService:
             ]
             story_editorial = None
             if "story_editorial" in prompt:
+                arch_m = re.search(r"`layout_archetype='([^']+)'`", prompt)
+                font_m = re.search(r"`font_pair='([^']+)'`", prompt)
+                bg_m = re.search(r"`bg_color='([^']+)'`", prompt)
+                txt_m = re.search(r"`text_color='([^']+)'`", prompt)
+                body_m = re.search(r"`body_color='([^']+)'`", prompt)
+                acc_m = re.search(r"`accent_color='([^']+)'`", prompt)
                 story_editorial = StoryEditorialSpec(
-                    template_style="dark_hero_fade",
+                    template_style=None,
+                    layout_archetype=arch_m.group(1) if arch_m else "top_fade_editorial",  # type: ignore[arg-type]
+                    font_pair=font_m.group(1) if font_m else "modern_sans",  # type: ignore[arg-type]
+                    bg_color=bg_m.group(1) if bg_m else "#050E26",
+                    text_color=txt_m.group(1) if txt_m else "#FFFFFF",
+                    body_color=body_m.group(1) if body_m else "#FFFFFF",
+                    accent_color=acc_m.group(1) if acc_m else "#00E5FF",
                     headline="Mock Verified AI Tech Update",
                     headline_highlights=["Verified AI"],
                     callout_pill=None,
@@ -478,13 +491,32 @@ class GeminiService:
             user_edit_only = (req_match.group(1) if req_match else prompt).lower()
             wants_visual = any(
                 w in user_edit_only
-                for w in ("photo", "picture", "visual", "soldier", "server", "background scene")
+                for w in (
+                    "photo",
+                    "picture",
+                    "visual",
+                    "image",
+                    "soldier",
+                    "server",
+                    "background scene",
+                    "change",
+                    "replace",
+                )
             )
+            wants_fresh = wants_visual and any(
+                w in user_edit_only for w in ("new", "change", "replace", "achi nahi", "news")
+            )
+            title_m = re.search(r"Verified News Headline:\s*(.+)", prompt)
+            news_topic = title_m.group(1).strip() if title_m else "modern enterprise AI technology"
             return StoryEditDecision(
                 edit_visual=wants_visual,
                 edit_layout_or_text=True,
-                visual_correction_prompt="Cleaner editorial subject matching user edit." if wants_visual else "",
-                regenerate_fresh_visual=False,
+                visual_correction_prompt=(
+                    f"Clean editorial real-world photography directly depicting {news_topic}, sharp lighting, no text, no logos."
+                    if wants_visual
+                    else ""
+                ),
+                regenerate_fresh_visual=wants_fresh,
                 updated_spec=StoryEditorialSpec(
                     layout_archetype="top_fade_editorial",
                     font_pair="condensed_tech",
@@ -505,9 +537,25 @@ class GeminiService:
                         "Updated larger typography and tightened vertical spacing applied cleanly."
                     ],
                     body_highlights=["larger typography"],
-                    top_visual_prompt="Clean realistic tech workplace photo, no text.",
+                    top_visual_prompt=(
+                        f"Clean editorial real-world scene depicting {news_topic}, no text."
+                        if wants_visual
+                        else "Clean realistic tech workplace photo, no text."
+                    ),
                 ),
                 change_summary="Adjusted spacing, font pairing, and larger text sizes.",
+            )  # type: ignore[return-value]
+
+        if response_schema is FreshStoryVisualPrompt:
+            title_m = re.search(r"Verified News Headline:\s*(.+)", prompt)
+            news_topic = title_m.group(1).strip() if title_m else "modern AI technology release"
+            return FreshStoryVisualPrompt(
+                visual_prompt=(
+                    f"Authentic editorial photograph and clean close-up studio scene illustrating {news_topic}, "
+                    "dramatic lighting, rich depth of field, zero embedded text, zero logos."
+                ),
+                negative_prompt="text, watermarks, logos, wireframe cubes, generic neon lines, cement, construction site",
+                scene_angle=f"Editorial focus on {news_topic[:36]}",
             )  # type: ignore[return-value]
 
         raise ConfigurationAppError(f"Unsupported mock schema: {response_schema.__name__}")

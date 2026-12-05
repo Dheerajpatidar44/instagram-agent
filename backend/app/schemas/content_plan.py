@@ -64,7 +64,7 @@ class StoryEditorialSpec(BaseModel):
     )
     body_paragraphs: list[str] = Field(
         default_factory=list,
-        description="1 or 2 crisp paragraphs totaling <= 45 words strictly grounded in verified facts.",
+        description="1 or 2 crisp paragraphs totaling <= 60 words strictly grounded in verified facts.",
     )
     body_highlights: list[str] = Field(
         default_factory=list,
@@ -72,10 +72,28 @@ class StoryEditorialSpec(BaseModel):
     )
     top_visual_prompt: str = Field(
         description=(
-            "Text-free clean editorial visual prompt for the visual area when an official "
-            "article photo is not used. Concrete real-world scene or clean 3D product graphic; "
-            "NEVER include text, logos, diagonal streaks, or wireframe cubes."
+            "Text-free, subject-specific editorial visual prompt depicting the real news topic "
+            "(product, hardware, people, workplace, or clean studio visual) when an official "
+            "article photo is not used; zero baked-in text, logos, or generic geometric shapes."
         )
+    )
+
+
+class FreshStoryVisualPrompt(BaseModel):
+    """Gemini-crafted fresh news-grounded visual brief for New AI Visual refreshes."""
+
+    visual_prompt: str = Field(
+        description=(
+            "Rich, subject-specific, text-free editorial image prompt directly illustrating the "
+            "verified news article without repeating previous generic imagery."
+        )
+    )
+    negative_prompt: str = Field(
+        default="text, watermark, logo, split box, low resolution, wireframe cube, neon diagonal lines, cement, construction site",
+        description="Comma-separated elements to avoid in image generation.",
+    )
+    scene_angle: str = Field(
+        description="Short 3-6 word summary of the fresh visual concept chosen."
     )
 
 

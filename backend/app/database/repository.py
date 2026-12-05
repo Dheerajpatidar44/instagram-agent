@@ -565,3 +565,35 @@ class GenerationRepository:
             rec.last_update_id = offset
         rec.updated_at = datetime.now(timezone.utc)
         await self.session.commit()
+
+    async def get_recent_story_themes(self, *, limit: int = 5) -> list[dict[str, str]]:
+        """Return editorial style tokens used by the most recent Story generations."""
+        stmt = (
+            select(GenerationRecord.plans_json)
+            .where(
+                GenerationRecord.content_type == "story",
+                GenerationRecord.plans_json.is_not(None),
+            )
+            .order_by(GenerationRecord.created_at.desc())
+            .limit(max(1, limit))
+        )
+        rows = (await self.session.execute(stmt)).all()
+        themes: list[dict[str, str]] = []
+        for (raw_plans,) in rows:
+            if not raw_plans:
+                continue
+            try:
+                blob = json.loads(raw_plans)
+                se = (blob.get("content_plan") or {}).get("story_editorial")
+                if isinstance(se, dict):
+                    themes.append(
+                        {
+                            "layout_archetype": str(se.get("layout_archetype") or ""),
+                            "font_pair": str(se.get("font_pair") or ""),
+                            "bg_color": str(se.get("bg_color") or ""),
+                            "accent_color": str(se.get("accent_color") or ""),
+                        }
+                    )
+            except Exception:
+                continue
+        return themes

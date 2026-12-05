@@ -1168,3 +1168,252 @@ async def test_story_overflow_never_clips_logo_and_telegram_published_lock(
         retry_msg = next(p for p in sent_payloads if p["method"] == "sendMessage")
         kb_text = json.dumps(retry_msg["body"].get("reply_markup", {}))
         assert "Approve & Post Carousel" in kb_text
+
+
+@pytest.mark.asyncio
+async def test_news_grounded_new_ai_visual_and_smart_edit(initialized_db, monkeypatch):
+    import io
+    from PIL import Image
+
+    from app.schemas.content_plan import ContentPlan, SlidePlan, StoryEditorialSpec
+    from app.schemas.design_system import ColorPalette, DesignSystem
+    from app.schemas.visual_plan import SlideVisualPlan
+    from app.services.image_generation_service import ImageGenerationService
+    from app.services.storage_service import StorageService
+    from app.workers.generation_worker import run_single_slide_regeneration
+
+    monkeypatch.setenv("DEV_MOCK_MODE", "true")
+    monkeypatch.setenv("TELEGRAM_ENABLED", "false")
+    monkeypatch.setenv("ENABLE_AI_QUALITY_REVIEW", "false")
+    monkeypatch.setenv("STORY_RENDERER_ENGINE", "pillow")
+    get_settings.cache_clear()
+    settings = get_settings()
+
+    storage = StorageService(settings)
+    buf = io.BytesIO()
+    Image.new("RGB", (800, 600), (15, 25, 45)).save(buf, format="PNG")
+    hero_uri = await storage.upload_image_bytes(
+        generation_id="gen_swai_test",
+        public_name="hero_1",
+        image_bytes=buf.getvalue(),
+    )
+
+    spec = StoryEditorialSpec(
+        layout_archetype="top_fade_editorial",
+        font_pair="modern_sans",
+        headline="OpenAI Launches Voice API",
+        body_paragraphs=["Developers can stream low-latency voice responses in apps."],
+        top_visual_prompt="Initial generic studio microphone",
+    )
+    cp = ContentPlan(
+        title="OpenAI Launches GPT-5 Voice API",
+        content_type="story",
+        topic="OpenAI Voice API",
+        audience="Developers",
+        tone="Editorial",
+        objective="Inform",
+        total_slides=1,
+        content_summary="OpenAI launched low-latency voice streaming.",
+        story_editorial=spec,
+        slides=[
+            SlidePlan(
+                slide_number=1,
+                slide_role="Frame",
+                headline="OpenAI Launches Voice API",
+                supporting_text="Stream voice.",
+                key_message="OpenAI Voice API",
+                visual_direction="Editorial",
+            )
+        ],
+    )
+    ds = DesignSystem(
+        design_theme="Dark Editorial",
+        design_description="Deep navy",
+        color_palette=ColorPalette(
+            primary="#050E26",
+            secondary="#0B1320",
+            accent="#00E5FF",
+            background="#050E26",
+            surface="#050E26",
+            text_primary="#FFFFFF",
+            text_secondary="#E2E8F0",
+        ),
+        background_style="Dark navy",
+        typography_style="Sans",
+        visual_art_style="Editorial photography",
+        lighting_style="Dramatic",
+        composition_rules="Top photo",
+        spacing_rules="Balanced",
+        branding_rules="Logo",
+        visual_consistency_rules="Uniform",
+        text_rendering_rules="Crisp",
+        negative_visual_rules="No unrequested text or logos",
+    )
+    vp = SlideVisualPlan(
+        slide_number=1,
+        visual_concept="Voice API",
+        subject="Voice",
+        environment="Studio",
+        composition="4:3",
+        camera_view="Close",
+        lighting="Soft",
+        background="Navy",
+        color_palette="#050E26",
+        typography_direction="No text",
+        text_safe_area="bottom",
+        image_prompt=spec.top_visual_prompt,
+        negative_prompt="watermark",
+        layout_type="editorial",
+        aspect_ratio="4:3",
+        render_text_in_image=False,
+    )
+
+    factory = get_session_factory()
+    news_meta = {
+        "news_item_id": "news_1",
+        "rank": 1,
+        "category": "ai",
+        "title": "OpenAI Launches GPT-5 Developer Voice API",
+        "source_name": "OpenAI News",
+        "source_url": "https://openai.com/news/voice-api",
+        "published_at": "2026-12-04T06:00:00+00:00",
+        "verified_facts": ["Real-time low-latency audio streaming for software engineers."],
+        "why_relevant": "Major AI dev update.",
+        "article_excerpt": "Engineers can build voice assistants directly with WebRTC.",
+    }
+    async with factory() as session:
+        repo = GenerationRepository(session)
+        await repo.create_generation(
+            generation_id="gen_swai_test",
+            original_input="OpenAI Voice API",
+            content_type="story",
+            image_count=1,
+            news_meta_json=json.dumps(news_meta),
+        )
+        await repo.save_generation_plans(
+            "gen_swai_test",
+            content_plan=cp.model_dump(),
+            design_system=ds.model_dump(),
+            visual_plans=[vp.model_dump()],
+        )
+        await repo.update_slide_image(
+            "gen_swai_test",
+            1,
+            status="completed",
+            original_generated_path=hero_uri,
+            final_image_path=hero_uri,
+        )
+
+    captured_prompts: list[str] = []
+    orig_generate = ImageGenerationService.generate
+
+    async def _spy_generate(self, payload, **kwargs):
+        captured_prompts.append(payload.prompt)
+        return await orig_generate(self, payload, **kwargs)
+
+    monkeypatch.setattr(ImageGenerationService, "generate", _spy_generate)
+
+    # 1) New AI Visual path (edit_current_image=False, correction_instructions=None)
+    await run_single_slide_regeneration(
+        generation_id="gen_swai_test",
+        slide_number=1,
+        correction_instructions=None,
+        edit_current_image=False,
+        settings=settings,
+    )
+    assert len(captured_prompts) == 1
+    assert "concrete" not in captured_prompts[0].lower()
+    assert "OpenAI Launches GPT-5 Developer Voice API" in captured_prompts[0]
+
+    # Verify DB plan persisted updated top_visual_prompt
+    async with factory() as session:
+        rec = await GenerationRepository(session).get_generation("gen_swai_test")
+        saved_plans = json.loads(rec.plans_json)
+        assert (
+            saved_plans["content_plan"]["story_editorial"]["top_visual_prompt"]
+            == captured_prompts[0]
+        )
+
+    # 2) Edit Image asking for a news-matching visual replacement
+    await run_single_slide_regeneration(
+        generation_id="gen_swai_test",
+        slide_number=1,
+        correction_instructions="image change kro, news ke hisab se image banao",
+        edit_current_image=True,
+        settings=settings,
+    )
+    assert len(captured_prompts) == 2
+    assert "OpenAI Launches GPT-5 Developer Voice API" in captured_prompts[1]
+
+
+@pytest.mark.asyncio
+async def test_auto_story_theme_rotation_avoids_repeats(initialized_db):
+    from app.image_processing.story_editorial_renderer import (
+        STORY_STYLE_THEMES,
+        pick_next_rotated_theme,
+    )
+
+    factory = get_session_factory()
+    async with factory() as session:
+        repo = GenerationRepository(session)
+        for idx, theme in enumerate(STORY_STYLE_THEMES[:2]):
+            gid = f"gen_rot_{idx}"
+            await repo.create_generation(
+                generation_id=gid,
+                original_input=f"Story {idx}",
+                content_type="story",
+                image_count=1,
+            )
+            await repo.save_generation_plans(
+                gid,
+                content_plan={"story_editorial": theme},
+                design_system={},
+                visual_plans=[],
+            )
+        recent = await repo.get_recent_story_themes(limit=5)
+        assert len(recent) >= 2
+        nxt = pick_next_rotated_theme(recent, hero_tone_hint="dark")
+        assert nxt["layout_archetype"] != recent[0]["layout_archetype"]
+        assert nxt["bg_color"].upper() != recent[0]["bg_color"].upper()
+
+
+@pytest.mark.asyncio
+async def test_telegram_api_call_auto_retry_on_connect_error(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_ENABLED", "true")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:test")
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_ID", "777")
+    monkeypatch.setenv("TELEGRAM_API_RETRIES", "3")
+    get_settings.cache_clear()
+    settings = get_settings()
+
+    attempts = {"count": 0}
+
+    def _flaky_handler(request: httpx.Request) -> httpx.Response:
+        attempts["count"] += 1
+        if attempts["count"] < 3:
+            raise httpx.ConnectError("Simulated TLS glitch", request=request)
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 42}})
+
+    async def _no_sleep(_sec):
+        return None
+
+    monkeypatch.setattr("app.services.telegram_bot_service.asyncio.sleep", _no_sleep)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_flaky_handler)) as mock_client:
+        bot = TelegramBotService(settings=settings, http_client=mock_client)
+        res = await bot.send_message("777", "Hello after retry")
+        assert attempts["count"] == 3
+        assert res["result"]["message_id"] == 42
+
+    # HTTP 400 API errors must NOT retry
+    bad_attempts = {"count": 0}
+
+    def _bad_req_handler(request: httpx.Request) -> httpx.Response:
+        bad_attempts["count"] += 1
+        return httpx.Response(400, json={"ok": False, "description": "Bad Request: chat not found"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_bad_req_handler)) as bad_client:
+        bot2 = TelegramBotService(settings=settings, http_client=bad_client)
+        with pytest.raises(RuntimeError, match="Bad Request"):
+            await bot2.send_message("777", "Should fail once")
+        assert bad_attempts["count"] == 1

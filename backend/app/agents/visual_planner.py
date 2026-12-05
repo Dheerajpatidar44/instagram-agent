@@ -1,5 +1,7 @@
 """Unified and visual planning agents producing content, design system, references, and prompts."""
 
+from typing import Any
+
 from app.agents.content_planner import ContentPlannerAgent
 from app.config import Settings, get_settings
 from app.prompts.visual_planner import (
@@ -46,6 +48,8 @@ class DesignAndVisualPlannerAgent:
         ref_bytes: list[bytes] | None = None,
         news_meta: NewsSourceSnapshot | None = None,
         hero_tone_hint: str | None = None,
+        recent_story_themes: list[dict[str, Any]] | None = None,
+        recommended_theme: dict[str, Any] | None = None,
     ) -> UnifiedPlanBundle:
         """Execute a single lean multimodal Gemini call and hydrate full downstream structures."""
         prompt = build_unified_planning_prompt(
@@ -58,6 +62,8 @@ class DesignAndVisualPlannerAgent:
             reference_files=reference_files,
             news_meta=news_meta,
             hero_tone_hint=hero_tone_hint,
+            recent_story_themes=recent_story_themes,
+            recommended_theme=recommended_theme,
         )
 
         loaded_bytes = (
@@ -178,7 +184,7 @@ class DesignAndVisualPlannerAgent:
                 negative_prompt=s.negative_prompt,
                 layout_type="editorial",
                 aspect_ratio=(
-                    "4:3"
+                    ("9:16" if lean.story_editorial.layout_archetype == "full_bleed_overlay" else "4:3")
                     if (content_type == "story" and s.slide_number == 1 and lean.story_editorial is not None)
                     else aspect_ratio
                 ),

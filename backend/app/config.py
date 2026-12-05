@@ -154,6 +154,12 @@ class Settings(BaseSettings):
     telegram_poll_timeout_seconds: int = Field(
         default=25, ge=5, le=50, alias="TELEGRAM_POLL_TIMEOUT_SECONDS"
     )
+    telegram_api_retries: int = Field(
+        default=3, ge=0, le=5, alias="TELEGRAM_API_RETRIES"
+    )
+    telegram_proxy_url: str = Field(
+        default="", alias="TELEGRAM_PROXY_URL"
+    )
 
     # Meta / Instagram Graph API Publishing Settings
     instagram_enabled: bool = Field(default=False, alias="INSTAGRAM_ENABLED")

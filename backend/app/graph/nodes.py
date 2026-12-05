@@ -12,6 +12,7 @@ from app.graph.state import GenerationState
 from app.image_processing.story_editorial_renderer import (
     StoryEditorialRenderer,
     detect_hero_image_tone,
+    pick_next_rotated_theme,
 )
 from app.image_processing.validator import ImageValidator
 from app.prompts.correction import build_corrected_image_prompt
@@ -201,6 +202,17 @@ class WorkflowNodes:
             hero_tone_hint = (
                 detect_hero_image_tone(official_bytes) if official_bytes else None
             )
+            recent_story_themes: list[dict[str, Any]] = []
+            recommended_theme: dict[str, Any] | None = None
+            if state.get("content_type") == "story" and news_meta is not None:
+                factory = get_session_factory()
+                async with factory() as session:
+                    repo = GenerationRepository(session)
+                    recent_story_themes = await repo.get_recent_story_themes(limit=5)
+                recommended_theme = pick_next_rotated_theme(
+                    recent_story_themes, hero_tone_hint=hero_tone_hint
+                )
+
             bundle = await self.visual_planner.plan_unified(
                 original_input=state["original_input"],
                 content_type=state["content_type"],
@@ -212,6 +224,8 @@ class WorkflowNodes:
                 ref_bytes=ref_bytes_list,
                 news_meta=news_meta,
                 hero_tone_hint=hero_tone_hint,
+                recent_story_themes=recent_story_themes,
+                recommended_theme=recommended_theme,
             )
 
             formatted_caption = _format_instagram_caption(bundle.content_plan, news_meta)
