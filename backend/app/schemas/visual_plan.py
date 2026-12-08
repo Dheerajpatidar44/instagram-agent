@@ -4,7 +4,16 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
-from app.schemas.content_plan import ContentMode, ContentPlan, ContentUnderstanding
+from app.schemas.content_plan import (
+    ContentMode,
+    ContentPlan,
+    ContentUnderstanding,
+    StoryEditDecision,
+    StoryEditorialSpec,
+    StoryEditorialTemplate,
+    StoryFontPair,
+    StoryLayoutArchetype,
+)
 from app.schemas.design_system import DesignSystem
 from app.schemas.request import ContentType
 
@@ -150,5 +159,17 @@ class LeanUnifiedPlanBundle(BaseModel):
     text_color: str = "#FAFAFA"
     visual_art_style: str
     lighting_style: str
+    instagram_caption: Optional[str] = Field(
+        default=None,
+        description="Concise, engaging Instagram caption matching the planned content.",
+    )
+    hashtags: list[str] = Field(
+        default_factory=list,
+        description="5 to 8 concise hashtags relevant to the topic.",
+    )
+    story_editorial: Optional[StoryEditorialSpec] = Field(
+        default=None,
+        description="Populate ONLY when planning an Instagram Story news editorial card.",
+    )
     references: list[ReferenceMetadata] = Field(default_factory=list)
     slides: list[LeanSlideOutput]

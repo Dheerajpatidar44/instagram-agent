@@ -1,7 +1,10 @@
 """Prompt builders for unified single-call planning and visual planning."""
 
+from typing import Any
+
 from app.prompts.design_system import build_design_system_rules_section
 from app.schemas.content_plan import ContentPlan
+from app.schemas.news import NewsSourceSnapshot
 from app.schemas.request import UploadedReferenceInput
 
 
@@ -20,6 +23,97 @@ Uploaded Reference Images (attached in order):
 """
 
 
+def _build_news_context_section(
+    news_meta: NewsSourceSnapshot | None,
+    content_type: str,
+    hero_tone_hint: str | None = None,
+    recent_story_themes: list[dict[str, Any]] | None = None,
+    recommended_theme: dict[str, Any] | None = None,
+) -> str:
+    if not news_meta:
+        return ""
+    facts_bullets = "\n".join(f"  - {fact}" for fact in news_meta.verified_facts)
+    excerpt_block = (
+        f"- Additional Verified Article Excerpt:\n  {news_meta.article_excerpt[:700]}\n"
+        if news_meta.article_excerpt
+        else ""
+    )
+    tone_guidance = ""
+    if hero_tone_hint == "light":
+        tone_guidance = (
+            "\n  * OFFICIAL PHOTO TONE DETECTED: BRIGHT / WHITE BACKGROUND! Prefer a clean light editorial palette "
+            "(`layout_archetype='top_fade_editorial'`, bright light `bg_color` like `#F7F3EE`, `#F4F6FA`, `#FAF8F5`, `#F1F5F9`, "
+            "high-contrast dark ink `text_color` & `body_color` like `#081229` / `#18181B`) so the top image blends cleanly."
+        )
+    elif hero_tone_hint == "dark":
+        tone_guidance = (
+            "\n  * OFFICIAL PHOTO TONE DETECTED: DARK / MOODY. Pair with any rich, deep, harmonious dark canvas color "
+            "tailored to the news topic (e.g., deep navy, midnight slate, forest teal, obsidian charcoal, deep wine/indigo — vary freely across stories) "
+            "and crisp `#FFFFFF` for BOTH `text_color` and `body_color`."
+        )
+
+    rotation_guidance = ""
+    if recent_story_themes:
+        recent_summary = "; ".join(
+            f"{t.get('layout_archetype')}/{t.get('font_pair')}/{t.get('bg_color')}"
+            for t in recent_story_themes[:4]
+        )
+        rotation_guidance += f"\n  * VARIETY REQUIREMENT — Recent Stories already used: [{recent_summary}]. Choose a fresh color mood and font pairing that differs from the immediately preceding Story!"
+    if recommended_theme:
+        rotation_guidance += (
+            "\n  * Suggested Non-Repeating Direction (adapt colors & fonts creatively to fit the news topic while keeping Hero-Top overlay readability): "
+            "`layout_archetype='top_fade_editorial'`, "
+            f"`font_pair='{recommended_theme['font_pair']}'`, "
+            f"`bg_color='{recommended_theme['bg_color']}'`, "
+            f"`text_color='{recommended_theme['text_color']}'`, "
+            f"`body_color='{recommended_theme['body_color']}'`, "
+            f"`hero_height_pct={recommended_theme['hero_height_pct']}`, "
+            f"`text_align='left'`."
+        )
+
+    if content_type == "story":
+        return f"""
+Verified News Source Context (STRICT FACT-LOCKING ACTIVE):
+- Verified Title: {news_meta.title}
+- Verified Facts (ONLY use facts listed below; NEVER invent numbers, benchmarks, quotes, or dates):
+{facts_bullets}
+{excerpt_block}- REQUIRED `story_editorial` FIELD: Populate `story_editorial` (`StoryEditorialSpec`) with clean Hero-Top editorial structure and dynamic topic-matched styling:{rotation_guidance}{tone_guidance}
+  * `layout_archetype`: Default to `"top_fade_editorial"` (smooth half-screen bottom photo fade/overlay into the canvas) for initial Stories; always keep `text_align="left"` and put the image at the top with headline + body below. Never use boxed middle cards or full-screen overlay clutter.
+  * `font_pair`: rotate dynamically across `"modern_sans"`, `"editorial_serif"`, `"condensed_tech"`, and `"punchy_geometric"` matching the topic tone (e.g., `"editorial_serif"` for hardware/business/policy/analysis, `"modern_sans"` or `"condensed_tech"` for AI/security/cloud, `"punchy_geometric"` for consumer tech launches).
+  * Dynamic Colors (`bg_color`, `text_color`, `body_color`, `accent_color`): freely pick rich, harmonious high-contrast colors suited to the topic; on dark backgrounds always use crisp `#FFFFFF` for `text_color` and `body_color`.
+  * Clean Large Typography & Balanced Spacing (`hero_height_pct`, `headline_size_px`, `body_size_px`, `content_gap_px`, `logo_gap_px`): set bold readable text (`headline_size_px` 84–94, `body_size_px` 40–46, `hero_height_pct` 44–50, `content_gap_px` 22–28, `logo_gap_px` 40–54, `logo_bottom_margin_px` 95–120) so the hero photo, large text, and bottom logo sit cleanly without wasted empty space.
+  * `headline`: 4-8 punchy words (NO `"TECH NEWS"`, NO `"Source:"`, NO colons with labels).
+  * `headline_highlights`: `[]` by default so headline color stays clean and uniform.
+  * `callout_pill`: `null` (do NOT add skewed badge stickers on Stories unless explicitly requested).
+  * `body_paragraphs`: 1 or 2 clear, crisp paragraphs totaling <= 45-58 words strictly from the verified facts.
+  * `body_highlights`: `[]` by default so body copy reads cleanly with uniform crisp contrast.
+  * `top_visual_prompt`: Text-free, subject-specific editorial visual prompt depicting the actual company, product, hardware, software environment, or real human workflow in the news (clean edge-to-edge composition with upper breathing room; zero text, zero logos, zero wireframe cubes, zero generic diagonal neon streaks).
+- Also set `slides[0].render_text_in_image = false` and `slides[0].image_prompt = story_editorial.top_visual_prompt`.
+"""
+    return f"""
+Verified News Source Context (STRICT FACT-LOCKING ACTIVE):
+- Verified Title: {news_meta.title}
+- Internal Source Name (for `instagram_caption` ONLY, NEVER print on images): {news_meta.source_name} ({news_meta.category.upper()})
+- Verified Facts (ONLY use facts listed below; NEVER invent numbers, benchmarks, quotes, or dates):
+{facts_bullets}
+{excerpt_block}- For this Instagram Carousel, break the verified story down cleanly across the slides: Slide 1 clear news hook, middle slides concrete verified insights/implications, final slide grounded takeaway/discussion prompt. Also write a crisp, factual `instagram_caption` citing `Source: {news_meta.source_name}` plus 5-8 relevant tech/AI/data `hashtags`.
+- STRICTLY FORBIDDEN ON IMAGES: NEVER print any "Source: ...", "TECH NEWS", "AI NEWS", or unrequested CTA tag inside any slide artwork.
+"""
+
+
+def _build_story_brand_layout_section(
+    content_type: str, news_meta: NewsSourceSnapshot | None = None
+) -> str:
+    if content_type != "story" or news_meta is not None:
+        return ""
+    return """
+3. **Instagram Story Composition & Logo Safe-Zone Rule**:
+   - Keep the ENTIRE canvas background completely uniform, smooth, and seamless from top edge to bottom edge—NEVER paint a separate dark box, black strip, or contrasting rectangle bar at the bottom.
+   - Leave the bottom ~16% uncluttered naturally by placing main text and hero focal elements slightly higher in the middle/upper frame.
+   - NEVER draw or render any brand logo, "IOTA ACADEMY", or "ia" icon yourself—the exact brand logo will be stamped cleanly afterward.
+"""
+
+
 def build_unified_planning_prompt(
     *,
     original_input: str,
@@ -29,10 +123,22 @@ def build_unified_planning_prompt(
     width: int,
     height: int,
     reference_files: list[UploadedReferenceInput],
+    news_meta: NewsSourceSnapshot | None = None,
+    hero_tone_hint: str | None = None,
+    recent_story_themes: list[dict[str, Any]] | None = None,
+    recommended_theme: dict[str, Any] | None = None,
 ) -> str:
     """Build single-call prompt producing Understanding, ContentPlan, DesignSystem, References, and VisualPlans."""
     format_label = "Instagram Carousel (4:5 portrait)" if content_type == "carousel" else "Instagram Story (9:16 vertical)"
     ref_section = _build_reference_section(reference_files)
+    news_section = _build_news_context_section(
+        news_meta,
+        content_type,
+        hero_tone_hint=hero_tone_hint,
+        recent_story_themes=recent_story_themes,
+        recommended_theme=recommended_theme,
+    )
+    story_brand_section = _build_story_brand_layout_section(content_type, news_meta)
     design_rules = build_design_system_rules_section()
 
     return f"""Role:
@@ -45,7 +151,7 @@ User Request:
 \"\"\"
 {original_input.strip()}
 \"\"\"
-{ref_section}
+{news_section}{ref_section}
 {design_rules}
 
 Planning Guidelines:
@@ -64,7 +170,7 @@ Planning Guidelines:
      - Never inject unrequested CTAs, badges, or fake publication tags (such as `"Swipe up for full report"`, `"Swipe up"`, `"Link in bio"`, `"Learn more"`, `"Save & Share"`, `"HOOK"`, `"INSIGHT"`, `"01 / 05"`, or invented header tags like `"TECH RADAR"`). Only render a CTA, brand tag, or slide number if the user explicitly provided or asked for it.
    - Keep multi-slide sets visually consistent in style while varying composition and scenes across slides.
    - Set `aspect_ratio="{aspect_ratio}"` and include only relevant `use_reference_ids` per slide.
-
+{story_brand_section}
 Output Format:
 Return strictly valid JSON conforming to the `LeanUnifiedPlanBundle` schema with EXACTLY {requested_image_count} items in `slides` numbered 1..{requested_image_count}."""
 

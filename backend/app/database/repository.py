@@ -1,17 +1,21 @@
 """Database repository operations for generations, images, and references."""
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.database.models import (
     GenerationImageRecord,
     GenerationRecord,
+    InstagramInsightSnapshot,
+    NewsDigestRecord,
+    NewsItemRecord,
     ReferenceRecord,
+    TelegramChatStateRecord,
 )
 from app.utils.file_utils import generate_prefixed_id
 
@@ -29,6 +33,12 @@ class GenerationRepository:
         original_input: str,
         content_type: str,
         image_count: int,
+        news_item_id: Optional[str] = None,
+        news_meta_json: Optional[str] = None,
+        trigger_source: str = "web",
+        telegram_chat_id: Optional[str] = None,
+        approval_status: str = "none",
+        ig_caption: Optional[str] = None,
     ) -> GenerationRecord:
         record = GenerationRecord(
             id=generation_id,
@@ -38,6 +48,12 @@ class GenerationRepository:
             status="queued",
             current_stage="Preparing content",
             progress=0,
+            news_item_id=news_item_id,
+            news_meta_json=news_meta_json,
+            trigger_source=trigger_source,
+            telegram_chat_id=telegram_chat_id,
+            approval_status=approval_status,
+            ig_caption=ig_caption,
         )
         self.session.add(record)
 
@@ -292,3 +308,445 @@ class GenerationRepository:
         await self.session.delete(record)
         await self.session.commit()
         return True
+
+    async def update_generation_automation(
+        self,
+        generation_id: str,
+        *,
+        telegram_review_message_id: Optional[int] = None,
+        approval_status: Optional[str] = None,
+        ig_caption: Optional[str] = None,
+        ig_publish_status: Optional[str] = None,
+        ig_container_id: Optional[str] = None,
+        ig_media_id: Optional[str] = None,
+        ig_error: Optional[str] = None,
+        clear_ig_error: bool = False,
+        ig_published_at: Optional[datetime] = None,
+    ) -> None:
+        record = await self.session.get(GenerationRecord, generation_id)
+        if not record:
+            return
+        if telegram_review_message_id is not None:
+            record.telegram_review_message_id = telegram_review_message_id
+        if approval_status is not None:
+            record.approval_status = approval_status
+        if ig_caption is not None:
+            record.ig_caption = ig_caption
+        if ig_publish_status is not None:
+            record.ig_publish_status = ig_publish_status
+        if ig_container_id is not None:
+            record.ig_container_id = ig_container_id
+        if ig_media_id is not None:
+            record.ig_media_id = ig_media_id
+        if clear_ig_error:
+            record.ig_error = None
+        elif ig_error is not None:
+            record.ig_error = ig_error
+        if ig_published_at is not None:
+            record.ig_published_at = ig_published_at
+        record.updated_at = datetime.now(timezone.utc)
+        await self.session.commit()
+
+    async def claim_generation_for_ig_publish(self, generation_id: str) -> bool:
+        """Atomically claim a generation for Instagram publishing to enforce idempotency."""
+        now = datetime.now(timezone.utc)
+        stale_cutoff = now - timedelta(minutes=5)
+        stmt = (
+            update(GenerationRecord)
+            .where(
+                GenerationRecord.id == generation_id,
+                or_(
+                    GenerationRecord.ig_publish_status.in_(["not_published", "failed"]),
+                    and_(
+                        GenerationRecord.ig_publish_status == "publishing",
+                        GenerationRecord.updated_at < stale_cutoff,
+                    ),
+                ),
+            )
+            .values(
+                ig_publish_status="publishing",
+                approval_status="approved",
+                ig_error=None,
+                updated_at=now,
+            )
+        )
+        res = await self.session.execute(stmt)
+        await self.session.commit()
+        return (res.rowcount or 0) == 1
+
+    async def create_news_digest(
+        self,
+        *,
+        digest_id: str,
+        digest_date: str,
+        trigger_source: str,
+        telegram_chat_id: Optional[str],
+        items: list[dict[str, Any]],
+    ) -> NewsDigestRecord:
+        digest = NewsDigestRecord(
+            id=digest_id,
+            digest_date=digest_date,
+            trigger_source=trigger_source,
+            telegram_chat_id=telegram_chat_id,
+            status="created",
+        )
+        self.session.add(digest)
+        for item in items:
+            self.session.add(
+                NewsItemRecord(
+                    id=item["id"],
+                    digest_id=digest_id,
+                    rank=item["rank"],
+                    category=item["category"],
+                    title=item["title"],
+                    source_name=item["source_name"],
+                    source_domain=item["source_domain"],
+                    source_url=item["source_url"],
+                    canonical_url=item["canonical_url"],
+                    published_at=item["published_at"],
+                    summary=item.get("summary", ""),
+                    verified_facts_json=json.dumps(
+                        item.get("verified_facts") or [], ensure_ascii=False
+                    ),
+                    why_relevant=item.get("why_relevant", ""),
+                    image_url=item.get("image_url"),
+                    status="available",
+                )
+            )
+        await self.session.commit()
+        loaded = await self.get_news_digest(digest_id)
+        assert loaded is not None
+        return loaded
+
+    async def get_news_digest(self, digest_id: str) -> Optional[NewsDigestRecord]:
+        stmt = (
+            select(NewsDigestRecord)
+            .where(NewsDigestRecord.id == digest_id)
+            .options(selectinload(NewsDigestRecord.items))
+        )
+        result = await self.session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def list_news_digests(
+        self, *, limit: int = 20, offset: int = 0
+    ) -> tuple[list[NewsDigestRecord], int]:
+        total = int(
+            (await self.session.execute(select(func.count()).select_from(NewsDigestRecord))).scalar_one()
+            or 0
+        )
+        stmt = (
+            select(NewsDigestRecord)
+            .options(selectinload(NewsDigestRecord.items))
+            .order_by(NewsDigestRecord.created_at.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        result = await self.session.execute(stmt)
+        return list(result.scalars().all()), total
+
+    async def has_scheduler_digest_for_date(self, digest_date: str) -> bool:
+        stmt = select(func.count()).select_from(NewsDigestRecord).where(
+            NewsDigestRecord.digest_date == digest_date,
+            NewsDigestRecord.trigger_source == "scheduler",
+            NewsDigestRecord.status.in_(["sent", "picked"]),
+        )
+        count = int((await self.session.execute(stmt)).scalar_one() or 0)
+        return count > 0
+
+    async def update_digest_telegram_info(
+        self,
+        digest_id: str,
+        *,
+        status: Optional[str] = None,
+        telegram_chat_id: Optional[str] = None,
+        telegram_message_id: Optional[int] = None,
+    ) -> None:
+        digest = await self.session.get(NewsDigestRecord, digest_id)
+        if not digest:
+            return
+        if status is not None:
+            digest.status = status
+        if telegram_chat_id is not None:
+            digest.telegram_chat_id = telegram_chat_id
+        if telegram_message_id is not None:
+            digest.telegram_message_id = telegram_message_id
+        await self.session.commit()
+
+    async def get_news_item(self, news_item_id: str) -> Optional[NewsItemRecord]:
+        return await self.session.get(NewsItemRecord, news_item_id)
+
+    async def get_news_item_by_rank(
+        self, digest_id: str, rank: int
+    ) -> Optional[NewsItemRecord]:
+        stmt = select(NewsItemRecord).where(
+            NewsItemRecord.digest_id == digest_id,
+            NewsItemRecord.rank == rank,
+        )
+        result = await self.session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def claim_news_item_for_generation(self, news_item_id: str) -> bool:
+        """Atomically claim a news item so duplicate Telegram taps cannot start parallel jobs."""
+        stmt = (
+            update(NewsItemRecord)
+            .where(
+                NewsItemRecord.id == news_item_id,
+                NewsItemRecord.status == "available",
+            )
+            .values(status="selected")
+        )
+        res = await self.session.execute(stmt)
+        await self.session.commit()
+        return (res.rowcount or 0) == 1
+
+    async def update_news_item_status(self, news_item_id: str, status: str) -> None:
+        item = await self.session.get(NewsItemRecord, news_item_id)
+        if not item:
+            return
+        item.status = status
+        await self.session.commit()
+
+    async def get_recent_used_canonical_urls(self, *, days: int = 7) -> set[str]:
+        """Return canonical URLs already selected/generated/published within recent days."""
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+        stmt = select(NewsItemRecord.canonical_url).where(
+            NewsItemRecord.created_at >= cutoff,
+            NewsItemRecord.status.in_(["selected", "generated", "published"]),
+        )
+        result = await self.session.execute(stmt)
+        return {row[0] for row in result.all() if row[0]}
+
+    async def get_recently_shown_news(
+        self, *, hours: int = 36
+    ) -> tuple[set[str], list[str]]:
+        """Return canonical URLs and titles already shown in recent digests."""
+        if hours <= 0:
+            return set(), []
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+        stmt = select(NewsItemRecord.canonical_url, NewsItemRecord.title).where(
+            NewsItemRecord.created_at >= cutoff
+        )
+        result = await self.session.execute(stmt)
+        urls: set[str] = set()
+        titles: list[str] = []
+        for url, title in result.all():
+            if url:
+                urls.add(url)
+            if title:
+                titles.append(title)
+        return urls, titles
+
+    async def get_telegram_chat_state(
+        self, chat_id: str
+    ) -> Optional[TelegramChatStateRecord]:
+        return await self.session.get(TelegramChatStateRecord, chat_id)
+
+    async def set_telegram_pending_action(
+        self,
+        *,
+        chat_id: str,
+        pending_action: Optional[str],
+        target_generation_id: Optional[str] = None,
+        target_slide_number: Optional[int] = None,
+    ) -> None:
+        rec = await self.session.get(TelegramChatStateRecord, chat_id)
+        if not rec:
+            rec = TelegramChatStateRecord(chat_id=chat_id, last_update_id=0)
+            self.session.add(rec)
+        rec.pending_action = pending_action
+        rec.target_generation_id = target_generation_id
+        rec.target_slide_number = target_slide_number
+        rec.updated_at = datetime.now(timezone.utc)
+        await self.session.commit()
+
+    async def get_telegram_polling_offset(self) -> int:
+        rec = await self.session.get(TelegramChatStateRecord, "__polling_cursor__")
+        return int(rec.last_update_id) if rec else 0
+
+    async def set_telegram_polling_offset(self, offset: int) -> None:
+        rec = await self.session.get(TelegramChatStateRecord, "__polling_cursor__")
+        if not rec:
+            rec = TelegramChatStateRecord(
+                chat_id="__polling_cursor__", last_update_id=offset
+            )
+            self.session.add(rec)
+        else:
+            rec.last_update_id = offset
+        rec.updated_at = datetime.now(timezone.utc)
+        await self.session.commit()
+
+    async def get_recent_story_themes(self, *, limit: int = 5) -> list[dict[str, str]]:
+        """Return editorial style tokens used by the most recent Story generations."""
+        stmt = (
+            select(GenerationRecord.plans_json)
+            .where(
+                GenerationRecord.content_type == "story",
+                GenerationRecord.plans_json.is_not(None),
+            )
+            .order_by(GenerationRecord.created_at.desc())
+            .limit(max(1, limit))
+        )
+        rows = (await self.session.execute(stmt)).all()
+        themes: list[dict[str, str]] = []
+        for (raw_plans,) in rows:
+            if not raw_plans:
+                continue
+            try:
+                blob = json.loads(raw_plans)
+                se = (blob.get("content_plan") or {}).get("story_editorial")
+                if isinstance(se, dict):
+                    themes.append(
+                        {
+                            "layout_archetype": str(se.get("layout_archetype") or ""),
+                            "font_pair": str(se.get("font_pair") or ""),
+                            "bg_color": str(se.get("bg_color") or ""),
+                            "accent_color": str(se.get("accent_color") or ""),
+                        }
+                    )
+            except Exception:
+                continue
+        return themes
+
+    async def get_recent_carousel_topics(self, *, limit: int = 25) -> list[dict[str, str]]:
+        """Return recent Carousel comparison topics and domains so research never repeats."""
+        stmt = (
+            select(GenerationRecord.plans_json, GenerationRecord.original_input)
+            .where(GenerationRecord.content_type == "carousel")
+            .order_by(GenerationRecord.created_at.desc())
+            .limit(max(1, limit))
+        )
+        rows = (await self.session.execute(stmt)).all()
+        topics: list[dict[str, str]] = []
+        for raw_plans, raw_input in rows:
+            domain = ""
+            topic_title = ""
+            if raw_plans:
+                try:
+                    blob = json.loads(raw_plans)
+                    comp = blob.get("carousel_comparison")
+                    if isinstance(comp, dict):
+                        domain = str(comp.get("domain") or "").strip()
+                        topic_title = str(comp.get("topic_title") or "").strip()
+                    elif isinstance(blob.get("content_plan"), dict):
+                        topic_title = str(blob["content_plan"].get("title") or "").strip()
+                except Exception:
+                    pass
+            if not topic_title and raw_input:
+                topic_title = " ".join(str(raw_input).split())[:100]
+            if topic_title:
+                topics.append({"domain": domain, "topic_title": topic_title})
+        return topics
+
+    async def upsert_ig_insight_snapshots(self, snapshots: list[dict[str, Any]]) -> None:
+        """Insert or update cached Instagram media insight snapshots."""
+        now = datetime.now(timezone.utc)
+        for item in snapshots:
+            media_id = str(item.get("ig_media_id") or "").strip()
+            if not media_id:
+                continue
+            rec = await self.session.get(InstagramInsightSnapshot, media_id)
+            if not rec:
+                rec = InstagramInsightSnapshot(ig_media_id=media_id)
+                self.session.add(rec)
+            rec.generation_id = item.get("generation_id")
+            rec.media_type = str(item.get("media_type") or "CAROUSEL_ALBUM")
+            rec.media_product_type = str(item.get("media_product_type") or "FEED")
+            rec.domain = item.get("domain")
+            rec.topic_title = item.get("topic_title")
+            rec.caption_excerpt = item.get("caption_excerpt")
+            rec.permalink = item.get("permalink")
+            rec.published_at = item.get("published_at")
+            rec.views = int(item.get("views") or 0)
+            rec.reach = int(item.get("reach") or 0)
+            rec.likes = int(item.get("likes") or 0)
+            rec.comments = int(item.get("comments") or 0)
+            rec.saved = int(item.get("saved") or 0)
+            rec.shares = int(item.get("shares") or 0)
+            rec.total_interactions = int(item.get("total_interactions") or 0)
+            rec.engagement_score = float(item.get("engagement_score") or 0.0)
+            rec.insights_source = str(item.get("insights_source") or "basic_media")
+            rec.fetched_at = item.get("fetched_at") or now
+        await self.session.commit()
+
+    async def get_ig_insight_snapshots(
+        self, *, limit: int = 30
+    ) -> list[InstagramInsightSnapshot]:
+        """Return cached Instagram insight snapshots ordered by published_at/fetched_at."""
+        stmt = (
+            select(InstagramInsightSnapshot)
+            .order_by(
+                InstagramInsightSnapshot.published_at.desc(),
+                InstagramInsightSnapshot.fetched_at.desc(),
+            )
+            .limit(max(1, limit))
+        )
+        return list((await self.session.execute(stmt)).scalars().all())
+
+    async def delete_non_carousel_ig_insights(self) -> int:
+        """Remove any cached non-Carousel rows (Reels, single Images, Stories) from ig_post_metrics."""
+        stmt = delete(InstagramInsightSnapshot).where(
+            func.upper(InstagramInsightSnapshot.media_type) != "CAROUSEL_ALBUM"
+        )
+        res = await self.session.execute(stmt)
+        await self.session.commit()
+        return int(res.rowcount or 0)
+
+    async def get_latest_ig_insights_sync_time(self) -> Optional[datetime]:
+        """Return most recent snapshot fetched_at timestamp, or None if empty."""
+        stmt = select(func.max(InstagramInsightSnapshot.fetched_at))
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
+    async def get_published_carousel_metadata_map(
+        self, *, limit: int = 50
+    ) -> dict[str, dict[str, str]]:
+        """Map published ig_media_id -> local Carousel domain, topic, audience, and hook."""
+        stmt = (
+            select(
+                GenerationRecord.id,
+                GenerationRecord.ig_media_id,
+                GenerationRecord.plans_json,
+                GenerationRecord.original_input,
+            )
+            .where(
+                GenerationRecord.content_type == "carousel",
+                GenerationRecord.ig_publish_status == "published",
+                GenerationRecord.ig_media_id.is_not(None),
+            )
+            .order_by(GenerationRecord.ig_published_at.desc())
+            .limit(max(1, limit))
+        )
+        rows = (await self.session.execute(stmt)).all()
+        mapping: dict[str, dict[str, str]] = {}
+        for gen_id, media_id, raw_plans, raw_input in rows:
+            mid = str(media_id or "").strip()
+            if not mid:
+                continue
+            domain = ""
+            topic_title = ""
+            hook_summary = ""
+            audience = ""
+            if raw_plans:
+                try:
+                    blob = json.loads(raw_plans)
+                    comp = blob.get("carousel_comparison") or (
+                        (blob.get("content_plan") or {}).get("carousel_comparison")
+                    )
+                    if isinstance(comp, dict):
+                        domain = str(comp.get("domain") or "").strip()
+                        topic_title = str(comp.get("topic_title") or "").strip()
+                        hook_summary = str(comp.get("hook_summary") or "").strip()
+                        audience = str(comp.get("target_audience_segment") or "").strip()
+                    elif isinstance(blob.get("content_plan"), dict):
+                        topic_title = str(blob["content_plan"].get("title") or "").strip()
+                except Exception:
+                    pass
+            if not topic_title and raw_input:
+                topic_title = str(raw_input).strip()[:200]
+            mapping[mid] = {
+                "generation_id": gen_id,
+                "domain": domain,
+                "topic_title": topic_title,
+                "hook_summary": hook_summary,
+                "target_audience_segment": audience,
+            }
+        return mapping

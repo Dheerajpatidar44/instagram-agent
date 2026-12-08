@@ -9,6 +9,11 @@ from app.config import Settings, get_settings
 from app.database.repository import GenerationRepository
 from app.database.session import get_session_factory
 from app.graph.state import GenerationState
+from app.image_processing.story_editorial_renderer import (
+    StoryEditorialRenderer,
+    detect_hero_image_tone,
+    pick_next_rotated_theme,
+)
 from app.image_processing.validator import ImageValidator
 from app.prompts.correction import build_corrected_image_prompt
 from app.schemas.quality import QualityReview, SlideReview
@@ -22,6 +27,28 @@ from app.utils.errors import AppError
 from app.utils.logging import get_logger
 
 logger = get_logger(__name__)
+
+
+def _format_instagram_caption(content_plan: Any, news_meta: Any | None = None) -> str:
+    """Format Instagram post caption + hashtags cleanly for Telegram review and IG publishing."""
+    parts: list[str] = []
+    raw_caption = (getattr(content_plan, "instagram_caption", None) or "").strip()
+    if raw_caption:
+        parts.append(raw_caption)
+    elif news_meta is not None:
+        parts.append(f"{news_meta.title}\n\nSource: {news_meta.source_name}")
+    else:
+        parts.append(getattr(content_plan, "title", "").strip())
+
+    raw_tags = list(getattr(content_plan, "hashtags", None) or [])
+    normalized_tags = [
+        tag if tag.startswith("#") else f"#{tag.lstrip('#')}"
+        for tag in (t.strip() for t in raw_tags)
+        if tag
+    ]
+    if normalized_tags:
+        parts.append(" ".join(normalized_tags[:10]))
+    return "\n\n".join(p for p in parts if p).strip()
 
 
 class WorkflowNodes:
@@ -49,6 +76,7 @@ class WorkflowNodes:
         )
         self.image_gen = image_gen or ImageGenerationService(self.storage, self.settings)
         self.compositor = compositor or CompositorService(self.storage, self.settings)
+        self.story_renderer = StoryEditorialRenderer(self.settings)
         self.quality_service = quality_service or QualityReviewService(
             self.gemini, self.settings
         )
@@ -169,6 +197,22 @@ class WorkflowNodes:
                 for ref, raw in zip(ref_files, ref_bytes_list)
             }
 
+            news_meta = state.get("news_meta")
+            official_bytes = state.get("official_image_bytes")
+            hero_tone_hint = (
+                detect_hero_image_tone(official_bytes) if official_bytes else None
+            )
+            recent_story_themes: list[dict[str, Any]] = []
+            recommended_theme: dict[str, Any] | None = None
+            if state.get("content_type") == "story" and news_meta is not None:
+                factory = get_session_factory()
+                async with factory() as session:
+                    repo = GenerationRepository(session)
+                    recent_story_themes = await repo.get_recent_story_themes(limit=5)
+                recommended_theme = pick_next_rotated_theme(
+                    recent_story_themes, hero_tone_hint=hero_tone_hint
+                )
+
             bundle = await self.visual_planner.plan_unified(
                 original_input=state["original_input"],
                 content_type=state["content_type"],
@@ -178,7 +222,13 @@ class WorkflowNodes:
                 aspect_ratio=state["aspect_ratio"],
                 reference_files=ref_files,
                 ref_bytes=ref_bytes_list,
+                news_meta=news_meta,
+                hero_tone_hint=hero_tone_hint,
+                recent_story_themes=recent_story_themes,
+                recommended_theme=recommended_theme,
             )
+
+            formatted_caption = _format_instagram_caption(bundle.content_plan, news_meta)
 
             factory = get_session_factory()
             async with factory() as session:
@@ -189,6 +239,10 @@ class WorkflowNodes:
                     design_system=bundle.design_system.model_dump(),
                     visual_plans=[vp.model_dump() for vp in bundle.visual_plans],
                 )
+                if formatted_caption:
+                    await repo.update_generation_automation(
+                        gen_id, ig_caption=formatted_caption
+                    )
                 for ref in bundle.references:
                     await repo.update_reference_metadata(
                         ref.reference_id,
@@ -281,18 +335,55 @@ class WorkflowNodes:
             )
 
             try:
-                raw_output = await self.image_gen.generate(payload)
-                raw_bytes = (
-                    raw_output.read_bytes()
-                    if isinstance(raw_output, Path)
-                    else bytes(raw_output)
+                content_plan = state.get("content_plan")
+                story_spec = (
+                    getattr(content_plan, "story_editorial", None)
+                    if content_plan is not None
+                    else None
                 )
-                final_bytes = self.compositor.finalize_slide_bytes(
-                    raw_bytes=raw_bytes,
-                    slide_number=slide_num,
-                    target_width=state["target_width"],
-                    target_height=state["target_height"],
+                is_story_editorial = (
+                    state.get("content_type") == "story"
+                    and story_spec is not None
+                    and slide_num == 1
                 )
+
+                hero_url: str | None = None
+                if is_story_editorial:
+                    official_bytes = state.get("official_image_bytes")
+                    if official_bytes:
+                        raw_bytes = bytes(official_bytes)
+                    else:
+                        raw_output = await self.image_gen.generate(payload)
+                        raw_bytes = (
+                            raw_output.read_bytes()
+                            if isinstance(raw_output, Path)
+                            else bytes(raw_output)
+                        )
+                    hero_url = await self.storage.upload_image_bytes(
+                        generation_id=gen_id,
+                        public_name=f"hero_{slide_num}",
+                        image_bytes=raw_bytes,
+                    )
+                    final_bytes = await self.story_renderer.render_story_card(
+                        spec=story_spec,
+                        hero_image_bytes=raw_bytes,
+                        target_width=state["target_width"],
+                        target_height=state["target_height"],
+                    )
+                else:
+                    raw_output = await self.image_gen.generate(payload)
+                    raw_bytes = (
+                        raw_output.read_bytes()
+                        if isinstance(raw_output, Path)
+                        else bytes(raw_output)
+                    )
+                    final_bytes = self.compositor.finalize_slide_bytes(
+                        raw_bytes=raw_bytes,
+                        slide_number=slide_num,
+                        target_width=state["target_width"],
+                        target_height=state["target_height"],
+                        content_type=state.get("content_type"),
+                    )
                 val = ImageValidator.validate_image_bytes(
                     slide_number=slide_num,
                     image_bytes=final_bytes,
@@ -331,6 +422,7 @@ class WorkflowNodes:
                     gen_id,
                     slide_num,
                     status="completed",
+                    original_generated_path=hero_url,
                     final_image_path=stored_url,
                     clear_error=True,
                 )
@@ -396,6 +488,7 @@ class WorkflowNodes:
                     slide_number=slide_num,
                     target_width=state["target_width"],
                     target_height=state["target_height"],
+                    content_type=state.get("content_type"),
                 )
                 val = ImageValidator.validate_image_bytes(
                     slide_number=slide_num,
@@ -556,6 +649,7 @@ class WorkflowNodes:
                     slide_number=s_num,
                     target_width=state["target_width"],
                     target_height=state["target_height"],
+                    content_type=state.get("content_type"),
                 )
                 val = ImageValidator.validate_image_bytes(
                     slide_number=s_num,
@@ -626,6 +720,16 @@ class WorkflowNodes:
             progress=100,
             error=error_summary,
         )
+
+        news_item_id = state.get("news_item_id")
+        if news_item_id:
+            factory = get_session_factory()
+            async with factory() as session:
+                repo = GenerationRepository(session)
+                await repo.update_news_item_status(
+                    news_item_id,
+                    "generated" if terminal_status != "failed" else "available",
+                )
 
         return {
             "image_generation_status": statuses,

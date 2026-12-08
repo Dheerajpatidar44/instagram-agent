@@ -6,13 +6,16 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.api.automation import router as automation_router
 from app.api.generations import router as generations_router
 from app.api.images import router as images_router
 from app.config import get_settings
 from app.database.session import init_db
 from app.schemas.generation import HealthResponse
+from app.services.telegram_bot_service import get_telegram_bot_service
 from app.utils.errors import AppError
 from app.utils.logging import get_logger, setup_logging
+from app.workers.daily_news_scheduler import get_daily_news_scheduler
 from app.workers.job_manager import get_job_manager
  
 setup_logging()
@@ -23,15 +26,24 @@ logger = get_logger(__name__)
 async def lifespan(_app: FastAPI):
     settings = get_settings()
     await init_db()
+    telegram_bot = get_telegram_bot_service(settings)
+    scheduler = get_daily_news_scheduler(settings)
+    telegram_bot.start_polling()
+    scheduler.start()
     logger.info(
-        "Instagram AI Image Generation Agent started (dev_mock_mode=%s, auth_mode=%s, cloudinary=%s, text_model=%s, image_model=%s)",
+        "Instagram AI Image Generation Agent started (dev_mock_mode=%s, auth_mode=%s, cloudinary=%s, telegram=%s, instagram=%s, scheduler=%s, text_model=%s, image_model=%s)",
         settings.dev_mock_mode,
         settings.auth_mode,
         settings.has_cloudinary_config,
+        settings.telegram_enabled and settings.has_telegram_config,
+        settings.instagram_enabled and settings.has_instagram_config,
+        settings.daily_news_scheduler_enabled,
         settings.text_model,
         settings.image_model,
     )
     yield
+    await scheduler.shutdown()
+    await telegram_bot.shutdown()
     await get_job_manager().shutdown()
 
 
@@ -89,6 +101,9 @@ def create_app() -> FastAPI:
             dev_mock_mode=cfg.dev_mock_mode,
             api_key_configured=cfg.has_auth_configured,
             cloudinary_configured=cfg.has_cloudinary_config,
+            telegram_configured=cfg.has_telegram_config,
+            instagram_configured=cfg.has_instagram_config,
+            daily_news_scheduler_enabled=cfg.daily_news_scheduler_enabled,
             auth_mode=cfg.auth_mode,
             text_model=cfg.text_model,
             image_model=cfg.image_model,
@@ -97,6 +112,7 @@ def create_app() -> FastAPI:
 
     app.include_router(generations_router)
     app.include_router(images_router)
+    app.include_router(automation_router)
     return app
 
 

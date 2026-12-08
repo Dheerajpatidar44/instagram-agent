@@ -5,6 +5,7 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
+from app.schemas.news import NewsSourceSnapshot
 from app.schemas.quality import QualityReview
 
 GenerationStatus = Literal[
@@ -32,6 +33,9 @@ class HealthResponse(BaseModel):
     dev_mock_mode: bool
     api_key_configured: bool
     cloudinary_configured: bool = False
+    telegram_configured: bool = False
+    instagram_configured: bool = False
+    daily_news_scheduler_enabled: bool = False
     auth_mode: str = "gemini_developer_api"
     text_model: str
     image_model: str
@@ -86,6 +90,11 @@ class GenerationResultsResponse(BaseModel):
     quality_results: Optional[QualityReview] = None
     content_plan: Optional[dict[str, Any]] = None
     design_system: Optional[dict[str, Any]] = None
+    news_source: Optional[NewsSourceSnapshot] = None
+    ig_caption: Optional[str] = None
+    approval_status: Optional[str] = None
+    ig_publish_status: Optional[str] = None
+    ig_media_id: Optional[str] = None
     errors: list[str] = Field(default_factory=list)
     download_all_url: Optional[str] = None
 
@@ -108,6 +117,9 @@ class ProjectSummaryItem(BaseModel):
     completed_images: int
     failed_images: int
     thumbnail_url: Optional[str] = None
+    approval_status: Optional[str] = None
+    ig_publish_status: Optional[str] = None
+    ig_media_id: Optional[str] = None
     created_at: datetime
     updated_at: datetime
 

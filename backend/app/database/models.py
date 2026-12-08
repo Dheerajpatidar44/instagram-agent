@@ -2,7 +2,7 @@
 
 from datetime import datetime, timezone
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -31,6 +31,22 @@ class GenerationRecord(Base):
     plans_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     qc_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    news_item_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    news_meta_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    trigger_source: Mapped[str] = mapped_column(String(32), default="web", nullable=False)
+    telegram_chat_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    telegram_review_message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    approval_status: Mapped[str] = mapped_column(String(32), default="none", nullable=False)
+    ig_caption: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ig_publish_status: Mapped[str] = mapped_column(
+        String(32), default="not_published", nullable=False
+    )
+    ig_container_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    ig_media_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    ig_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ig_published_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, nullable=False
     )
@@ -94,3 +110,101 @@ class ReferenceRecord(Base):
     )
 
     generation: Mapped["GenerationRecord"] = relationship(back_populates="references")
+
+
+class NewsDigestRecord(Base):
+    """Represents a daily AI/IT/Tech/Data verified news digest sent for review."""
+
+    __tablename__ = "news_digests"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    digest_date: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    trigger_source: Mapped[str] = mapped_column(String(32), nullable=False)
+    telegram_chat_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    telegram_message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    status: Mapped[str] = mapped_column(String(32), default="created", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+
+    items: Mapped[list["NewsItemRecord"]] = relationship(
+        back_populates="digest",
+        cascade="all, delete-orphan",
+        order_by="NewsItemRecord.rank",
+    )
+
+
+class NewsItemRecord(Base):
+    """Represents a single verified news candidate within a digest."""
+
+    __tablename__ = "news_items"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    digest_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("news_digests.id", ondelete="CASCADE"), index=True
+    )
+    rank: Mapped[int] = mapped_column(Integer, nullable=False)
+    category: Mapped[str] = mapped_column(String(32), nullable=False)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    source_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    source_domain: Mapped[str] = mapped_column(String(128), nullable=False)
+    source_url: Mapped[str] = mapped_column(Text, nullable=False, index=True)
+    canonical_url: Mapped[str] = mapped_column(Text, nullable=False, index=True)
+    published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    verified_facts_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    why_relevant: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    image_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(32), default="available", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+
+    digest: Mapped["NewsDigestRecord"] = relationship(back_populates="items")
+
+
+class TelegramChatStateRecord(Base):
+    """Persists Telegram polling cursor and interactive multi-step edit state."""
+
+    __tablename__ = "telegram_chat_states"
+
+    chat_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    pending_action: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    target_generation_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    target_slide_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_update_id: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+
+
+class InstagramInsightSnapshot(Base):
+    """Stores latest Meta Instagram insights & engagement metrics for published media."""
+
+    __tablename__ = "ig_post_metrics"
+
+    ig_media_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    generation_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    media_type: Mapped[str] = mapped_column(String(32), default="CAROUSEL_ALBUM", nullable=False)
+    media_product_type: Mapped[str] = mapped_column(String(32), default="FEED", nullable=False)
+    domain: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    topic_title: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    caption_excerpt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    permalink: Mapped[str | None] = mapped_column(Text, nullable=True)
+    published_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    views: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    reach: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    likes: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    comments: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    saved: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    shares: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_interactions: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    engagement_score: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    insights_source: Mapped[str] = mapped_column(
+        String(32), default="basic_media", nullable=False
+    )
+    fetched_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )

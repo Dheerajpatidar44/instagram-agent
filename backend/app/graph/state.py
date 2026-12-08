@@ -4,6 +4,7 @@ from typing import Any, Literal, TypedDict
 
 from app.schemas.content_plan import ContentPlan, ContentUnderstanding
 from app.schemas.design_system import DesignSystem
+from app.schemas.news import NewsSourceSnapshot
 from app.schemas.quality import QualityReview
 from app.schemas.request import ContentType, UploadedReferenceInput
 from app.schemas.visual_plan import ReferenceMetadata, SlideVisualPlan
@@ -24,6 +25,11 @@ class GenerationState(TypedDict, total=False):
     reference_images: list[UploadedReferenceInput]
     reference_metadata: list[ReferenceMetadata]
     reference_bytes_map: dict[str, bytes]
+    news_item_id: str | None
+    news_meta: NewsSourceSnapshot | None
+    official_image_bytes: bytes | None
+    trigger_source: str
+    telegram_chat_id: str | None
 
     content_understanding: ContentUnderstanding | None
     content_plan: ContentPlan | None
