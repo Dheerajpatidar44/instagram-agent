@@ -4,13 +4,14 @@ import json
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.database.models import (
     GenerationImageRecord,
     GenerationRecord,
+    InstagramInsightSnapshot,
     NewsDigestRecord,
     NewsItemRecord,
     ReferenceRecord,
@@ -635,3 +636,117 @@ class GenerationRepository:
             if topic_title:
                 topics.append({"domain": domain, "topic_title": topic_title})
         return topics
+
+    async def upsert_ig_insight_snapshots(self, snapshots: list[dict[str, Any]]) -> None:
+        """Insert or update cached Instagram media insight snapshots."""
+        now = datetime.now(timezone.utc)
+        for item in snapshots:
+            media_id = str(item.get("ig_media_id") or "").strip()
+            if not media_id:
+                continue
+            rec = await self.session.get(InstagramInsightSnapshot, media_id)
+            if not rec:
+                rec = InstagramInsightSnapshot(ig_media_id=media_id)
+                self.session.add(rec)
+            rec.generation_id = item.get("generation_id")
+            rec.media_type = str(item.get("media_type") or "CAROUSEL_ALBUM")
+            rec.media_product_type = str(item.get("media_product_type") or "FEED")
+            rec.domain = item.get("domain")
+            rec.topic_title = item.get("topic_title")
+            rec.caption_excerpt = item.get("caption_excerpt")
+            rec.permalink = item.get("permalink")
+            rec.published_at = item.get("published_at")
+            rec.views = int(item.get("views") or 0)
+            rec.reach = int(item.get("reach") or 0)
+            rec.likes = int(item.get("likes") or 0)
+            rec.comments = int(item.get("comments") or 0)
+            rec.saved = int(item.get("saved") or 0)
+            rec.shares = int(item.get("shares") or 0)
+            rec.total_interactions = int(item.get("total_interactions") or 0)
+            rec.engagement_score = float(item.get("engagement_score") or 0.0)
+            rec.insights_source = str(item.get("insights_source") or "basic_media")
+            rec.fetched_at = item.get("fetched_at") or now
+        await self.session.commit()
+
+    async def get_ig_insight_snapshots(
+        self, *, limit: int = 30
+    ) -> list[InstagramInsightSnapshot]:
+        """Return cached Instagram insight snapshots ordered by published_at/fetched_at."""
+        stmt = (
+            select(InstagramInsightSnapshot)
+            .order_by(
+                InstagramInsightSnapshot.published_at.desc(),
+                InstagramInsightSnapshot.fetched_at.desc(),
+            )
+            .limit(max(1, limit))
+        )
+        return list((await self.session.execute(stmt)).scalars().all())
+
+    async def delete_non_carousel_ig_insights(self) -> int:
+        """Remove any cached non-Carousel rows (Reels, single Images, Stories) from ig_post_metrics."""
+        stmt = delete(InstagramInsightSnapshot).where(
+            func.upper(InstagramInsightSnapshot.media_type) != "CAROUSEL_ALBUM"
+        )
+        res = await self.session.execute(stmt)
+        await self.session.commit()
+        return int(res.rowcount or 0)
+
+    async def get_latest_ig_insights_sync_time(self) -> Optional[datetime]:
+        """Return most recent snapshot fetched_at timestamp, or None if empty."""
+        stmt = select(func.max(InstagramInsightSnapshot.fetched_at))
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
+    async def get_published_carousel_metadata_map(
+        self, *, limit: int = 50
+    ) -> dict[str, dict[str, str]]:
+        """Map published ig_media_id -> local Carousel domain, topic, audience, and hook."""
+        stmt = (
+            select(
+                GenerationRecord.id,
+                GenerationRecord.ig_media_id,
+                GenerationRecord.plans_json,
+                GenerationRecord.original_input,
+            )
+            .where(
+                GenerationRecord.content_type == "carousel",
+                GenerationRecord.ig_publish_status == "published",
+                GenerationRecord.ig_media_id.is_not(None),
+            )
+            .order_by(GenerationRecord.ig_published_at.desc())
+            .limit(max(1, limit))
+        )
+        rows = (await self.session.execute(stmt)).all()
+        mapping: dict[str, dict[str, str]] = {}
+        for gen_id, media_id, raw_plans, raw_input in rows:
+            mid = str(media_id or "").strip()
+            if not mid:
+                continue
+            domain = ""
+            topic_title = ""
+            hook_summary = ""
+            audience = ""
+            if raw_plans:
+                try:
+                    blob = json.loads(raw_plans)
+                    comp = blob.get("carousel_comparison") or (
+                        (blob.get("content_plan") or {}).get("carousel_comparison")
+                    )
+                    if isinstance(comp, dict):
+                        domain = str(comp.get("domain") or "").strip()
+                        topic_title = str(comp.get("topic_title") or "").strip()
+                        hook_summary = str(comp.get("hook_summary") or "").strip()
+                        audience = str(comp.get("target_audience_segment") or "").strip()
+                    elif isinstance(blob.get("content_plan"), dict):
+                        topic_title = str(blob["content_plan"].get("title") or "").strip()
+                except Exception:
+                    pass
+            if not topic_title and raw_input:
+                topic_title = str(raw_input).strip()[:200]
+            mapping[mid] = {
+                "generation_id": gen_id,
+                "domain": domain,
+                "topic_title": topic_title,
+                "hook_summary": hook_summary,
+                "target_audience_segment": audience,
+            }
+        return mapping

@@ -28,6 +28,10 @@ from app.schemas.carousel_comparison import (
 )
 from app.schemas.news import CaptionRewriteOutput
 from app.services.gemini_service import GeminiService
+from app.services.instagram_insights_service import (
+    CarouselPerformanceSummary,
+    InstagramInsightsService,
+)
 from app.services.storage_service import StorageService
 from app.utils.errors import AppError, ConflictAppError, NotFoundAppError
 from app.utils.file_utils import generate_prefixed_id
@@ -48,23 +52,28 @@ class CarouselResearchService:
         gemini: GeminiService | None = None,
         storage: StorageService | None = None,
         renderer: CarouselComparisonRenderer | None = None,
+        insights_service: InstagramInsightsService | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.gemini = gemini or GeminiService(self.settings)
         self.storage = storage or StorageService(self.settings)
         self.renderer = renderer or CarouselComparisonRenderer(self.settings)
+        self.insights_service = insights_service or InstagramInsightsService(self.settings)
 
     def configure(self, settings: Settings) -> None:
         self.settings = settings
         self.gemini.settings = settings
         self.storage.settings = settings
         self.renderer.settings = settings
+        self.insights_service.settings = settings
 
     @staticmethod
     def select_next_role_pillar(
-        recent_topics: list[dict[str, str]], topic_hint: str | None = None
+        recent_topics: list[dict[str, str]],
+        topic_hint: str | None = None,
+        performance_summary: CarouselPerformanceSummary | None = None,
     ) -> dict[str, str]:
-        """Rotate across Data Analytics, Business Analytics, MIS Executive, Data Science, and Tech Roles."""
+        """Rotate across role tracks with 70/30 performance exploitation when insights exist."""
         if topic_hint and topic_hint.strip():
             hint_low = topic_hint.lower()
             for pillar in CAROUSEL_ROLE_PILLARS:
@@ -73,8 +82,9 @@ class CarouselResearchService:
                     return dict(pillar)
 
         recent_domains = [t.get("domain", "").lower() for t in recent_topics]
+        last_domain = recent_domains[0] if recent_domains else ""
 
-        def _rank(pillar: dict[str, str]) -> tuple[int, int]:
+        def _recency_rank(pillar: dict[str, str]) -> tuple[int, int]:
             dom = pillar["domain"].lower()
             try:
                 last_seen = recent_domains.index(dom)
@@ -84,7 +94,85 @@ class CarouselResearchService:
             idx = CAROUSEL_ROLE_PILLARS.index(pillar)
             return (recency_penalty, idx)
 
-        return dict(min(CAROUSEL_ROLE_PILLARS, key=_rank))
+        exploit_slot = (len(recent_topics) % 10) < 7
+        if (
+            exploit_slot
+            and performance_summary is not None
+            and performance_summary.has_enough_data
+            and performance_summary.domain_rankings
+        ):
+            score_map = {
+                dom.lower(): avg_score
+                for dom, avg_score, _cnt in performance_summary.domain_rankings
+            }
+            candidates = [
+                p for p in CAROUSEL_ROLE_PILLARS if p["domain"].lower() != last_domain
+            ] or list(CAROUSEL_ROLE_PILLARS)
+
+            def _exploit_rank(pillar: dict[str, str]) -> tuple[float, int, int]:
+                dom = pillar["domain"].lower()
+                perf = score_map.get(dom, 0.0)
+                rec_pen, idx = _recency_rank(pillar)
+                # Higher performance wins; slight recency tie-breaker prevents staleness
+                return (-perf, rec_pen, idx)
+
+            return dict(min(candidates, key=_exploit_rank))
+
+        return dict(min(CAROUSEL_ROLE_PILLARS, key=_recency_rank))
+
+    @staticmethod
+    def _format_performance_context(
+        summary: CarouselPerformanceSummary | None,
+        chosen_domain: str,
+        *,
+        exploit_slot: bool,
+    ) -> tuple[str | None, str | None]:
+        """Build prompt guidance & concise Telegram attribution from Instagram insights."""
+        if summary is None or not summary.top_winners:
+            return None, None
+
+        lines: list[str] = [
+            "Live Instagram Performance Feedback (USE TO GUIDE DEPTH & ANGLE — NEVER REPEAT TOPICS):"
+        ]
+        for idx, item in enumerate(summary.top_winners[:3], start=1):
+            metrics_str = (
+                f"Reach {item.reach:,}, Views {item.views:,}, Saved {item.saved:,} ({item.save_rate_pct}%), Shares {item.shares:,}"
+                if item.reach > 0
+                else f"Likes {item.likes:,}, Comments {item.comments:,}"
+            )
+            lines.append(
+                f"- Top Winner #{idx} [{item.domain}]: \"{item.topic_title}\" ({metrics_str})"
+            )
+
+        if summary.weak_performers:
+            weak_titles = "; ".join(
+                f'"{w.topic_title}" (Reach {w.reach:,}, Saved {w.saved:,})'
+                for w in summary.weak_performers[:2]
+            )
+            lines.append(
+                f"- Lower-Performing Angles (avoid generic/low-utility framing like these): {weak_titles}"
+            )
+
+        lines.append(
+            "- STRICT ANTI-REPEAT RULE: NEVER repeat, copy, or paraphrase any winning or recent topic above. "
+            "Use the top-performing Carousels as inspiration to create a RELATED, BRAND-NEW topic "
+            "(matching their simplicity, beginner-friendly clarity, and relatable pain points)."
+        )
+
+        top_win = summary.top_winners[0]
+        mode_tag = "70% winner-track focus" if (summary.has_enough_data and exploit_slot) else "30% fresh exploration"
+        if summary.domain_rankings:
+            lead_dom, lead_score, _ = summary.domain_rankings[0]
+            note = (
+                f"Insight-guided ({mode_tag}): Track={chosen_domain}; "
+                f"Top performer={lead_dom} (Score {lead_score}, Best Reach {top_win.reach:,}, Saved {top_win.saved:,})"
+            )
+        else:
+            note = (
+                f"Insight-guided: Top post \"{top_win.topic_title[:60]}\" "
+                f"(Reach {top_win.reach:,}, Saved {top_win.saved:,})"
+            )
+        return "\n".join(lines), note
 
     @staticmethod
     def _clean_slide_copy(text: str) -> str:
@@ -176,17 +264,36 @@ class CarouselResearchService:
         recent_topics: list[dict[str, str]],
         topic_hint: str | None = None,
         extra_avoid: list[str] | None = None,
-    ) -> CarouselComparisonScript:
+    ) -> tuple[CarouselComparisonScript, str | None]:
         avoid = [t["topic_title"] for t in recent_topics if t.get("topic_title")]
         if extra_avoid:
             avoid = [*extra_avoid, *avoid]
-        pillar = self.select_next_role_pillar(recent_topics, topic_hint=topic_hint)
+
+        perf_summary: CarouselPerformanceSummary | None = None
+        if self.settings.instagram_insights_enabled:
+            try:
+                perf_summary = await self.insights_service.get_performance_summary(
+                    sync_if_stale=True
+                )
+            except Exception as exc:
+                logger.debug("Carousel insights lookup skipped safely: %s", exc)
+
+        pillar = self.select_next_role_pillar(
+            recent_topics,
+            topic_hint=topic_hint,
+            performance_summary=perf_summary,
+        )
+        exploit_slot = (len(recent_topics) % 10) < 7
+        perf_context, strategy_note = self._format_performance_context(
+            perf_summary, pillar["domain"], exploit_slot=exploit_slot
+        )
 
         pitch_prompt = build_carousel_topic_pitch_prompt(
             target_domain=pillar["domain"],
             domain_focus=pillar["focus"],
             avoid_topics=avoid,
             topic_hint=topic_hint,
+            performance_context=perf_context,
         )
         pitch = await self.gemini.generate_structured(
             prompt=pitch_prompt,
@@ -212,7 +319,7 @@ class CarouselResearchService:
             temperature=0.45,
             thinking_budget=0,
         )
-        return self.enforce_cta_slide(raw_script, lock_brand_colors=True)
+        return self.enforce_cta_slide(raw_script, lock_brand_colors=True), strategy_note
 
     @staticmethod
     def _build_plans_blob(script: CarouselComparisonScript) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
@@ -279,9 +386,13 @@ class CarouselResearchService:
             repo = GenerationRepository(session)
             recent = await repo.get_recent_carousel_topics(limit=25)
 
-        script = await self._research_script(recent_topics=recent, topic_hint=topic_hint)
+        script, strategy_note = await self._research_script(
+            recent_topics=recent, topic_hint=topic_hint
+        )
         gen_id = generate_prefixed_id("car")
         content_plan, design_sys, visual_plans = self._build_plans_blob(script)
+        if strategy_note:
+            content_plan["insight_strategy_note"] = strategy_note
         caption = self.format_instagram_caption(script)
 
         async with factory() as session:
@@ -321,12 +432,14 @@ class CarouselResearchService:
                 except Exception:
                     pass
 
-        script = await self._research_script(
+        script, strategy_note = await self._research_script(
             recent_topics=recent,
             topic_hint=topic_hint,
             extra_avoid=[prev_title] if prev_title else None,
         )
         content_plan, design_sys, visual_plans = self._build_plans_blob(script)
+        if strategy_note:
+            content_plan["insight_strategy_note"] = strategy_note
         caption = self.format_instagram_caption(script)
         async with factory() as session:
             repo = GenerationRepository(session)

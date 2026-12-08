@@ -23,7 +23,7 @@ logger = get_logger(__name__)
 
 _CAROUSEL_FONT_CSS: dict[CarouselFontPair, tuple[str, int]] = {
     "modern_sans": ('"Segoe UI", "Inter", "Plus Jakarta Sans", Arial, sans-serif', 800),
-    "rounded_clean": ('"Trebuchet MS", "Nunito", "Segoe UI", Arial, sans-serif', 700),
+    "rounded_clean": ('"Nunito", "Poppins", "Segoe UI Rounded", "Trebuchet MS", Arial, sans-serif', 800),
     "editorial_serif": ('"Georgia", "Cambria", "Playfair Display", serif', 700),
     "condensed_tech": ('"Bahnschrift", "Oswald", "Segoe UI", sans-serif', 700),
     "geometric_bold": ('"Verdana", "Montserrat", "Segoe UI", sans-serif', 800),
@@ -79,17 +79,18 @@ def _build_mark_svgs(design: CarouselDesignSpec) -> tuple[str, str]:
         )
         return x_svg, ok_svg
 
-    # Default: classic_hand crisp brush look matching reference screenshots
+    # Default: classic_hand bold brush X + chunky rounded checkmark matching reference look
     x_svg = (
         f'<svg class="mark-svg" viewBox="0 0 120 120" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">'
-        f'<path d="M26 24 C45 45, 76 74, 96 98" stroke="{w_col}" stroke-width="{stroke}" stroke-linecap="round" fill="none"/>'
-        f'<path d="M94 20 C70 48, 48 75, 22 98" stroke="{w_col}" stroke-width="{max(10, stroke - 1)}" stroke-linecap="round" fill="none"/>'
+        f'<path d="M22 20 C44 43, 76 75, 100 100" stroke="{w_col}" stroke-width="{stroke}" stroke-linecap="round" fill="none"/>'
+        f'<path d="M98 18 C72 47, 47 74, 18 100" stroke="{w_col}" stroke-width="{max(14, stroke - 1)}" stroke-linecap="round" fill="none"/>'
+        f'<path d="M28 16 L94 94 M90 16 L24 94" stroke="{w_col}" stroke-width="5" stroke-linecap="round" opacity="0.55" fill="none"/>'
         f"</svg>"
     )
     ok_svg = (
         f'<svg class="mark-svg" viewBox="0 0 120 120" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">'
-        f'<path d="M18 62 L46 92 L102 24" stroke="{r_col}" stroke-width="{min(34, stroke + 4)}" stroke-linecap="round" stroke-linejoin="round" fill="none"/>'
-        f"</svg>"
+        f'<path d="M16 62 L46 93 L104 22" stroke="{r_col}" stroke-width="{min(34, stroke + 5)}" stroke-linecap="round" stroke-linejoin="round" fill="none"/>'
+        f"</svg>" 
     )
     return x_svg, ok_svg
 
@@ -132,20 +133,20 @@ def build_carousel_comparison_html(
     footer_reserve = (footer_size + 26) if handle_text else 20
     band_gap = 12
     band_h = (height - 32 - footer_reserve - band_gap) // 2
-    base_font_px = max(34, min(70, d.font_size_px))
-    icon_px = max(64, min(144, d.icon_size_px))
+    base_font_px = max(34, min(84, d.font_size_px))
+    icon_px = max(64, min(160, d.icon_size_px))
 
     auto_fit_js = """<script>
 (() => {
   document.querySelectorAll('.copy-box').forEach((box) => {
     const p = box.querySelector('.copy-text');
     if (!p) return;
-    let size = parseFloat(getComputedStyle(p).fontSize) || 56;
-    const minSize = 26;
+    let size = parseFloat(getComputedStyle(p).fontSize) || 66;
+    const minSize = 42;
     while (size > minSize && (box.scrollHeight > box.clientHeight + 2 || p.scrollWidth > box.clientWidth + 2)) {
       size -= 2;
       p.style.fontSize = size + 'px';
-      p.style.lineHeight = size >= 44 ? '1.13' : '1.18';
+      p.style.lineHeight = size >= 50 ? '1.14' : '1.18';
     }
   });
 })();
@@ -155,6 +156,8 @@ def build_carousel_comparison_html(
 <html>
 <head>
 <meta charset="utf-8" />
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Nunito:wght@700;800;900&family=Poppins:wght@600;700;800&display=swap" />
 <style>
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
   html, body {{
@@ -227,11 +230,12 @@ def build_carousel_comparison_html(
     overflow: hidden;
   }}
   .copy-text {{
+    width: 100%;
     font-family: {font_css};
     font-size: {base_font_px}px;
-    line-height: 1.12;
+    line-height: 1.14;
     font-weight: {font_weight};
-    letter-spacing: -0.8px;
+    letter-spacing: -0.4px;
     word-wrap: break-word;
   }}
   .wrong-copy {{ color: {html.escape(d.wrong_color or "#D91414")}; }}

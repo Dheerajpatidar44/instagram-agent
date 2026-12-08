@@ -579,7 +579,7 @@ class GeminiService:
                 f"{domain} Interview Mistakes That Cost Freshers Offers",
                 f"{domain} Metrics vs Business Impact Comparison",
                 f"{domain} Daily Workflow Mistakes Beginners Make",
-                f"Real {domain} Concepts Tier 1 & Tier 2 Freshers Confuse",
+                f"Real {domain} Concepts Beginners Confuse",
             ]
             chosen = (
                 focus_m.group(1).strip()
@@ -588,7 +588,7 @@ class GeminiService:
             )
             return CarouselTopicPitch(
                 domain=domain,
-                target_audience_segment="Beginners & job seekers in Tier 1 & Tier 2 cities",
+                target_audience_segment="Beginners, freshers & job seekers",
                 topic_title=chosen,
                 target_angle=f"Practical {domain} mindset shift helping freshers stand out in interviews.",
                 sub_concepts=[
@@ -616,12 +616,12 @@ class GeminiService:
                     wrong_text=(
                         "If you're not following us, you're probably never going to see us again."
                         if i == 10
-                        else f"I just memorize tools without knowing why {domain} uses concept {i}."
+                        else f"Guessing {domain} step {i} blindly"
                     ),
                     right_text=(
                         "If you are, then Congratulations! You're growing every day..."
                         if i == 10
-                        else f"I focus on business impact and real metrics when applying concept {i}."
+                        else f"Solving {domain} step {i} with clear business logic"
                     ),
                 )
                 for i in range(1, 11)
@@ -630,12 +630,12 @@ class GeminiService:
             return CarouselComparisonScript(
                 domain=domain,
                 topic_title=topic,
-                target_audience_segment="Beginners & job seekers in Tier 1 & Tier 2 cities",
+                target_audience_segment="Beginners, freshers & job seekers",
                 hook_summary=f"Practical {domain} shifts every beginner and job seeker needs.",
                 design_spec=CarouselDesignSpec(),
                 slides=slides,
                 instagram_caption=(
-                    f"📊 Save this {domain} checklist before your next Tier 1 / Tier 2 interview!\n\n"
+                    f"📊 Save this {domain} checklist before your next interview!\n\n"
                     "💡 Small phrasing & mindset upgrades make a massive difference on Day 1."
                 ),
                 hashtags=(

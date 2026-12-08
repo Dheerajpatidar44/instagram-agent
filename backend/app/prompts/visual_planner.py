@@ -42,7 +42,7 @@ def _build_news_context_section(
     if hero_tone_hint == "light":
         tone_guidance = (
             "\n  * OFFICIAL PHOTO TONE DETECTED: BRIGHT / WHITE BACKGROUND! Prefer a clean light editorial palette "
-            "(`layout_archetype='split_editorial'` or `'top_fade_editorial'`, bright light `bg_color` like `#F7F3EE`, `#F4F6FA`, `#FAF8F5`, `#F1F5F9`, "
+            "(`layout_archetype='top_fade_editorial'`, bright light `bg_color` like `#F7F3EE`, `#F4F6FA`, `#FAF8F5`, `#F1F5F9`, "
             "high-contrast dark ink `text_color` & `body_color` like `#081229` / `#18181B`) so the top image blends cleanly."
         )
     elif hero_tone_hint == "dark":
@@ -61,8 +61,8 @@ def _build_news_context_section(
         rotation_guidance += f"\n  * VARIETY REQUIREMENT — Recent Stories already used: [{recent_summary}]. Choose a fresh color mood and font pairing that differs from the immediately preceding Story!"
     if recommended_theme:
         rotation_guidance += (
-            "\n  * Suggested Non-Repeating Direction (adapt colors & fonts creatively to fit the news topic while keeping Hero-Top readability): "
-            f"`layout_archetype='{recommended_theme['layout_archetype']}'`, "
+            "\n  * Suggested Non-Repeating Direction (adapt colors & fonts creatively to fit the news topic while keeping Hero-Top overlay readability): "
+            "`layout_archetype='top_fade_editorial'`, "
             f"`font_pair='{recommended_theme['font_pair']}'`, "
             f"`bg_color='{recommended_theme['bg_color']}'`, "
             f"`text_color='{recommended_theme['text_color']}'`, "
@@ -78,14 +78,14 @@ Verified News Source Context (STRICT FACT-LOCKING ACTIVE):
 - Verified Facts (ONLY use facts listed below; NEVER invent numbers, benchmarks, quotes, or dates):
 {facts_bullets}
 {excerpt_block}- REQUIRED `story_editorial` FIELD: Populate `story_editorial` (`StoryEditorialSpec`) with clean Hero-Top editorial structure and dynamic topic-matched styling:{rotation_guidance}{tone_guidance}
-  * `layout_archetype`: Use ONLY clean edge-to-edge top-photo framing — alternate naturally between `"top_fade_editorial"` (smooth bottom photo fade into canvas) and `"split_editorial"` (crisp clean boundary between top photo and lower typography); always keep `text_align="left"` and put the image at the top with headline + body below. Never use boxed middle cards or full-screen overlay clutter.
+  * `layout_archetype`: Default to `"top_fade_editorial"` (smooth half-screen bottom photo fade/overlay into the canvas) for initial Stories; always keep `text_align="left"` and put the image at the top with headline + body below. Never use boxed middle cards or full-screen overlay clutter.
   * `font_pair`: rotate dynamically across `"modern_sans"`, `"editorial_serif"`, `"condensed_tech"`, and `"punchy_geometric"` matching the topic tone (e.g., `"editorial_serif"` for hardware/business/policy/analysis, `"modern_sans"` or `"condensed_tech"` for AI/security/cloud, `"punchy_geometric"` for consumer tech launches).
   * Dynamic Colors (`bg_color`, `text_color`, `body_color`, `accent_color`): freely pick rich, harmonious high-contrast colors suited to the topic; on dark backgrounds always use crisp `#FFFFFF` for `text_color` and `body_color`.
   * Clean Large Typography & Balanced Spacing (`hero_height_pct`, `headline_size_px`, `body_size_px`, `content_gap_px`, `logo_gap_px`): set bold readable text (`headline_size_px` 84–94, `body_size_px` 40–46, `hero_height_pct` 44–50, `content_gap_px` 22–28, `logo_gap_px` 40–54, `logo_bottom_margin_px` 95–120) so the hero photo, large text, and bottom logo sit cleanly without wasted empty space.
   * `headline`: 4-8 punchy words (NO `"TECH NEWS"`, NO `"Source:"`, NO colons with labels).
   * `headline_highlights`: `[]` by default so headline color stays clean and uniform.
   * `callout_pill`: `null` (do NOT add skewed badge stickers on Stories unless explicitly requested).
-  * `body_paragraphs`: 1 or 2 clear, crisp paragraphs totaling <= 38 words strictly from the verified facts.
+  * `body_paragraphs`: 1 or 2 clear, crisp paragraphs totaling <= 45-58 words strictly from the verified facts.
   * `body_highlights`: `[]` by default so body copy reads cleanly with uniform crisp contrast.
   * `top_visual_prompt`: Text-free, subject-specific editorial visual prompt depicting the actual company, product, hardware, software environment, or real human workflow in the news (clean edge-to-edge composition with upper breathing room; zero text, zero logos, zero wireframe cubes, zero generic diagonal neon streaks).
 - Also set `slides[0].render_text_in_image = false` and `slides[0].image_prompt = story_editorial.top_visual_prompt`.

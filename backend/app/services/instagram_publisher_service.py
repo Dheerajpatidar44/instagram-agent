@@ -29,6 +29,45 @@ from app.utils.logging import get_logger
 logger = get_logger(__name__)
 
 
+def resolve_graph_base_url(api_version: str, access_token: str = "") -> str:
+    """Resolve Meta Graph API base URL for Instagram Login (IGAA) vs Facebook Login (EAA)."""
+    ver = (api_version or "v22.0").strip().lstrip("/")
+    if is_instagram_login_token(access_token):
+        return f"https://graph.instagram.com/{ver}"
+    return f"https://graph.facebook.com/{ver}"
+
+
+async def graph_get_json(
+    client: httpx.AsyncClient,
+    api_version: str,
+    path: str,
+    params: dict[str, Any],
+) -> dict[str, Any]:
+    """Execute a GET request against the resolved Meta Graph API endpoint."""
+    token = str(params.get("access_token") or "")
+    url = f"{resolve_graph_base_url(api_version, token)}/{path.lstrip('/')}"
+    resp = await client.get(url, params=params)
+    try:
+        payload = resp.json()
+    except Exception:
+        payload = {"raw_text": resp.text}
+
+    if resp.status_code >= 400 or "error" in payload:
+        err_info = payload.get("error") if isinstance(payload, dict) else None
+        detail = (
+            err_info.get("message")
+            if isinstance(err_info, dict)
+            else str(payload)
+        )
+        raise AppError(
+            f"Meta Graph API error ({resp.status_code}): {detail}",
+            user_message=f"Instagram API request failed: {detail}",
+            category=ErrorCategory.NETWORK_ERROR,
+            status_code=502,
+        )
+    return payload
+
+
 class InstagramPublisherService:
     """Publishes approved Stories and Carousels to Instagram via Meta Graph API."""
 
@@ -64,10 +103,9 @@ class InstagramPublisherService:
         return url
 
     def _base_graph_url(self, access_token: str = "") -> str:
-        ver = (self.settings.instagram_graph_api_version or "v22.0").strip().lstrip("/")
-        if is_instagram_login_token(access_token):
-            return f"https://graph.instagram.com/{ver}"
-        return f"https://graph.facebook.com/{ver}"
+        return resolve_graph_base_url(
+            self.settings.instagram_graph_api_version, access_token
+        )
 
     async def _post_form(
         self, client: httpx.AsyncClient, path: str, data: dict[str, Any]
@@ -98,28 +136,9 @@ class InstagramPublisherService:
     async def _get_json(
         self, client: httpx.AsyncClient, path: str, params: dict[str, Any]
     ) -> dict[str, Any]:
-        token = str(params.get("access_token") or "")
-        url = f"{self._base_graph_url(token)}/{path.lstrip('/')}"
-        resp = await client.get(url, params=params)
-        try:
-            payload = resp.json()
-        except Exception:
-            payload = {"raw_text": resp.text}
-
-        if resp.status_code >= 400 or "error" in payload:
-            err_info = payload.get("error") if isinstance(payload, dict) else None
-            detail = (
-                err_info.get("message")
-                if isinstance(err_info, dict)
-                else str(payload)
-            )
-            raise AppError(
-                f"Meta Graph API error ({resp.status_code}): {detail}",
-                user_message=f"Instagram status check failed: {detail}",
-                category=ErrorCategory.NETWORK_ERROR,
-                status_code=502,
-            )
-        return payload
+        return await graph_get_json(
+            client, self.settings.instagram_graph_api_version, path, params
+        )
 
     async def _wait_for_container_ready(
         self,

@@ -2,7 +2,7 @@
 
 from datetime import datetime, timezone
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -175,4 +175,36 @@ class TelegramChatStateRecord(Base):
     last_update_id: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+
+
+class InstagramInsightSnapshot(Base):
+    """Stores latest Meta Instagram insights & engagement metrics for published media."""
+
+    __tablename__ = "ig_post_metrics"
+
+    ig_media_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    generation_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    media_type: Mapped[str] = mapped_column(String(32), default="CAROUSEL_ALBUM", nullable=False)
+    media_product_type: Mapped[str] = mapped_column(String(32), default="FEED", nullable=False)
+    domain: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    topic_title: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    caption_excerpt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    permalink: Mapped[str | None] = mapped_column(Text, nullable=True)
+    published_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    views: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    reach: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    likes: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    comments: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    saved: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    shares: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_interactions: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    engagement_score: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    insights_source: Mapped[str] = mapped_column(
+        String(32), default="basic_media", nullable=False
+    )
+    fetched_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
     )

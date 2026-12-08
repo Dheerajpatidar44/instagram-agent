@@ -23,11 +23,11 @@ CarouselIconStyle = Literal[
 class CarouselDesignSpec(BaseModel):
     """Global typography, icon styling, and footer tokens shared across all 10 Carousel slides."""
 
-    font_pair: CarouselFontPair = "modern_sans"
+    font_pair: CarouselFontPair = "rounded_clean"
     icon_style: CarouselIconStyle = "classic_hand"
-    icon_stroke_width: int = Field(default=18, ge=10, le=34)
-    icon_size_px: int = Field(default=106, ge=64, le=144)
-    font_size_px: int = Field(default=56, ge=34, le=70)
+    icon_stroke_width: int = Field(default=24, ge=10, le=34)
+    icon_size_px: int = Field(default=126, ge=64, le=160)
+    font_size_px: int = Field(default=66, ge=34, le=84)
     wrong_color: str = "#D91414"
     right_color: str = "#149E1A"
     footer_handle: str = "@iotaacademy.in"
@@ -43,21 +43,21 @@ class ComparisonSlideItem(BaseModel):
         description="Short 2-5 word internal/preview concept label (e.g., 'The Range Trap', 'VLOOKUP vs XLOOKUP')."
     )
     wrong_text: str = Field(
-        description="Relatable beginner/job-seeker mistake or weak phrasing for the red X half (5-16 words)."
+        description="Short, relatable beginner mistake or common misconception for the red X half (4-9 words, simple plain English)."
     )
     right_text: str = Field(
-        description="Actionable practitioner truth, rule, or interview-ready phrasing for the green checkmark half (8-24 words)."
+        description="Short, practical, easy-to-understand fix for the green checkmark half (5-12 words, simple plain English)."
     )
 
 
 class CarouselTopicPitch(BaseModel):
-    """Stage 1 Gemini topic research pitch anchored to Tier 1 & Tier 2 beginners/job seekers."""
+    """Stage 1 Gemini topic research pitch anchored to beginners, freshers, and job seekers."""
 
     domain: str = Field(
         description="Role pillar (e.g., 'Data Analytics', 'Business Analytics', 'MIS Executive', 'Data Science', 'Tech Roles & Interviews')."
     )
     target_audience_segment: str = Field(
-        description="Specific segment inside Tier 1 & Tier 2 city beginners, freshers, or job seekers."
+        description="Specific segment inside beginners, freshers, or job seekers (e.g., 'Freshers preparing for analyst interviews')."
     )
     topic_title: str = Field(
         description="Sharp educational Carousel theme title with zero fluff."
@@ -77,7 +77,7 @@ class CarouselComparisonScript(BaseModel):
 
     domain: str
     topic_title: str
-    target_audience_segment: str = "Beginners & job seekers in Tier 1 & Tier 2 cities"
+    target_audience_segment: str = "Beginners, freshers & job seekers"
     hook_summary: str = Field(
         description="One-sentence summary of Slide 1's scroll-stopping hook."
     )
@@ -88,7 +88,7 @@ class CarouselComparisonScript(BaseModel):
         description="Exactly 10 comparison slides ordered 1..10.",
     )
     instagram_caption: str = Field(
-        description="Engaging, emoji-rich practical Instagram caption speaking directly to Tier 1 & Tier 2 beginners and job seekers."
+        description="Engaging, emoji-rich practical Instagram caption speaking directly to beginners, freshers, and job seekers."
     )
     hashtags: list[str] = Field(
         default_factory=list,

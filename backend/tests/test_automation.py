@@ -1557,7 +1557,11 @@ async def test_telegram_api_call_auto_retry_on_connect_error(monkeypatch):
 async def test_carousel_research_tier_audience_rotation_and_locked_cta(
     initialized_db, monkeypatch
 ):
-    from app.prompts.carousel_comparison import build_carousel_topic_pitch_prompt
+    from app.prompts.carousel_comparison import (
+        build_carousel_script_prompt,
+        build_carousel_topic_pitch_prompt,
+    )
+    from app.schemas.carousel_comparison import CarouselTopicPitch
     from app.services.carousel_research_service import CarouselResearchService
 
     monkeypatch.setenv("DEV_MOCK_MODE", "true")
@@ -1568,8 +1572,25 @@ async def test_carousel_research_tier_audience_rotation_and_locked_cta(
         target_domain="MIS Executive",
         domain_focus="Automated MIS reporting, XLOOKUP, Pivot tables",
     )
-    assert "Tier 1 & Tier 2" in pitch_prompt
+    assert "Tier 1" not in pitch_prompt and "Tier 2" not in pitch_prompt
+    assert "Beginners, freshers" in pitch_prompt
     assert "MIS Executive" in pitch_prompt
+
+    dummy_pitch = CarouselTopicPitch(
+        domain="MIS Executive",
+        target_audience_segment="Beginners, freshers & job seekers",
+        topic_title="Daily MIS Reporting Habits",
+        target_angle="Simple habits that save hours",
+        sub_concepts=[f"Concept {i}" for i in range(1, 10)],
+    )
+    script_prompt = build_carousel_script_prompt(
+        pitch=dummy_pitch,
+        cta_wrong_text=settings.carousel_cta_wrong_text,
+        cta_right_text=settings.carousel_cta_right_text,
+    )
+    assert "4 to 9 words" in script_prompt
+    assert "5 to 12 words" in script_prompt
+    assert "Tier 1" not in script_prompt and "Tier 2" not in script_prompt
 
     svc = CarouselResearchService(settings=settings)
     gen_id_1, script_1 = await svc.create_carousel_draft(chat_id="777")
@@ -1842,3 +1863,303 @@ async def test_carousel_footer_handle_global_style_edit_and_ai_caption(
             assert rec.ig_caption is not None
             assert rec.ig_caption.strip().endswith("@iotaacademy.in")
             assert "🚀" in rec.ig_caption or "💡" in rec.ig_caption
+
+
+@pytest.mark.asyncio
+async def test_instagram_insights_sync_scoring_maturity_filter_and_permission_fallback(
+    initialized_db, monkeypatch
+):
+    from datetime import datetime, timedelta, timezone
+
+    from app.services.instagram_insights_service import (
+        InstagramInsightsService,
+        _infer_carousel_domain,
+    )
+
+    assert _infer_carousel_domain("Top SQL and Power BI dashboard mistakes") == "Data Analytics"
+    assert _infer_carousel_domain("Excel XLOOKUP and Pivot tips for MIS") == "MIS Executive"
+
+    monkeypatch.setenv("DEV_MOCK_MODE", "false")
+    monkeypatch.setenv("INSTAGRAM_ENABLED", "true")
+    monkeypatch.setenv("INSTAGRAM_IG_USER_ID", "")
+    monkeypatch.setenv("INSTAGRAM_ACCESS_TOKEN", "IGAA1234567890INSIGHTS")
+    monkeypatch.setenv("INSTAGRAM_INSIGHTS_ENABLED", "true")
+    monkeypatch.setenv("INSTAGRAM_INSIGHTS_MIN_POST_AGE_HOURS", "48")
+    get_settings.cache_clear()
+    settings = get_settings()
+
+    now = datetime.now(timezone.utc)
+    old_ts = (now - timedelta(days=4)).isoformat()
+    fresh_ts = (now - timedelta(hours=3)).isoformat()
+
+    factory = get_session_factory()
+    async with factory() as session:
+        repo = GenerationRepository(session)
+        await repo.create_generation(
+            generation_id="car_win_1",
+            original_input="[Data Analytics] SQL Joins Trap",
+            content_type="carousel",
+            image_count=10,
+        )
+        await repo.save_generation_plans(
+            "car_win_1",
+            content_plan={
+                "carousel_comparison": {
+                    "domain": "Data Analytics",
+                    "topic_title": "SQL Joins vs CTEs in Interviews",
+                    "hook_summary": "Why freshers fail SQL joins",
+                    "target_audience_segment": "Tier 1 & 2 Freshers",
+                }
+            },
+            design_system={},
+            visual_plans=[],
+        )
+        await repo.update_generation_automation(
+            "car_win_1",
+            ig_publish_status="published",
+            ig_media_id="media_win_1",
+            ig_published_at=now - timedelta(days=4),
+        )
+
+    hosts_seen: list[str] = []
+
+    def _insights_handler(request: httpx.Request) -> httpx.Response:
+        hosts_seen.append(request.url.host)
+        path = request.url.path
+        if path.endswith("/me"):
+            return httpx.Response(200, json={"user_id": "270001", "username": "iota"})
+        if path.endswith("/270001/media"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "media_win_1",
+                            "media_type": "CAROUSEL_ALBUM",
+                            "media_product_type": "FEED",
+                            "timestamp": old_ts,
+                            "like_count": 120,
+                            "comments_count": 18,
+                            "caption": "SQL Joins vs CTEs",
+                        },
+                        {
+                            "id": "media_fresh_2",
+                            "media_type": "CAROUSEL_ALBUM",
+                            "media_product_type": "FEED",
+                            "timestamp": fresh_ts,
+                            "like_count": 12,
+                            "comments_count": 1,
+                            "caption": "Brand New Post Under 48h",
+                        },
+                        {
+                            "id": "media_story_skip",
+                            "media_type": "IMAGE",
+                            "media_product_type": "STORY",
+                            "timestamp": fresh_ts,
+                        },
+                        {
+                            "id": "media_reel_skip",
+                            "media_type": "VIDEO",
+                            "media_product_type": "REELS",
+                            "timestamp": old_ts,
+                            "like_count": 9999,
+                            "comments_count": 500,
+                            "caption": "Viral Reel Should Be Ignored",
+                        },
+                        {
+                            "id": "media_single_img_skip",
+                            "media_type": "IMAGE",
+                            "media_product_type": "FEED",
+                            "timestamp": old_ts,
+                            "like_count": 300,
+                            "caption": "Single Image Post Should Be Ignored",
+                        },
+                    ]
+                },
+            )
+        if path.endswith("/media_reel_skip/insights") or path.endswith("/media_single_img_skip/insights"):
+            raise AssertionError(f"Non-carousel insights endpoint should never be queried: {path}")
+        if path.endswith("/media_win_1/insights"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"name": "views", "values": [{"value": 4500}]},
+                        {"name": "reach", "values": [{"value": 3200}]},
+                        {"name": "saved", "values": [{"value": 210}]},
+                        {"name": "shares", "values": [{"value": 95}]},
+                        {"name": "total_interactions", "values": [{"value": 443}]},
+                    ]
+                },
+            )
+        if path.endswith("/media_fresh_2/insights"):
+            # Simulate missing permission / immature insights fallback
+            return httpx.Response(
+                403, json={"error": {"message": "(#10) Application does not have permission"}}
+            )
+        return httpx.Response(404, json={"error": {"message": "Not found"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_insights_handler)) as client:
+        svc = InstagramInsightsService(settings=settings, http_client=client)
+        res = await svc.sync_recent_insights(force=True)
+        assert res.synced_count == 2  # Story skipped
+        assert res.used_cache is False
+        assert res.insights_mode == "full_insights"
+
+        # Second call without force uses TTL cache
+        cached_res = await svc.sync_recent_insights(force=False)
+        assert cached_res.used_cache is True
+
+        summary = await svc.get_performance_summary(sync_if_stale=False, min_scored_posts=1)
+        assert summary.total_tracked == 2
+        assert summary.mature_scored_count == 1  # <48h post excluded from mature scoring
+        assert summary.top_winners[0].topic_title == "SQL Joins vs CTEs in Interviews"
+        assert summary.top_winners[0].domain == "Data Analytics"
+        assert summary.top_winners[0].reach == 3200
+        assert summary.top_winners[0].saved == 210
+        assert summary.domain_rankings[0][0] == "Data Analytics"
+
+    assert all(h == "graph.instagram.com" for h in hosts_seen)
+
+
+@pytest.mark.asyncio
+async def test_carousel_research_uses_insights_70_30_and_never_repeats_winners(
+    initialized_db, monkeypatch
+):
+    from datetime import datetime, timedelta, timezone
+
+    from app.services.carousel_research_service import CarouselResearchService
+    from app.services.gemini_service import GeminiService
+    from app.services.instagram_insights_service import (
+        InstagramInsightsService,
+        _infer_carousel_domain,
+    )
+
+    assert _infer_carousel_domain("Top SQL and Power BI dashboard mistakes") == "Data Analytics"
+    assert _infer_carousel_domain("Excel XLOOKUP and Pivot tips for MIS") == "MIS Executive"
+    from app.services.telegram_bot_service import TelegramBotService
+
+    monkeypatch.setenv("DEV_MOCK_MODE", "true")
+    monkeypatch.setenv("TELEGRAM_ENABLED", "true")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:test")
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_ID", "777")
+    monkeypatch.setenv("INSTAGRAM_INSIGHTS_ENABLED", "true")
+    monkeypatch.setenv("INSTAGRAM_ENABLED", "false")
+    get_settings.cache_clear()
+    settings = get_settings()
+
+    now = datetime.now(timezone.utc)
+    factory = get_session_factory()
+    async with factory() as session:
+        repo = GenerationRepository(session)
+        await repo.upsert_ig_insight_snapshots(
+            [
+                {
+                    "ig_media_id": f"m_da_{i}",
+                    "domain": "Data Analytics",
+                    "topic_title": f"High Save SQL Mistake #{i}",
+                    "views": 5000,
+                    "reach": 3500,
+                    "likes": 150,
+                    "comments": 20,
+                    "saved": 220,
+                    "shares": 90,
+                    "total_interactions": 480,
+                    "engagement_score": 160.0 + i,
+                    "insights_source": "full_insights",
+                    "published_at": now - timedelta(days=5 + i),
+                    "fetched_at": now,
+                }
+                for i in range(1, 4)
+            ]
+            + [
+                {
+                    "ig_media_id": f"m_ds_{i}",
+                    "domain": "Data Science",
+                    "topic_title": f"Low Save Generic Theory #{i}",
+                    "views": 900,
+                    "reach": 700,
+                    "likes": 18,
+                    "comments": 1,
+                    "saved": 4,
+                    "shares": 1,
+                    "total_interactions": 24,
+                    "engagement_score": 9.5,
+                    "insights_source": "full_insights",
+                    "published_at": now - timedelta(days=6 + i),
+                    "fetched_at": now,
+                }
+                for i in range(1, 4)
+            ]
+        )
+
+    insights_svc = InstagramInsightsService(settings=settings)
+    summary = await insights_svc.get_performance_summary(sync_if_stale=False)
+    assert summary.has_enough_data is True
+
+    # Exploit slot (len=1 -> 1%10 < 7): picks top domain Data Analytics (when last wasn't DA)
+    chosen_exploit = CarouselResearchService.select_next_role_pillar(
+        [{"domain": "MIS Executive", "topic_title": "XLOOKUP vs VLOOKUP"}],
+        performance_summary=summary,
+    )
+    assert chosen_exploit["domain"] == "Data Analytics"
+
+    # Exploration slot (len=8 -> 8%10 >= 7): rotates away to an under-used domain
+    recent_eight = [{"domain": "Data Analytics", "topic_title": f"Old {i}"} for i in range(8)]
+    chosen_explore = CarouselResearchService.select_next_role_pillar(
+        recent_eight, performance_summary=summary
+    )
+    assert chosen_explore["domain"] != "Data Analytics"
+
+    # Verify prompt injection includes top winners & STRICT ANTI-REPEAT RULE
+    captured_prompts: list[str] = []
+    orig_gen = GeminiService.generate_structured
+
+    async def _spy_gen(self, **kwargs):
+        captured_prompts.append(kwargs.get("prompt", ""))
+        return await orig_gen(self, **kwargs)
+
+    monkeypatch.setattr(GeminiService, "generate_structured", _spy_gen)
+    car_svc = CarouselResearchService(settings=settings, insights_service=insights_svc)
+    gen_id, _script = await car_svc.create_carousel_draft(chat_id="777")
+    assert any("STRICT ANTI-REPEAT RULE" in p and "High Save SQL Mistake #3" in p for p in captured_prompts)
+
+    async with factory() as session:
+        rec = await GenerationRepository(session).get_generation(gen_id)
+        plan = json.loads(rec.plans_json)
+        assert "insight_strategy_note" in plan["content_plan"]
+
+    # Verify Telegram /insights command renders the report cleanly
+    tg_msgs: list[str] = []
+
+    def _tg_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/sendMessage"):
+            body = json.loads(request.content.decode("utf-8"))
+            tg_msgs.append(body.get("text", ""))
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 55}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_tg_handler)) as tg_client:
+        bot = TelegramBotService(settings=settings, http_client=tg_client)
+        await bot.process_update(
+            {"update_id": 300, "message": {"chat": {"id": 777}, "text": "/insights"}}
+        )
+    assert any("Instagram Carousel Insights Report" in m and "Data Analytics" in m for m in tg_msgs)
+
+    # Verify Telegram /carousel & edit UI messages use clean English (no Hinglish / Tier 1-2)
+    tg_msgs.clear()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_tg_handler)) as tg_client:
+        bot = TelegramBotService(settings=settings, http_client=tg_client)
+        await bot.process_update(
+            {"update_id": 301, "message": {"chat": {"id": 777}, "text": "/carousel"}}
+        )
+        await bot.process_update(
+            {
+                "update_id": 302,
+                "callback_query": {
+                    "id": "cb_edsl_clean",
+                    "data": f"edsl:{gen_id}:0",
+                    "message": {"message_id": 55, "chat": {"id": 777}},
+                },
+            }
+        )
+    assert all("Tier 1" not in m and " kro" not in m.lower() for m in tg_msgs)

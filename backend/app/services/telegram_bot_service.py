@@ -22,6 +22,10 @@ from app.schemas.content_plan import StoryEditorialSpec
 from app.schemas.news import CaptionRewriteOutput, NewsSourceSnapshot
 from app.services.carousel_research_service import CarouselResearchService
 from app.services.gemini_service import GeminiService
+from app.services.instagram_insights_service import (
+    CarouselPerformanceSummary,
+    InstagramInsightsService,
+)
 from app.services.instagram_publisher_service import InstagramPublisherService
 from app.services.news_research_service import IST_TZ, NewsResearchService
 from app.services.storage_service import StorageService
@@ -44,6 +48,7 @@ class TelegramBotService:
         news_service: NewsResearchService | None = None,
         carousel_service: CarouselResearchService | None = None,
         ig_publisher: InstagramPublisherService | None = None,
+        insights_service: InstagramInsightsService | None = None,
         generation_starter: Callable[..., Awaitable[str]] | None = None,
         slide_regenerator: Callable[..., Awaitable[None]] | None = None,
     ) -> None:
@@ -56,8 +61,12 @@ class TelegramBotService:
         self.news_service = news_service or NewsResearchService(
             gemini=self.gemini, settings=self.settings
         )
+        self.insights_service = insights_service or InstagramInsightsService(self.settings)
         self.carousel_service = carousel_service or CarouselResearchService(
-            settings=self.settings, gemini=self.gemini, storage=self.storage
+            settings=self.settings,
+            gemini=self.gemini,
+            storage=self.storage,
+            insights_service=self.insights_service,
         )
         self.ig_publisher = ig_publisher or InstagramPublisherService(self.settings)
         self._generation_starter = generation_starter
@@ -73,6 +82,7 @@ class TelegramBotService:
         self.storage.settings = settings
         self.gemini.settings = settings
         self.news_service.settings = settings
+        self.insights_service.settings = settings
         self.carousel_service.configure(settings)
         self.ig_publisher.settings = settings
 
@@ -334,6 +344,18 @@ class TelegramBotService:
         if not target_chat:
             raise RuntimeError("No TELEGRAM_ALLOWED_CHAT_ID configured.")
         text, keyboard = self.build_carousel_draft_message_and_keyboard(generation_id, script)
+        try:
+            factory = get_session_factory()
+            async with factory() as session:
+                rec = await GenerationRepository(session).get_generation(generation_id)
+                if rec and rec.plans_json:
+                    note = (json.loads(rec.plans_json).get("content_plan") or {}).get(
+                        "insight_strategy_note"
+                    )
+                    if note:
+                        text = f"<i>{html.escape(str(note))}</i>\n\n{text}"
+        except Exception:
+            pass
         resp = await self.send_message(target_chat, text, reply_markup=keyboard)
         return int((resp.get("result") or {}).get("message_id") or 0)
 
@@ -487,6 +509,63 @@ class TelegramBotService:
             data={"chat_id": chat_id, "media": json.dumps(media_entries)},
             files=files_map,
         )
+
+    @staticmethod
+    def _format_insights_report(summary: CarouselPerformanceSummary) -> str:
+        """Render a concise HTML Telegram report of Instagram post & domain performance."""
+        if summary.total_tracked == 0:
+            note = (
+                f"\n\n<i>Note: {html.escape(summary.sync_warning)}</i>"
+                if summary.sync_warning
+                else ""
+            )
+            return (
+                "<b>Instagram Carousel Insights Report</b>\n\n"
+                "No published Instagram carousels found yet to score."
+                f"{note}"
+            )
+
+        mode_label = (
+            "Full Insights (Reach, Views, Saved, Shares)"
+            if summary.insights_mode == "full_insights"
+            else "Basic Engagement Fallback (Likes & Comments)"
+        )
+        lines: list[str] = [
+            f"<b>Instagram Carousel Insights Report</b>",
+            f"Mode: <b>{html.escape(mode_label)}</b>",
+            f"Tracked Carousels: <b>{summary.total_tracked}</b> | Mature Scored (48h+): <b>{summary.mature_scored_count}</b>",
+        ]
+        if summary.sync_warning and summary.insights_mode != "full_insights":
+            lines.append(f"<i>Note: {html.escape(summary.sync_warning)}</i>")
+
+        if summary.domain_rankings:
+            lines.append("\n<b>Top Role Tracks (Avg Score):</b>")
+            for dom, avg_sc, cnt in summary.domain_rankings[:5]:
+                lines.append(
+                    f"• {html.escape(dom)}: <b>{avg_sc}</b> ({cnt} carousel{'s' if cnt != 1 else ''})"
+                )
+
+        if summary.recent_posts:
+            lines.append("\n<b>Top Performing Carousels:</b>")
+            for idx, post in enumerate(summary.recent_posts[:5], start=1):
+                title = html.escape(post.topic_title[:75])
+                dom = html.escape(post.domain)
+                if post.reach > 0:
+                    stats = (
+                        f"Reach {post.reach:,} | Views {post.views:,} | "
+                        f"Saved {post.saved:,} ({post.save_rate_pct}%) | Shares {post.shares:,}"
+                    )
+                else:
+                    stats = f"Likes {post.likes:,} | Comments {post.comments:,}"
+                lines.append(
+                    f"{idx}. <b>{title}</b> [{dom}]\n   {stats} | Score: <b>{post.engagement_score}</b>"
+                )
+
+        if not summary.has_enough_data:
+            lines.append(
+                "\n<i>Carousel 70/30 winner weighting activates automatically once 5+ posts reach 48h maturity.</i>"
+            )
+        return "\n".join(lines)
 
     @staticmethod
     def _review_keyboard(
@@ -999,9 +1078,9 @@ class TelegramBotService:
                         chat_id,
                         f"<b>Edit Story Image</b> (<code>{html.escape(gen_id)}</code>)\n"
                         "Reply with ANY design, spacing, text, or visual instruction, for example:\n"
-                        "• <i>space kam kro, text bada kro</i>\n"
-                        "• <i>font serif rakho aur cream theme karo</i>\n"
-                        "• <i>upar ki photo change karke dark server room lagao</i>\n"
+                        "• <i>reduce spacing and increase text size</i>\n"
+                        "• <i>use serif font and a warm cream theme</i>\n"
+                        "• <i>change the top photo to a dark server room</i>\n"
                         "Send /cancel to abort.",
                     )
                 else:
@@ -1052,10 +1131,10 @@ class TelegramBotService:
                     chat_id,
                     f"<b>Edit ALL Slides</b> (<code>{html.escape(gen_id)}</code>)\n"
                     "Reply with ANY design or multi-slide change, for example:\n"
-                    "• <i>font style serif / rounded / condensed tech kro</i>\n"
-                    "• <i>cross aur right icons thode bold / circle badge / thin kro</i>\n"
-                    "• <i>text size bada / chota kro</i>\n"
-                    "• <i>sabhi slides me phrasing aur simple / fix kro</i>\n"
+                    "• <i>change font style to serif / rounded / condensed tech</i>\n"
+                    "• <i>make cross and check icons bold / circle badge / thin</i>\n"
+                    "• <i>increase or decrease text size</i>\n"
+                    "• <i>make the phrasing simpler across all slides</i>\n"
                     "Send /cancel to abort.",
                 )
             else:
@@ -1233,8 +1312,8 @@ class TelegramBotService:
                 chat_id,
                 f"<b>Edit Carousel Content</b> (<code>{html.escape(gen_id)}</code>)\n"
                 "Reply with what to change (Slide 10 CTA stays locked), for example:\n"
-                "• <i>Slide 3 aur Slide 5 me SQL/Excel examples add kro</i>\n"
-                "• <i>MIS Executive beginners ke liye aur simple bhasha rakho</i>\n"
+                "• <i>add practical SQL or Excel examples to Slide 3 and Slide 5</i>\n"
+                "• <i>use simpler, beginner-friendly phrasing for MIS Executive</i>\n"
                 "Send /cancel to abort.",
             )
             return
@@ -1317,6 +1396,7 @@ class TelegramBotService:
                 "• /news &lt;topic&gt; — Prioritize a news topic\n"
                 "• /carousel — Research a fresh 10-slide comparison Carousel (Data/Business Analytics, MIS, Data Science, Tech Jobs)\n"
                 "• /carousel &lt;topic&gt; — Focus Carousel research on a specific topic\n"
+                "• /insights — View top-performing Instagram Carousels &amp; Reach/Saves stats\n"
                 "• /status — Check scheduler, presenter assets &amp; Instagram publishing config\n"
                 "• /cancel — Cancel an active edit prompt",
             )
@@ -1362,6 +1442,15 @@ class TelegramBotService:
             )
             return
 
+        if lower.startswith("/insights"):
+            await self.send_message(
+                chat_id,
+                "Syncing Instagram Carousel performance insights...",
+            )
+            summary = await self.insights_service.get_performance_summary(force_sync=True)
+            await self.send_message(chat_id, self._format_insights_report(summary))
+            return
+
         if lower.startswith("/news"):
             focus = text[5:].strip() or None
             await self.send_message(
@@ -1379,7 +1468,7 @@ class TelegramBotService:
             topic_hint = text[9:].strip() or None
             await self.send_message(
                 chat_id,
-                "Researching a fresh 10-slide comparison Carousel topic for Tier 1 &amp; Tier 2 beginners/job seekers...",
+                "Researching Carousel topic...",
             )
             try:
                 gen_id, script = await self.carousel_service.create_carousel_draft(

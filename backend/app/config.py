@@ -207,6 +207,15 @@ class Settings(BaseSettings):
     instagram_container_poll_timeout_seconds: int = Field(
         default=60, ge=10, le=300, alias="INSTAGRAM_CONTAINER_POLL_TIMEOUT_SECONDS"
     )
+    instagram_insights_enabled: bool = Field(
+        default=True, alias="INSTAGRAM_INSIGHTS_ENABLED"
+    )
+    instagram_insights_sync_ttl_hours: int = Field(
+        default=6, ge=1, le=72, alias="INSTAGRAM_INSIGHTS_SYNC_TTL_HOURS"
+    )
+    instagram_insights_min_post_age_hours: int = Field(
+        default=48, ge=0, le=168, alias="INSTAGRAM_INSIGHTS_MIN_POST_AGE_HOURS"
+    )
 
     @property
     def storage_path(self) -> Path:
