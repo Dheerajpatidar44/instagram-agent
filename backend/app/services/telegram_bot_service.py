@@ -19,6 +19,7 @@ from app.image_processing.story_editorial_renderer import (
 )
 from app.schemas.carousel_comparison import CarouselComparisonScript
 from app.schemas.content_plan import StoryEditorialSpec
+from app.schemas.learning_story import LearningTopicCandidate, LearningVisualPlan
 from app.schemas.news import CaptionRewriteOutput, NewsSourceSnapshot
 from app.services.carousel_research_service import CarouselResearchService
 from app.services.gemini_service import GeminiService
@@ -27,6 +28,7 @@ from app.services.instagram_insights_service import (
     InstagramInsightsService,
 )
 from app.services.instagram_publisher_service import InstagramPublisherService
+from app.services.learning_story_service import LearningStoryService
 from app.services.news_research_service import IST_TZ, NewsResearchService
 from app.services.storage_service import StorageService
 from app.utils.errors import AppError
@@ -47,6 +49,7 @@ class TelegramBotService:
         gemini: GeminiService | None = None,
         news_service: NewsResearchService | None = None,
         carousel_service: CarouselResearchService | None = None,
+        learning_service: LearningStoryService | None = None,
         ig_publisher: InstagramPublisherService | None = None,
         insights_service: InstagramInsightsService | None = None,
         generation_starter: Callable[..., Awaitable[str]] | None = None,
@@ -68,6 +71,11 @@ class TelegramBotService:
             storage=self.storage,
             insights_service=self.insights_service,
         )
+        self.learning_service = learning_service or LearningStoryService(
+            settings=self.settings,
+            gemini=self.gemini,
+            storage=self.storage,
+        )
         self.ig_publisher = ig_publisher or InstagramPublisherService(self.settings)
         self._generation_starter = generation_starter
         self._slide_regenerator = slide_regenerator
@@ -84,6 +92,7 @@ class TelegramBotService:
         self.news_service.settings = settings
         self.insights_service.settings = settings
         self.carousel_service.configure(settings)
+        self.learning_service.configure(settings)
         self.ig_publisher.settings = settings
 
     def _bot_api_url(self, method: str) -> str:
@@ -406,6 +415,139 @@ class TelegramBotService:
                 status="sent",
                 telegram_chat_id=target_chat,
                 telegram_message_id=msg_id or None,
+            )
+        return msg_id
+
+    @staticmethod
+    def build_learning_digest_message_and_keyboard(
+        digest_id: str,
+        candidates: list[LearningTopicCandidate],
+    ) -> tuple[str, dict[str, Any]]:
+        """Format Top-5 AI Learning Story topics and inline selection buttons."""
+        lines = [
+            "<b>Today's Top 5 Learning Story Topics</b>",
+            "<i>AI-researched &amp; non-repeating (9:16 dynamic visual + IOTA Academy logo)</i>\n",
+        ]
+        buttons: list[list[dict[str, str]]] = []
+        row: list[dict[str, str]] = []
+        for item in candidates:
+            lines.append(
+                f"<b>{item.rank}. [{html.escape(item.domain)}] {html.escape(item.topic_title)}</b>\n"
+                f"<i>{html.escape(item.key_takeaway)}</i>\n"
+                f"Visual Idea: {html.escape(item.suggested_visual_style)}\n"
+            )
+            row.append(
+                {
+                    "text": f"#{item.rank} Story",
+                    "callback_data": f"lpick:{digest_id}:{item.rank}",
+                }
+            )
+            if len(row) == 3:
+                buttons.append(row)
+                row = []
+        if row:
+            buttons.append(row)
+        buttons.append(
+            [{"text": "🔄 Refresh 5 Topics", "callback_data": f"lref:{digest_id}"}]
+        )
+        lines.append("Select a topic below to generate your Learning Story:")
+        return "\n".join(lines), {"inline_keyboard": buttons}
+
+    async def send_learning_digest_to_telegram(
+        self,
+        digest_id: str,
+        candidates: list[LearningTopicCandidate],
+        *,
+        chat_id: str | None = None,
+    ) -> int:
+        """Send Top-5 Learning Story topics to the authorized Telegram chat."""
+        target_chat = (chat_id or self.settings.primary_telegram_chat_id).strip()
+        if not target_chat:
+            raise RuntimeError("No TELEGRAM_ALLOWED_CHAT_ID configured.")
+
+        text, keyboard = self.build_learning_digest_message_and_keyboard(
+            digest_id, candidates
+        )
+        resp = await self.send_message(target_chat, text, reply_markup=keyboard)
+        msg_id = int((resp.get("result") or {}).get("message_id") or 0)
+
+        factory = get_session_factory()
+        async with factory() as session:
+            repo = GenerationRepository(session)
+            await repo.update_learning_digest_telegram_info(
+                digest_id,
+                status="sent",
+                telegram_chat_id=target_chat,
+                telegram_message_id=msg_id or None,
+            )
+        return msg_id
+
+    async def send_learning_story_preview_to_telegram(
+        self,
+        *,
+        generation_id: str,
+        topic: LearningTopicCandidate,
+        visual_plan: LearningVisualPlan,
+        image_bytes: bytes,
+        chat_id: str | None = None,
+    ) -> int:
+        """Send generated 9:16 Learning Story PNG preview for approval/publish."""
+        target_chat = (chat_id or self.settings.primary_telegram_chat_id).strip()
+        if not target_chat:
+            raise RuntimeError("No TELEGRAM_ALLOWED_CHAT_ID configured.")
+
+        caption = (
+            f"<b>Learning Story Preview</b> (<code>{html.escape(generation_id)}</code>)\n"
+            f"Track: <b>{html.escape(topic.domain)}</b>\n"
+            f"Topic: <b>{html.escape(topic.topic_title)}</b>\n"
+            f"Layout: <i>{html.escape(visual_plan.layout_concept[:180])}</i>"
+        )[:1024]
+
+        keyboard = {
+            "inline_keyboard": [
+                [
+                    {
+                        "text": "✅ Approve & Publish Story",
+                        "callback_data": f"appr:{generation_id}",
+                    }
+                ],
+                [
+                    {
+                        "text": "✏️ Edit Image",
+                        "callback_data": f"ledit:{generation_id}",
+                    },
+                    {
+                        "text": "🔄 Regenerate Design",
+                        "callback_data": f"lregen:{generation_id}",
+                    },
+                ],
+                [
+                    {
+                        "text": "❌ Cancel",
+                        "callback_data": f"canc:{generation_id}",
+                    },
+                ],
+            ]
+        }
+
+        resp = await self._api_call(
+            "sendPhoto",
+            data={
+                "chat_id": target_chat,
+                "caption": caption,
+                "parse_mode": "HTML",
+                "reply_markup": json.dumps(keyboard),
+            },
+            files={"photo": ("learning_story.png", image_bytes, "image/png")},
+        )
+        msg_id = int((resp.get("result") or {}).get("message_id") or 0)
+
+        factory = get_session_factory()
+        async with factory() as session:
+            repo = GenerationRepository(session)
+            await repo.update_generation_automation(
+                generation_id,
+                telegram_review_message_id=msg_id or None,
             )
         return msg_id
 
@@ -868,6 +1010,134 @@ class TelegramBotService:
         if action == "refresh":
             await _ack("Fetching fresh AI, IT & Data news...")
             await self._trigger_and_send_digest(chat_id=chat_id, trigger_source="telegram_refresh")
+            return
+
+        if action == "lpick" and len(parts) == 3 and parts[2].isdigit():
+            digest_id = parts[1]
+            rank = int(parts[2])
+            lock_key = f"lpick:{chat_id}"
+            if lock_key in self._active_render_locks:
+                await _ack("A Learning Story is already generating. Please wait...", alert=True)
+                return
+            self._active_render_locks.add(lock_key)
+            await _ack(f"Generating Learning Story #{rank}...")
+            await self.send_message(
+                chat_id,
+                f"⏳ <b>Generating Learning Story #{rank}...</b>\n"
+                "Designing visual layout, Please wait.",
+            )
+  
+            async def _run_lpick() -> None:
+                try:
+                    gen_id, topic, visual_plan, img_bytes = (
+                        await self.learning_service.generate_story_from_digest_rank(
+                            digest_id=digest_id,
+                            rank=rank,
+                            telegram_chat_id=chat_id,
+                        )
+                    )
+                    await self.send_learning_story_preview_to_telegram(
+                        generation_id=gen_id,
+                        topic=topic,
+                        visual_plan=visual_plan,
+                        image_bytes=img_bytes,
+                        chat_id=chat_id,
+                    )
+                except Exception as exc:
+                    err = html.escape(exc.user_message if isinstance(exc, AppError) else str(exc))
+                    await self.send_message(chat_id, f"<b>Learning Story generation failed:</b> {err}")
+                finally:
+                    self._active_render_locks.discard(lock_key)
+
+            task = asyncio.create_task(_run_lpick())
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+            return
+
+        if action == "lref" and len(parts) == 2:
+            old_digest_id = parts[1]
+            await _ack("Researching 5 fresh learning topics...")
+            try:
+                extra_avoid: list[str] = []
+                factory = get_session_factory()
+                async with factory() as session:
+                    repo = GenerationRepository(session)
+                    old_dig = await repo.get_learning_digest(old_digest_id)
+                    if old_dig and old_dig.topics_json:
+                        for item in json.loads(old_dig.topics_json):
+                            if isinstance(item, dict) and item.get("topic_title"):
+                                extra_avoid.append(str(item["topic_title"]))
+                rec, candidates = await self.learning_service.create_learning_digest(
+                    trigger_source="telegram_refresh",
+                    telegram_chat_id=chat_id,
+                    extra_avoid_topics=extra_avoid,
+                )
+                await self.send_learning_digest_to_telegram(rec.id, candidates, chat_id=chat_id)
+            except Exception as exc:
+                err = html.escape(exc.user_message if isinstance(exc, AppError) else str(exc))
+                await self.send_message(chat_id, f"<b>Learning topic refresh failed:</b> {err}")
+            return
+
+        if action == "lregen" and len(parts) == 2:
+            old_gen_id = parts[1]
+            lock_key = f"lpick:{chat_id}"
+            if lock_key in self._active_render_locks:
+                await _ack("A Learning Story is already generating. Please wait...", alert=True)
+                return
+            self._active_render_locks.add(lock_key)
+            await _ack("Creating a brand-new visual layout...")
+            await self.send_message(
+                chat_id,
+                f"⏳ <b>Regenerating Learning Story design</b> (<code>{html.escape(old_gen_id)}</code>)...\n"
+                "Creating a fresh visual layout and rendering 9:16 image. Please wait.",
+            )
+
+            async def _run_lregen() -> None:
+                try:
+                    gen_id, topic, visual_plan, img_bytes = (
+                        await self.learning_service.regenerate_story_design(
+                            old_gen_id,
+                            telegram_chat_id=chat_id,
+                        )
+                    )
+                    await self.send_learning_story_preview_to_telegram(
+                        generation_id=gen_id,
+                        topic=topic,
+                        visual_plan=visual_plan,
+                        image_bytes=img_bytes,
+                        chat_id=chat_id,
+                    )
+                except Exception as exc:
+                    err = html.escape(exc.user_message if isinstance(exc, AppError) else str(exc))
+                    await self.send_message(chat_id, f"<b>Learning Story regeneration failed:</b> {err}")
+                finally:
+                    self._active_render_locks.discard(lock_key)
+
+            task = asyncio.create_task(_run_lregen())
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+            return
+
+        if action == "ledit" and len(parts) == 2:
+            gen_id = parts[1]
+            await _ack("Send your image edit instructions.")
+            factory = get_session_factory()
+            async with factory() as session:
+                repo = GenerationRepository(session)
+                await repo.set_telegram_pending_action(
+                    chat_id=chat_id,
+                    pending_action="awaiting_learning_image_edit",
+                    target_generation_id=gen_id,
+                    target_slide_number=1,
+                )
+            await self.send_message(
+                chat_id,
+                f"<b>Edit Learning Story Image</b> (<code>{html.escape(gen_id)}</code>)\n"
+                "Reply with what you would like to change in this image (for example: "
+                "<i>\"Use a plain white background\"</i>, <i>\"Make the title bold and larger\"</i>, "
+                "<i>\"Add a short SQL example\"</i>, or <i>\"Fix the second bullet point\"</i>).\n\n"
+                "Send /cancel to abort.",
+            )
             return
 
         if action == "appr" and len(parts) == 2:
@@ -1394,6 +1664,8 @@ class TelegramBotService:
                 "Commands:\n"
                 "• /news — Verified daily AI, IT, Tech &amp; Data news digest (Stories 9:16)\n"
                 "• /news &lt;topic&gt; — Prioritize a news topic\n"
+                "• /learn — Research Top-5 Learning Story topics (SQL, Python, Power BI, DS, Interviews)\n"
+                "• /learn &lt;topic&gt; — Generate a dynamic Learning Story directly on a topic\n"
                 "• /carousel — Research a fresh 10-slide comparison Carousel (Data/Business Analytics, MIS, Data Science, Tech Jobs)\n"
                 "• /carousel &lt;topic&gt; — Focus Carousel research on a specific topic\n"
                 "• /insights — View top-performing Instagram Carousels &amp; Reach/Saves stats\n"
@@ -1423,6 +1695,11 @@ class TelegramBotService:
                 if self.settings.daily_news_scheduler_enabled
                 else "Disabled"
             )
+            learn_sched_state = (
+                f"Enabled ({self.settings.learning_story_time_ist} IST)"
+                if self.settings.learning_story_scheduler_enabled
+                else "Disabled"
+            )
             has_wrong = self.settings.resolve_carousel_wrong_person_path() is not None
             has_right = self.settings.resolve_carousel_right_person_path() is not None
             assets_state = (
@@ -1435,6 +1712,7 @@ class TelegramBotService:
                 chat_id,
                 f"<b>Automation Status</b> ({now_ist})\n"
                 f"• Daily News Scheduler (Stories): <b>{html.escape(sched_state)}</b>\n"
+                f"• Daily Learning Story Scheduler: <b>{html.escape(learn_sched_state)}</b>\n"
                 f"• Instagram Publisher: <b>{html.escape(ig_state)}</b>\n"
                 f"• Carousel Format: <b>{self.settings.default_carousel_slide_count} Slides Comparison</b>\n"
                 f"• Carousel Presenter Assets: <b>{html.escape(assets_state)}</b>\n"
@@ -1462,6 +1740,47 @@ class TelegramBotService:
                 trigger_source="telegram_cmd",
                 focus_hint=focus,
             )
+            return
+
+        if lower.startswith("/learn"):
+            topic_hint = text[6:].strip() or None
+            if topic_hint:
+                await self.send_message(
+                    chat_id,
+                    f"Researching &amp; designing Learning Story for <b>{html.escape(topic_hint)}</b>...",
+                )
+                try:
+                    gen_id, topic, visual_plan, img_bytes = (
+                        await self.learning_service.generate_story_for_custom_topic(
+                            topic_hint=topic_hint,
+                            telegram_chat_id=chat_id,
+                        )
+                    )
+                    await self.send_learning_story_preview_to_telegram(
+                        generation_id=gen_id,
+                        topic=topic,
+                        visual_plan=visual_plan,
+                        image_bytes=img_bytes,
+                        chat_id=chat_id,
+                    )
+                except Exception as exc:
+                    err = html.escape(exc.user_message if isinstance(exc, AppError) else str(exc))
+                    await self.send_message(chat_id, f"<b>Learning Story Notice:</b> {err}")
+                return
+
+            await self.send_message(
+                chat_id,
+                "Researching Top-5 Learning Story topics...",
+            )
+            try:
+                rec, candidates = await self.learning_service.create_learning_digest(
+                    trigger_source="telegram_cmd",
+                    telegram_chat_id=chat_id,
+                )
+                await self.send_learning_digest_to_telegram(rec.id, candidates, chat_id=chat_id)
+            except Exception as exc:
+                err = html.escape(exc.user_message if isinstance(exc, AppError) else str(exc))
+                await self.send_message(chat_id, f"<b>Learning Digest Notice:</b> {err}")
             return
 
         if lower.startswith("/carousel"):
@@ -1496,6 +1815,32 @@ class TelegramBotService:
             gen_id = state.target_generation_id
             slide_num = state.target_slide_number if state.target_slide_number is not None else 1
             await repo.set_telegram_pending_action(chat_id=chat_id, pending_action=None)
+
+        if pending_action == "awaiting_learning_image_edit":
+            await self.send_message(
+                chat_id,
+                f"⏳ <b>Applying your edits</b> to Learning Story (<code>{html.escape(gen_id)}</code>)...\n"
+                "Generating the updated 9:16 image. Please wait.",
+            )
+            try:
+                new_gen_id, topic, visual_plan, img_bytes = (
+                    await self.learning_service.edit_story_image(
+                        gen_id,
+                        edit_instruction=text,
+                        telegram_chat_id=chat_id,
+                    )
+                )
+                await self.send_learning_story_preview_to_telegram(
+                    generation_id=new_gen_id,
+                    topic=topic,
+                    visual_plan=visual_plan,
+                    image_bytes=img_bytes,
+                    chat_id=chat_id,
+                )
+            except Exception as exc:
+                err = html.escape(exc.user_message if isinstance(exc, AppError) else str(exc))
+                await self.send_message(chat_id, f"<b>Learning Story edit failed:</b> {err}")
+            return
 
         if pending_action == "awaiting_carousel_content_edit":
             await self.send_message(

@@ -208,3 +208,21 @@ class InstagramInsightSnapshot(Base):
     fetched_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, nullable=False
     )
+
+
+class LearningDigestRecord(Base):
+    """Represents a Top-5 AI-researched Learning Story topic digest sent for selection."""
+
+    __tablename__ = "learning_digests"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    digest_date: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    trigger_source: Mapped[str] = mapped_column(String(32), nullable=False)
+    telegram_chat_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    telegram_message_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    topics_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    selected_rank: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    status: Mapped[str] = mapped_column(String(32), default="created", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )

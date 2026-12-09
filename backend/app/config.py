@@ -181,6 +181,23 @@ class Settings(BaseSettings):
         default="09:00", alias="DAILY_NEWS_TIME_IST"
     )
 
+    # Learning Story Pipeline & Scheduler Settings (IST)
+    learning_story_scheduler_enabled: bool = Field(
+        default=False, alias="LEARNING_STORY_SCHEDULER_ENABLED"
+    )
+    learning_story_time_ist: str = Field(
+        default="17:00", alias="LEARNING_STORY_TIME_IST"
+    )
+    learning_story_image_model: str = Field(
+        default="", alias="LEARNING_STORY_IMAGE_MODEL"
+    )
+    learning_story_qc_enabled: bool = Field(
+        default=True, alias="LEARNING_STORY_QC_ENABLED"
+    )
+    learning_story_max_retries: int = Field(
+        default=1, ge=0, le=3, alias="LEARNING_STORY_MAX_RETRIES"
+    )
+
     # Telegram Interactive Bot Settings
     telegram_enabled: bool = Field(default=False, alias="TELEGRAM_ENABLED")
     telegram_bot_token: str = Field(default="", alias="TELEGRAM_BOT_TOKEN")
@@ -216,6 +233,11 @@ class Settings(BaseSettings):
     instagram_insights_min_post_age_hours: int = Field(
         default=48, ge=0, le=168, alias="INSTAGRAM_INSIGHTS_MIN_POST_AGE_HOURS"
     )
+
+    @property
+    def resolved_learning_story_image_model(self) -> str:
+        """Return dedicated learning story image model if set, otherwise fallback to image_model."""
+        return (self.learning_story_image_model or "").strip() or self.image_model
 
     @property
     def storage_path(self) -> Path:

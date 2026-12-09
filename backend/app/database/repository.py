@@ -12,6 +12,7 @@ from app.database.models import (
     GenerationImageRecord,
     GenerationRecord,
     InstagramInsightSnapshot,
+    LearningDigestRecord,
     NewsDigestRecord,
     NewsItemRecord,
     ReferenceRecord,
@@ -750,3 +751,141 @@ class GenerationRepository:
                 "target_audience_segment": audience,
             }
         return mapping
+
+    # ------------------------------------------------------------------
+    # Learning Story Digests & Anti-Repetition History
+    # ------------------------------------------------------------------
+
+    async def create_learning_digest(
+        self,
+        *,
+        digest_id: str,
+        digest_date: str,
+        trigger_source: str,
+        telegram_chat_id: str | None,
+        topics: list[dict[str, Any]],
+    ) -> LearningDigestRecord:
+        record = LearningDigestRecord(
+            id=digest_id,
+            digest_date=digest_date,
+            trigger_source=trigger_source,
+            telegram_chat_id=telegram_chat_id,
+            topics_json=json.dumps(topics, ensure_ascii=False),
+            status="created",
+        )
+        self.session.add(record)
+        await self.session.commit()
+        await self.session.refresh(record)
+        return record
+
+    async def get_learning_digest(
+        self, digest_id: str
+    ) -> Optional[LearningDigestRecord]:
+        stmt = select(LearningDigestRecord).where(
+            LearningDigestRecord.id == digest_id
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
+    async def has_learning_scheduler_digest_for_date(self, digest_date: str) -> bool:
+        stmt = (
+            select(LearningDigestRecord.id)
+            .where(
+                and_(
+                    LearningDigestRecord.digest_date == digest_date,
+                    LearningDigestRecord.trigger_source == "scheduler",
+                )
+            )
+            .limit(1)
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none() is not None
+
+    async def update_learning_digest_telegram_info(
+        self,
+        digest_id: str,
+        *,
+        telegram_chat_id: str | None = None,
+        telegram_message_id: int | None = None,
+        selected_rank: int | None = None,
+        status: str | None = None,
+    ) -> None:
+        values: dict[str, Any] = {}
+        if telegram_chat_id is not None:
+            values["telegram_chat_id"] = telegram_chat_id
+        if telegram_message_id is not None:
+            values["telegram_message_id"] = telegram_message_id
+        if selected_rank is not None:
+            values["selected_rank"] = selected_rank
+        if status is not None:
+            values["status"] = status
+        if not values:
+            return
+        await self.session.execute(
+            update(LearningDigestRecord)
+            .where(LearningDigestRecord.id == digest_id)
+            .values(**values)
+        )
+        await self.session.commit()
+
+    async def get_recent_learning_topics(
+        self, *, limit: int = 30
+    ) -> list[dict[str, str]]:
+        """Return recent learning story topics from generations and digests to avoid repetition."""
+        seen: set[str] = set()
+        topics: list[dict[str, str]] = []
+
+        gen_stmt = (
+            select(GenerationRecord.plans_json, GenerationRecord.original_input)
+            .where(
+                and_(
+                    GenerationRecord.content_type == "story",
+                    GenerationRecord.trigger_source == "learning_story",
+                )
+            )
+            .order_by(GenerationRecord.created_at.desc())
+            .limit(max(1, limit))
+        )
+        for raw_plans, raw_input in (await self.session.execute(gen_stmt)).all():
+            domain = ""
+            title = ""
+            if raw_plans:
+                try:
+                    blob = json.loads(raw_plans)
+                    ls = blob.get("learning_story") or (
+                        (blob.get("content_plan") or {}).get("learning_story")
+                    )
+                    if isinstance(ls, dict):
+                        domain = str(ls.get("domain") or "").strip()
+                        title = str(ls.get("topic_title") or "").strip()
+                except Exception:
+                    pass
+            if not title and raw_input:
+                title = " ".join(str(raw_input).split())[:100]
+            key = title.lower()
+            if title and key not in seen:
+                seen.add(key)
+                topics.append({"domain": domain, "topic_title": title})
+
+        if len(topics) < limit:
+            dig_stmt = (
+                select(LearningDigestRecord.topics_json)
+                .order_by(LearningDigestRecord.created_at.desc())
+                .limit(6)
+            )
+            for (raw_topics,) in (await self.session.execute(dig_stmt)).all():
+                try:
+                    items = json.loads(raw_topics or "[]")
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        title = str(item.get("topic_title") or "").strip()
+                        domain = str(item.get("domain") or "").strip()
+                        key = title.lower()
+                        if title and key not in seen:
+                            seen.add(key)
+                            topics.append({"domain": domain, "topic_title": title})
+                            if len(topics) >= limit:
+                                return topics
+                except Exception:
+                    continue
+
+        return topics[:limit]
