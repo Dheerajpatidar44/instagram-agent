@@ -33,6 +33,7 @@ class CompositorService:
         target_width: int,
         target_height: int,
         content_type: str | None = None,
+        logo_bottom_margin_px: int | None = None,
     ) -> bytes:
         """Resize/fit native AI artwork bytes and stamp brand logo on Stories only."""
         logo_path: Path | None = None
@@ -44,6 +45,11 @@ class CompositorService:
                     self.settings.story_brand_logo_path,
                 )
 
+        effective_margin = (
+            logo_bottom_margin_px
+            if logo_bottom_margin_px is not None
+            else self.settings.story_brand_logo_bottom_margin_px
+        )
         return ImageRenderer.finalize_dimensions_bytes(
             raw_bytes=raw_bytes,
             slide_number=slide_number,
@@ -51,7 +57,7 @@ class CompositorService:
             target_height=target_height,
             logo_path=logo_path,
             logo_width_ratio=self.settings.story_brand_logo_width_ratio,
-            logo_bottom_margin_px=self.settings.story_brand_logo_bottom_margin_px,
+            logo_bottom_margin_px=effective_margin,
         )
 
     def finalize_slide_image(
