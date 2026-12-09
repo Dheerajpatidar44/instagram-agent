@@ -3,7 +3,8 @@
 import asyncio
 import html
 import json
-from datetime import datetime, timezone
+import re
+from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
 
 import httpx
@@ -419,6 +420,61 @@ class TelegramBotService:
         return msg_id
 
     @staticmethod
+    def parse_custom_ist_datetime(
+        raw_text: str,
+        *,
+        now_ist: datetime | None = None,
+    ) -> datetime:
+        """Parse flexible IST time/date input into a future UTC datetime."""
+        cleaned = " ".join((raw_text or "").strip().split())
+        if not cleaned:
+            raise ValueError("Please provide a schedule time.")
+
+        ref_ist = (now_ist or datetime.now(IST_TZ)).astimezone(IST_TZ)
+        low = cleaned.lower()
+
+        target_date = ref_ist.date()
+        time_part = cleaned
+
+        if low.startswith("tomorrow "):
+            target_date = ref_ist.date() + timedelta(days=1)
+            time_part = cleaned[9:].strip()
+        elif low.startswith("tom "):
+            target_date = ref_ist.date() + timedelta(days=1)
+            time_part = cleaned[4:].strip()
+        elif low.startswith("today "):
+            target_date = ref_ist.date()
+            time_part = cleaned[6:].strip()
+        else:
+            date_match = re.match(r"^(\d{4}-\d{2}-\d{2})\s+(.+)$", cleaned)
+            if date_match:
+                try:
+                    target_date = datetime.strptime(
+                        date_match.group(1), "%Y-%m-%d"
+                    ).date()
+                except ValueError as exc:
+                    raise ValueError("Invalid date. Use YYYY-MM-DD.") from exc
+                time_part = date_match.group(2).strip()
+
+        parsed_time = None
+        for fmt in ("%H:%M", "%I:%M %p", "%I %p", "%I:%M%p", "%I%p"):
+            try:
+                parsed_time = datetime.strptime(time_part.upper(), fmt).time()
+                break
+            except ValueError:
+                continue
+
+        if parsed_time is None:
+            raise ValueError(f"Could not understand time '{cleaned}'.")
+
+        dt_ist = datetime.combine(target_date, parsed_time, tzinfo=IST_TZ)
+        if dt_ist <= ref_ist:
+            raise ValueError(
+                f"{dt_ist.strftime('%Y-%m-%d %H:%M IST')} is already in the past."
+            )
+        return dt_ist.astimezone(timezone.utc)
+
+    @staticmethod
     def build_learning_digest_message_and_keyboard(
         digest_id: str,
         candidates: list[LearningTopicCandidate],
@@ -509,6 +565,12 @@ class TelegramBotService:
                     {
                         "text": "✅ Approve & Publish Story",
                         "callback_data": f"appr:{generation_id}",
+                    }
+                ],
+                [
+                    {
+                        "text": "⏰ Schedule Story",
+                        "callback_data": f"sched:{generation_id}",
                     }
                 ],
                 [
@@ -723,7 +785,13 @@ class TelegramBotService:
                         "text": "Approve & Post Story",
                         "callback_data": f"appr:{generation_id}",
                     }
-                ]
+                ],
+                [
+                    {
+                        "text": "⏰ Schedule Story",
+                        "callback_data": f"sched:{generation_id}",
+                    }
+                ],
             ]
             if is_story_editorial:
                 rows.append(
@@ -1618,6 +1686,66 @@ class TelegramBotService:
             )
             return
 
+        if action == "sched" and len(parts) == 2:
+            gen_id = parts[1]
+            factory = get_session_factory()
+            async with factory() as session:
+                repo = GenerationRepository(session)
+                rec = await repo.get_generation(gen_id)
+                if not rec:
+                    await _ack("Story record not found.", alert=True)
+                    return
+                if rec.ig_publish_status == "published":
+                    await _ack("This Story is already published to Instagram.", alert=True)
+                    return
+                await repo.set_telegram_pending_action(
+                    chat_id=chat_id,
+                    pending_action="awaiting_story_schedule_time",
+                    target_generation_id=gen_id,
+                    target_slide_number=1,
+                )
+            await _ack("Enter your custom IST schedule time.")
+            now_ist_str = datetime.now(IST_TZ).strftime("%Y-%m-%d %H:%M IST")
+            await self.send_message(
+                chat_id,
+                f"<b>Schedule Story</b> (<code>{html.escape(gen_id)}</code>)\n"
+                f"Current IST time: <b>{now_ist_str}</b>\n\n"
+                "Reply with the IST date/time when you want to publish this Story:\n"
+                "• <code>17:00</code> or <code>5:30 PM</code> (today)\n"
+                "• <code>Tomorrow 10:00 AM</code> or <code>Tomorrow 17:00</code>\n"
+                "• <code>2026-12-10 17:00</code>\n\n"
+                "Send /cancel to abort.",
+            )
+            return
+
+        if action == "unsched" and len(parts) == 2:
+            gen_id = parts[1]
+            factory = get_session_factory()
+            async with factory() as session:
+                repo = GenerationRepository(session)
+                cancelled = await repo.cancel_scheduled_generation(gen_id)
+            if not cancelled:
+                await _ack("Schedule was already cancelled or published.", alert=True)
+                return
+            await _ack("Schedule cancelled.")
+            if message_id:
+                try:
+                    await self._api_call(
+                        "editMessageReplyMarkup",
+                        json_body={
+                            "chat_id": chat_id,
+                            "message_id": message_id,
+                            "reply_markup": {"inline_keyboard": []},
+                        },
+                    )
+                except Exception:
+                    pass
+            await self.send_message(
+                chat_id,
+                f"Cancelled scheduled publish for <code>{html.escape(gen_id)}</code>.",
+            )
+            return
+
         await _ack("Unknown action.")
 
     async def _trigger_and_send_digest(
@@ -1668,9 +1796,10 @@ class TelegramBotService:
                 "• /learn &lt;topic&gt; — Generate a dynamic Learning Story directly on a topic\n"
                 "• /carousel — Research a fresh 10-slide comparison Carousel (Data/Business Analytics, MIS, Data Science, Tech Jobs)\n"
                 "• /carousel &lt;topic&gt; — Focus Carousel research on a specific topic\n"
+                "• /scheduled — View &amp; manage upcoming scheduled Instagram Stories\n"
                 "• /insights — View top-performing Instagram Carousels &amp; Reach/Saves stats\n"
                 "• /status — Check scheduler, presenter assets &amp; Instagram publishing config\n"
-                "• /cancel — Cancel an active edit prompt",
+                "• /cancel — Cancel an active edit or schedule prompt",
             )
             return
 
@@ -1717,6 +1846,47 @@ class TelegramBotService:
                 f"• Carousel Format: <b>{self.settings.default_carousel_slide_count} Slides Comparison</b>\n"
                 f"• Carousel Presenter Assets: <b>{html.escape(assets_state)}</b>\n"
                 f"• News Freshness Window: <b>{self.settings.news_freshness_hours}h</b>",
+            )
+            return
+
+        if lower == "/scheduled":
+            factory = get_session_factory()
+            async with factory() as session:
+                repo = GenerationRepository(session)
+                scheduled_items = await repo.list_scheduled_generations()
+            if not scheduled_items:
+                await self.send_message(
+                    chat_id,
+                    "<b>Scheduled Stories</b>\n\nNo Stories are currently scheduled.",
+                )
+                return
+            lines = ["<b>Scheduled Stories Queue</b>\n"]
+            buttons: list[list[dict[str, str]]] = []
+            for idx, item in enumerate(scheduled_items, start=1):
+                ist_str = (
+                    item.scheduled_publish_at.astimezone(IST_TZ).strftime("%Y-%m-%d %H:%M IST")
+                    if item.scheduled_publish_at
+                    else "Unknown"
+                )
+                kind = "Learning" if item.trigger_source == "learning_story" else "News"
+                title = (item.original_input or "").strip()[:75]
+                lines.append(
+                    f"<b>{idx}. [{kind}]</b> <code>{html.escape(item.id)}</code>\n"
+                    f"Time: <b>{html.escape(ist_str)}</b>\n"
+                    f"Topic: <i>{html.escape(title)}</i>\n"
+                )
+                buttons.append(
+                    [
+                        {
+                            "text": f"❌ Cancel #{idx} ({item.id[:12]})",
+                            "callback_data": f"unsched:{item.id}",
+                        }
+                    ]
+                )
+            await self.send_message(
+                chat_id,
+                "\n".join(lines),
+                reply_markup={"inline_keyboard": buttons},
             )
             return
 
@@ -1815,6 +1985,59 @@ class TelegramBotService:
             gen_id = state.target_generation_id
             slide_num = state.target_slide_number if state.target_slide_number is not None else 1
             await repo.set_telegram_pending_action(chat_id=chat_id, pending_action=None)
+
+        if pending_action == "awaiting_story_schedule_time":
+            try:
+                utc_dt = self.parse_custom_ist_datetime(text)
+            except ValueError as exc:
+                factory = get_session_factory()
+                async with factory() as session:
+                    repo = GenerationRepository(session)
+                    await repo.set_telegram_pending_action(
+                        chat_id=chat_id,
+                        pending_action="awaiting_story_schedule_time",
+                        target_generation_id=gen_id,
+                        target_slide_number=1,
+                    )
+                await self.send_message(
+                    chat_id,
+                    f"<b>Invalid Schedule Time:</b> {html.escape(str(exc))}\n\n"
+                    "Try formats like <code>17:00</code>, <code>5:30 PM</code>, "
+                    "<code>Tomorrow 10:00 AM</code>, or <code>2026-12-10 17:00</code>.\n"
+                    "Send /cancel to abort.",
+                )
+                return
+
+            factory = get_session_factory()
+            async with factory() as session:
+                repo = GenerationRepository(session)
+                scheduled_rec = await repo.schedule_generation(
+                    gen_id, scheduled_publish_at=utc_dt
+                )
+            if not scheduled_rec:
+                await self.send_message(chat_id, "Could not find this Story to schedule.")
+                return
+            if scheduled_rec.telegram_review_message_id:
+                try:
+                    await self._api_call(
+                        "editMessageReplyMarkup",
+                        json_body={
+                            "chat_id": chat_id,
+                            "message_id": scheduled_rec.telegram_review_message_id,
+                            "reply_markup": {"inline_keyboard": []},
+                        },
+                    )
+                except Exception:
+                    pass
+            ist_display = utc_dt.astimezone(IST_TZ).strftime("%Y-%m-%d %H:%M IST")
+            await self.send_message(
+                chat_id,
+                f"⏰ <b>Story Scheduled!</b>\n"
+                f"Generation: <code>{html.escape(gen_id)}</code>\n"
+                f"Publish Time: <b>{html.escape(ist_display)}</b>\n\n"
+                "Use /scheduled to view or cancel upcoming stories.",
+            )
+            return
 
         if pending_action == "awaiting_learning_image_edit":
             await self.send_message(
