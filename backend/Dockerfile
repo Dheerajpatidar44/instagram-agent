@@ -7,8 +7,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Install Linux fonts (for Pillow fallback safety) and CA certificates
+# Install Playwright driver dependency (libatomic1), Linux fonts, and CA certificates
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    libatomic1 \
     fonts-dejavu-core \
     fonts-liberation \
     ca-certificates \
