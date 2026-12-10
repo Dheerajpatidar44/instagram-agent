@@ -1901,10 +1901,12 @@ class TelegramBotService:
 
         if lower.startswith("/news"):
             focus = text[5:].strip() or None
-            await self.send_message(
-                chat_id,
-                "Searching verified AI, IT, Tech &amp; Data sources for Stories...",
+            status_msg = (
+                f"Searching verified news sources for <b>{html.escape(focus)}</b>..."
+                if focus
+                else "Searching verified AI, IT, Tech &amp; Data sources for Stories..."
             )
+            await self.send_message(chat_id, status_msg)
             await self._trigger_and_send_digest(
                 chat_id=chat_id,
                 trigger_source="telegram_cmd",

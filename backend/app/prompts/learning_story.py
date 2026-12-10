@@ -177,13 +177,13 @@ Design Philosophy (Genuine Light Study-Note Aesthetic WITHOUT Fixed Layout):
    - Invent the visual approach that best fits *this specific concept*.
    - **Do NOT force diagrams, flowcharts, boxes, or icons into every image.** If a concept is clearest as a **pure, clean typography-first study note** (just bold heading + readable text + marker highlights, with **zero diagrams and zero icons**), choose that!
    - Add a diagram, card split, or flat educational icon **ONLY when it genuinely helps visualize a comparison, process, or structure**.
-2. **STRICT LIGHT BACKGROUND ONLY (NEVER DARK OR BLACK)**:
-   - The canvas background MUST ALWAYS be **bright and light**: e.g., **pure clean white (`#FFFFFF`)**, **soft off-white (`#FAFAFA`)**, **warm light paper (`#FFFDF7`)**, or occasionally a **very faint light gray grid on white (`#F8FAFC`)**.
-   - **NEVER** generate black, dark gray, charcoal, navy, or dark-mode backgrounds!
-   - Vary the light background naturally across stories so it does not look like a grid every time.
-3. **Strong Bold Typography & Richer Colors**:
-   - **Font Weight & Color**: Use **Extra-Bold / Heavy Black** geometric sans-serif for titles/headings and **Medium-to-SemiBold** weight for body text (avoid thin or hairline strokes). Render all text in **deep, dark ink (`#000000` / `#09090B`)** — never faded gray — so it pops sharply on mobile.
-   - **Richer Marker Highlights**: Use **richer, saturated marker-style pill highlights** (such as rich golden yellow `#FACC15`/`#EAB308`, vibrant mint/green `#4ADE80`/`#86EFAC`, crisp sky blue `#38BDF8`, warm orange `#FB923C`) — not washed-out pale pastels. Only add flat vector icons/diagrams if this specific topic truly benefits from them; otherwise keep the design purely typographic and uncluttered.
+2. **PURE SOLID FLAT WHITE BACKGROUND ONLY (UNIFORM TOP-TO-BOTTOM)**:
+   - The entire 9:16 canvas background MUST ALWAYS be **100% pure solid flat white** from the very top edge to the very bottom edge (same uniform pure white behind the bottom logo area too).
+   - **NEVER** generate black, dark, navy, off-white, cream, paper textures, gradients, vignettes, grey grids, or card drop-shadows!
+3. **Strong Bold Typography & Richer Colors (ZERO `#HEX` CODES)**:
+   - **Font Weight & Color**: Use **Extra-Bold / Heavy Black** geometric sans-serif for titles/headings and **Medium-to-SemiBold** weight for body text (avoid thin or hairline strokes). Render all text in **deep, solid black ink** — never faded gray — so it pops sharply on mobile.
+   - **Richer Marker Highlights**: Use **richer, saturated marker-style pill highlights** described ONLY with **plain English color names** (such as **golden yellow**, **mint green**, **sky blue**, **warm orange**) — not washed-out pale pastels.
+   - **CRITICAL — ZERO `#HEX` COLOR CODES**: NEVER write `#FFFFFF`, `#000000`, `#F59E0B`, or any `#` hex color code inside `image_generation_prompt`, because image models sometimes print hex codes literally as text on the image! Only add flat vector icons/diagrams if this specific topic truly benefits from them; otherwise keep the design purely typographic and uncluttered.
 4. **Word Budget (45–60 Words)**:
    - Aim for **45–60 words** total across title + body so the Story feels substantial, easy to understand, and well-balanced on a 9:16 screen without overcrowding.
    - List every exact string to be rendered inside `exact_text_blocks`, and quote those exact strings inside `image_generation_prompt`.
@@ -204,11 +204,13 @@ Expected Key Text on Image:
 {expected_lines}
 
 Inspect the attached generated image and check ONLY for real defects:
-1. **Light Background (`light_background_ok`)**: Is the main canvas background bright/light (white, off-white, cream, or light paper/grid)? Set `light_background_ok = False` if the background is black, dark gray, charcoal, navy, or dark mode!
-2. **Spelling & Typography (`spelling_ok`)**: Are words spelled accurately without garbled, duplicated, or gibberish letters? Do NOT fail for minor stylistic variations or optional decorative badges.
-3. **Framing & Readability**: Is text readable and unclipped on the left/right/top edges?
-4. **Bottom Safe Zone (`bottom_safe_zone_clean`)**: Is the bottom ~10–12% of the image clean enough (free of overlapping text or icons) for a bottom-center logo?
+1. **Pure White Background (`light_background_ok`)**: Is the main canvas background a uniform pure solid flat white from top to bottom? Set `light_background_ok = False` if the background is black, dark, navy, dark mode, or has heavy dark gradients!
+2. **Zero Hex Color Codes (`no_hex_codes_ok`)**: Check every badge, pill, and line of text — if ANY hex color code (such as `#0284C7`, `#10B981`, `#F59E0B`, `#FFFFFF`, or any `#` followed by 6 hex characters) appears as visible text on the image, set `no_hex_codes_ok = False`!
+3. **Spelling & Typography (`spelling_ok`)**: Are words spelled accurately without garbled, duplicated, or gibberish letters? Do NOT fail for minor stylistic variations or optional decorative badges.
+4. **Framing & Readability**: Is text readable and unclipped on the left/right/top edges?
+5. **Bottom Safe Zone (`bottom_safe_zone_clean`)**: Is the bottom ~10–12% of the image clean enough (free of overlapping text or icons) for a bottom-center logo?
 
-Set `passed = True` ONLY if `light_background_ok` is True, `spelling_ok` is True, `bottom_safe_zone_clean` is True, and `readability_score >= 6.5`.
-If `light_background_ok` is False, set `fix_instruction` to: "Switch to a bright pure white (#FFFFFF) or light off-white background with deep black text (#000000). Do NOT use a dark or black background."
+Set `passed = True` ONLY if `light_background_ok` is True, `no_hex_codes_ok` is True, `spelling_ok` is True, `bottom_safe_zone_clean` is True, and `readability_score >= 6.5`.
+If `no_hex_codes_ok` is False, set `fix_instruction` to: "Remove all hex color codes printed as text inside pills/badges and replace them with the actual label text. Do NOT print any # hex codes."
+If `light_background_ok` is False, set `fix_instruction` to: "Use a 100% pure solid flat white background from top to bottom with deep black text. Do NOT use a dark or black background."
 Return strictly valid JSON matching `LearningStoryQCResult`."""

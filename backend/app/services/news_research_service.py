@@ -9,7 +9,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Iterable, Literal
-from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qsl, quote_plus, urlencode, urljoin, urlparse, urlunparse
 
 import feedparser
 import httpx
@@ -153,6 +153,7 @@ class FeedSource:
     default_category: NewsCategory
     credibility_weight: int = 10
     kind: Literal["rss", "wp_json"] = "rss"
+    require_tech_filter: bool = True
 
 
 DEFAULT_TRUSTED_FEEDS: tuple[FeedSource, ...] = (
@@ -454,7 +455,9 @@ class NewsResearchService:
             raw_summary = entry.get("summary") or entry.get("description") or ""
             summary = self.clean_html_text(raw_summary)[:600]
             relevance_body = "" if feed_source.domain == "news.google.com" else summary
-            if not self.is_tech_relevant(title, relevance_body):
+            if feed_source.require_tech_filter and not self.is_tech_relevant(
+                title, relevance_body
+            ):
                 continue
 
             source_label = feed_source.name
@@ -726,6 +729,32 @@ class NewsResearchService:
                     buckets.pop(dom)
         return interleaved
 
+    @staticmethod
+    def build_focus_feeds(focus_hint: str) -> tuple[FeedSource, ...]:
+        """Build dynamic Google News RSS search feeds for a user-requested topic."""
+        topic = " ".join((focus_hint or "").strip().split())
+        if not topic:
+            return ()
+        encoded = quote_plus(f"{topic} when:2d")
+        return (
+            FeedSource(
+                name=f"Google News ({topic} - India)",
+                url=f"https://news.google.com/rss/search?q={encoded}&hl=en-IN&gl=IN&ceid=IN:en",
+                domain="news.google.com",
+                default_category="tech",
+                credibility_weight=12,
+                require_tech_filter=False,
+            ),
+            FeedSource(
+                name=f"Google News ({topic} - Global)",
+                url=f"https://news.google.com/rss/search?q={encoded}&hl=en-US&gl=US&ceid=US:en",
+                domain="news.google.com",
+                default_category="tech",
+                credibility_weight=11,
+                require_tech_filter=False,
+            ),
+        )
+
     async def fetch_verified_candidates(
         self,
         *,
@@ -733,15 +762,58 @@ class NewsResearchService:
         excluded_titles: Iterable[str] = (),
         freshness_hours: int | None = None,
         include_hacker_news: bool = True,
+        focus_hint: str | None = None,
     ) -> list[RawNewsCandidate]:
-        """Fetch verified fresh AI/IT/Tech/Data news concurrently across trusted sources."""
+        """Fetch verified fresh news concurrently across trusted sources (or topic search when focus_hint is given)."""
         hours = freshness_hours or self.settings.news_freshness_hours
         excluded = excluded_canonical_urls or set()
         now_utc = datetime.now(timezone.utc)
 
         headers = {"User-Agent": "InstaAutomationNewsBot/1.0 (+verified-rss-reader)"}
         timeout = httpx.Timeout(self.settings.news_fetch_timeout_seconds)
+        focus_feeds = (
+            self.build_focus_feeds(focus_hint)
+            if (focus_hint and focus_hint.strip())
+            else ()
+        )
+
         async with httpx.AsyncClient(timeout=timeout, headers=headers) as client:
+            if focus_feeds:
+                focus_batches = await asyncio.gather(
+                    *[
+                        self._fetch_single_feed(client, feed, now_utc, hours, excluded)
+                        for feed in focus_feeds
+                    ]
+                )
+                focus_combined = [item for batch in focus_batches for item in batch]
+                focus_deduped = self.deduplicate_and_sort_candidates(
+                    focus_combined,
+                    excluded_titles=excluded_titles,
+                    max_per_domain=self.settings.news_max_per_domain_in_digest,
+                )
+                if len(focus_deduped) >= self.settings.news_digest_count:
+                    return focus_deduped
+
+                base_tasks = [
+                    self._fetch_single_feed(client, feed, now_utc, hours, excluded)
+                    for feed in self.feeds
+                ]
+                if include_hacker_news:
+                    base_tasks.append(
+                        self._fetch_hacker_news_candidates(
+                            client, now_utc, hours, excluded
+                        )
+                    )
+                base_batches = await asyncio.gather(*base_tasks)
+                combined = focus_combined + [
+                    item for batch in base_batches for item in batch
+                ]
+                return self.deduplicate_and_sort_candidates(
+                    combined,
+                    excluded_titles=excluded_titles,
+                    max_per_domain=self.settings.news_max_per_domain_in_digest,
+                )
+
             tasks = [
                 self._fetch_single_feed(client, feed, now_utc, hours, excluded)
                 for feed in self.feeds
@@ -876,13 +948,15 @@ class NewsResearchService:
         candidates = await self.fetch_verified_candidates(
             excluded_canonical_urls=combined_excluded,
             excluded_titles=shown_titles,
+            focus_hint=focus_hint,
         )
 
         # If strict 36h shown-cooldown exhausted the fresh pool, retry excluding ONLY 7-day picked/published URLs
         if not candidates and shown_urls:
             logger.info("Shown-cooldown exhausted fresh pool; retrying with selected/published exclusion only.")
             candidates = await self.fetch_verified_candidates(
-                excluded_canonical_urls=used_urls
+                excluded_canonical_urls=used_urls,
+                focus_hint=focus_hint,
             )
 
         if not candidates:

@@ -24,17 +24,31 @@ def build_news_selector_prompt(
         )
 
     candidates_section = "\n\n".join(candidate_blocks)
-    focus_section = (
-        f"\nUser Focus Hint: {focus_hint.strip()}\n"
-        if focus_hint and focus_hint.strip()
-        else ""
-    )
+    clean_focus = (focus_hint or "").strip()
+    if clean_focus:
+        role_line = (
+            f"You are a strict, accuracy-first News Editor selecting daily stories specifically focused on: '{clean_focus}'."
+        )
+        objective_line = (
+            f"From the VERIFIED candidate articles listed below, select the top {top_n} most impactful, genuine news stories "
+            f"that are directly relevant to '{clean_focus}'. Prioritize direct '{clean_focus}' matches over unrelated general tech stories."
+        )
+        focus_section = f"\nUser Requested Topic Focus: {clean_focus}\n"
+    else:
+        role_line = (
+            "You are a strict, accuracy-first Tech & AI News Editor selecting daily stories for an Instagram tech audience."
+        )
+        objective_line = (
+            f"From the VERIFIED candidate articles listed below, select the top {top_n} most impactful, genuine news stories "
+            "covering AI, IT/Cybersecurity/Cloud, Technology, and Data Analytics/Engineering."
+        )
+        focus_section = ""
 
     return f"""Role:
-You are a strict, accuracy-first Tech & AI News Editor selecting daily stories for an Instagram tech audience.
+{role_line}
 
 Objective:
-From the VERIFIED candidate articles listed below, select the top {top_n} most impactful, genuine news stories covering AI, IT/Cybersecurity/Cloud, Technology, and Data Analytics/Engineering.
+{objective_line}
 {focus_section}
 Strict Anti-Fake-News & Fact-Locking Rules:
 1. NEVER invent, alter, or guess any URL, title, company name, benchmark, percentage, dollar figure, date, or quote.

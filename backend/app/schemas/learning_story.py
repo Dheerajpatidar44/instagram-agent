@@ -51,7 +51,9 @@ class LearningVisualPlan(BaseModel):
     negative_prompt: str = Field(
         default=(
             "black background, dark background, dark mode, charcoal background, navy background, "
-            "night theme, brand logos, watermarks, IOTA Academy text, blurry text, misspelled words, "
+            "night theme, gradients, vignettes, paper texture, off-white tint, card drop shadows, "
+            "hex color codes printed as text, #FFFFFF, #F59E0B, #0284C7, #10B981, "
+            "brand logos, watermarks, IOTA Academy text, blurry text, misspelled words, "
             "cut-off letters, dark cluttered background, 3D photorealistic clutter, "
             "elements or text in the bottom 10-12% margin"
         )
@@ -66,11 +68,15 @@ class LearningStoryQCResult(BaseModel):
     """Multimodal Gemini Vision quality check result for generated Learning Story artwork."""
 
     passed: bool = Field(
-        description="True only if background is bright/light, spelling is accurate, text is crisp/unclipped, and bottom logo zone is clean."
+        description="True only if background is pure solid flat white, zero hex codes appear as text, spelling is accurate, and bottom logo zone is clean."
     )
     light_background_ok: bool = Field(
         default=True,
-        description="True if the overall canvas background is bright/light (white, off-white, cream, or light paper/grid), False if dark/black/navy.",
+        description="True if the canvas background is uniform pure solid flat white from top to bottom, False if dark, tinted, or gradient.",
+    )
+    no_hex_codes_ok: bool = Field(
+        default=True,
+        description="True if NO hex color codes (such as #0284C7, #F59E0B, #FFFFFF) appear anywhere as visible text on the image.",
     )
     spelling_ok: bool = Field(
         description="True if all rendered words match expected spelling with no garbled characters."
