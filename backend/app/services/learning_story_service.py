@@ -384,6 +384,9 @@ class LearningStoryService:
             "background",
             "white",
             "grid",
+            "color",
+            "colour",
+            "hex",
             "remove",
             "add",
         )
@@ -428,9 +431,9 @@ USER EDIT INSTRUCTION (MUST BE VISIBLY APPLIED):
 Task:
 Rewrite `LearningVisualPlan` so the user's requested fix is **prominently and unmistakably applied**:
 - If the user asks to fix spacing, add top margin (for Instagram Story username), reduce bottom empty gap, or reposition/center blocks, explicitly rewrite the spatial layout instructions in `image_generation_prompt` to redistribute elements cleanly across the 9:16 canvas.
-- If the user asks for bolder/larger/darker text, explicitly instruct Extra-Bold / Heavy Black strokes (`#000000`) and larger readable typography.
+- If the user asks for bolder/larger/darker text, explicitly instruct Extra-Bold / Heavy Black strokes (deep solid black ink) and larger readable typography.
 - If the user asks to change, add, or remove specific text/examples/colors/background, update `exact_text_blocks` and `image_generation_prompt` accordingly.
-- Always keep a bright light background (never dark/black), keep the bottom 10-12% clean for our brand logo, and never draw any logos or watermarks.
+- Always keep a 100% pure solid flat white background from top to bottom (no gradients, no off-white tint, no drop shadows), NEVER write any `#HEX` color codes in `image_generation_prompt` (use plain English color names only), keep the bottom 10-12% clean for our brand logo, and never draw any logos or watermarks.
 
 Return strictly valid JSON matching `LearningVisualPlan`."""
 

@@ -92,6 +92,7 @@ async def init_db() -> None:
             "ig_media_id": "TEXT",
             "ig_error": "TEXT",
             "ig_published_at": "DATETIME",
+            "scheduled_publish_at": "DATETIME",
         }
         for col_name, col_ddl in generation_migrations.items():
             if col_name not in existing_cols:
