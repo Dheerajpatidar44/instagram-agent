@@ -1,8 +1,11 @@
-"""Async SQLite session management and engine initialization."""
+"""Async Neon PostgreSQL session management and engine initialization."""
 
 from collections.abc import AsyncGenerator
+import os
+from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
-from sqlalchemy import event, text
+from sqlalchemy import event, inspect, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -12,38 +15,87 @@ from sqlalchemy.ext.asyncio import (
 
 from app.config import get_settings
 from app.database.models import Base
+from app.utils.errors import ConfigurationAppError, ErrorCategory
 
 _engine: AsyncEngine | None = None
 _session_factory: async_sessionmaker[AsyncSession] | None = None
 
 
-def _normalize_sqlite_url(url: str) -> str:
-    if url.startswith("sqlite:///") and not url.startswith("sqlite+aiosqlite:///"):
-        return url.replace("sqlite:///", "sqlite+aiosqlite:///", 1)
-    return url
+def _normalize_postgres_url(raw_url: str) -> tuple[str, dict[str, Any]]:
+    """Normalize a PostgreSQL/Neon connection string for SQLAlchemy + asyncpg + PgBouncer."""
+    url = (raw_url or "").strip()
+    if not url:
+        raise ConfigurationAppError(
+            "DATABASE_URL is not configured.",
+            user_message="DATABASE_URL is missing. Set your Neon PostgreSQL connection string in .env.",
+            category=ErrorCategory.CONFIGURATION_ERROR,
+        )
+
+    if url.startswith("postgres://"):
+        url = "postgresql+asyncpg://" + url[len("postgres://") :]
+    elif url.startswith("postgresql://"):
+        url = "postgresql+asyncpg://" + url[len("postgresql://") :]
+    elif url.startswith("postgresql+psycopg2://"):
+        url = "postgresql+asyncpg://" + url[len("postgresql+psycopg2://") :]
+    elif not url.startswith("postgresql+asyncpg://"):
+        raise ConfigurationAppError(
+            f"Unsupported DATABASE_URL scheme: {url.split(':', 1)[0]}",
+            user_message="DATABASE_URL must be a PostgreSQL connection string (postgresql://...).",
+            category=ErrorCategory.CONFIGURATION_ERROR,
+        )
+
+    parsed = urlparse(url)
+    query_pairs = parse_qsl(parsed.query, keep_blank_values=True)
+
+    sslmode = ""
+    filtered_pairs: list[tuple[str, str]] = []
+    for k, v in query_pairs:
+        low_k = k.lower()
+        if low_k == "sslmode":
+            sslmode = v.lower().strip()
+            continue
+        if low_k == "channel_binding":
+            # asyncpg does not accept channel_binding as a URL query param
+            continue
+        filtered_pairs.append((k, v))
+
+    clean_query = urlencode(filtered_pairs)
+    clean_url = urlunparse(parsed._replace(query=clean_query))
+
+    connect_args: dict[str, Any] = {
+        # Required for Neon PgBouncer (-pooler) transaction pooling
+        "statement_cache_size": 0,
+    }
+    host_low = (parsed.hostname or "").lower()
+    if sslmode in ("require", "verify-ca", "verify-full") or "neon.tech" in host_low:
+        connect_args["ssl"] = "require"
+
+    return clean_url, connect_args
 
 
 def get_engine() -> AsyncEngine:
     global _engine
     if _engine is None:
         settings = get_settings()
-        db_url = _normalize_sqlite_url(settings.database_url)
-        is_sqlite = db_url.startswith("sqlite")
+        clean_url, connect_args = _normalize_postgres_url(settings.database_url)
         _engine = create_async_engine(
-            db_url,
+            clean_url,
             echo=False,
             future=True,
-            connect_args={"timeout": 15} if is_sqlite else {},
+            pool_pre_ping=True,
+            pool_recycle=300,
+            pool_size=5,
+            max_overflow=10,
+            connect_args=connect_args,
         )
-        if is_sqlite:
-            @event.listens_for(_engine.sync_engine, "connect")
-            def _configure_sqlite_pragmas(dbapi_connection, _connection_record) -> None:
-                cursor = dbapi_connection.cursor()
-                cursor.execute("PRAGMA journal_mode=WAL;")
-                cursor.execute("PRAGMA synchronous=NORMAL;")
-                cursor.execute("PRAGMA busy_timeout=15000;")
-                cursor.execute("PRAGMA foreign_keys=ON;")
-                cursor.close()
+        schema_name = (os.getenv("DB_SCHEMA") or "public").strip()
+
+        @event.listens_for(_engine.sync_engine, "checkout")
+        def _set_schema(dbapi_connection, _record, _proxy) -> None:
+            cursor = dbapi_connection.cursor()
+            cursor.execute(f"SET search_path TO {schema_name}")
+            cursor.close()
+
     return _engine
 
 
@@ -66,20 +118,19 @@ def reset_engine() -> None:
 
 
 async def init_db() -> None:
-    """Create all database tables and safely add new columns if missing."""
+    """Create all PostgreSQL tables and safely add any missing columns."""
     engine = get_engine()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-        res = await conn.execute(text("PRAGMA table_info(generations)"))
-        existing_cols = {row[1] for row in res.fetchall()}
-        if "plans_json" not in existing_cols:
-            await conn.execute(text("ALTER TABLE generations ADD COLUMN plans_json TEXT"))
-        if "qc_json" not in existing_cols:
-            await conn.execute(text("ALTER TABLE generations ADD COLUMN qc_json TEXT"))
-        if "additional_instructions" in existing_cols:
-            await conn.execute(text("ALTER TABLE generations DROP COLUMN additional_instructions"))
 
+        existing_cols = await conn.run_sync(
+            lambda sync_conn: {
+                col["name"] for col in inspect(sync_conn).get_columns("generations")
+            }
+        )
         generation_migrations = {
+            "plans_json": "TEXT",
+            "qc_json": "TEXT",
             "news_item_id": "TEXT",
             "news_meta_json": "TEXT",
             "trigger_source": "TEXT NOT NULL DEFAULT 'web'",
@@ -91,8 +142,8 @@ async def init_db() -> None:
             "ig_container_id": "TEXT",
             "ig_media_id": "TEXT",
             "ig_error": "TEXT",
-            "ig_published_at": "DATETIME",
-            "scheduled_publish_at": "DATETIME",
+            "ig_published_at": "TIMESTAMP WITH TIME ZONE",
+            "scheduled_publish_at": "TIMESTAMP WITH TIME ZONE",
         }
         for col_name, col_ddl in generation_migrations.items():
             if col_name not in existing_cols:
@@ -100,10 +151,15 @@ async def init_db() -> None:
                     text(f"ALTER TABLE generations ADD COLUMN {col_name} {col_ddl}")
                 )
 
-        news_res = await conn.execute(text("PRAGMA table_info(news_items)"))
-        existing_news_cols = {row[1] for row in news_res.fetchall()}
-        if existing_news_cols and "image_url" not in existing_news_cols:
-            await conn.execute(text("ALTER TABLE news_items ADD COLUMN image_url TEXT"))
+        news_cols = await conn.run_sync(
+            lambda sync_conn: {
+                col["name"] for col in inspect(sync_conn).get_columns("news_items")
+            }
+        )
+        if news_cols and "image_url" not in news_cols:
+            await conn.execute(
+                text("ALTER TABLE news_items ADD COLUMN image_url TEXT")
+            )
 
 
 async def get_db_session() -> AsyncGenerator[AsyncSession, None]:
