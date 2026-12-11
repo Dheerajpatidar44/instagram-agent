@@ -99,9 +99,9 @@ class Settings(BaseSettings):
         default=130, ge=20, le=500, alias="STORY_BRAND_LOGO_BOTTOM_MARGIN_PX"
     )
 
-    # Database & Media Storage (Cloudinary)
+    # Database (Neon PostgreSQL) & Media Storage (Cloudinary)
     database_url: str = Field(
-        default="sqlite+aiosqlite:///./instagram_agent.db", alias="DATABASE_URL"
+        default="", alias="DATABASE_URL"
     )
     storage_dir: str = Field(default="./storage", alias="STORAGE_DIR")
     cloudinary_url: str = Field(default="", alias="CLOUDINARY_URL")
