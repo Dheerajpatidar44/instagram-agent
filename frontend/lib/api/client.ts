@@ -32,6 +32,7 @@ export async function apiRequest<T>(
   try {
     response = await fetch(url, {
       ...options,
+      credentials: "include",
       cache: "no-store",
     });
   } catch {

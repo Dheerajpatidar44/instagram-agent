@@ -1,0 +1,511 @@
+"""Additive REST API endpoints powering the web dashboard without altering Telegram workflows."""
+
+import json
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+from fastapi import APIRouter, Depends, Query
+from pydantic import BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.auth import require_admin_auth
+from app.config import get_settings
+from app.database.repository import GenerationRepository
+from app.database.session import get_db_session
+from app.services.carousel_research_service import CarouselResearchService
+from app.services.idea_review_service import IdeaReviewService
+from app.services.instagram_insights_service import InstagramInsightsService
+from app.services.learning_story_service import LearningStoryService
+from app.services.news_research_service import IST_TZ
+from app.utils.errors import ConflictAppError, NotFoundAppError, ValidationAppError
+
+router = APIRouter(
+    prefix="/api/dashboard",
+    tags=["dashboard"],
+    dependencies=[Depends(require_admin_auth)],
+)
+
+
+class LearningDigestRequest(BaseModel):
+    topic_hint: Optional[str] = None
+
+
+class LearningCustomRequest(BaseModel):
+    topic_hint: str = Field(..., min_length=2, max_length=240)
+
+
+class LearningEditRequest(BaseModel):
+    instruction: str = Field(..., min_length=2, max_length=1000)
+
+
+class CarouselDraftRequest(BaseModel):
+    topic_hint: Optional[str] = None
+
+
+class CarouselEditScriptRequest(BaseModel):
+    instruction: str = Field(..., min_length=2, max_length=1500)
+    target_slide_number: Optional[int] = Field(default=None, ge=1, le=10)
+
+
+class CarouselRewriteCaptionRequest(BaseModel):
+    instruction: str = Field(
+        default="Write a punchy, engaging Instagram caption with relevant hashtags.",
+        min_length=2,
+        max_length=1000,
+    )
+
+
+class IdeaReviewRequest(BaseModel):
+    idea: str = Field(..., min_length=3, max_length=2000)
+
+
+class ScheduleStoryRequest(BaseModel):
+    scheduled_at_iso: str = Field(
+        ..., description="ISO-8601 datetime string (timezone-aware recommended, or treated as IST)."
+    )
+
+
+class UpdateCaptionRequest(BaseModel):
+    caption: str = Field(..., max_length=2200)
+
+
+@router.get("/status")
+async def get_dashboard_status(
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Return extended automation, scheduler, presenter asset, and queue counts."""
+    settings = get_settings()
+    repo = GenerationRepository(session)
+    scheduled = await repo.list_scheduled_generations()
+    generations, total_projects = await repo.list_generations(limit=5, offset=0)
+    digests, total_digests = await repo.list_news_digests(limit=1, offset=0)
+
+    has_wrong = settings.resolve_carousel_wrong_person_path() is not None
+    has_right = settings.resolve_carousel_right_person_path() is not None
+
+    if settings.instagram_enabled and settings.has_instagram_config:
+        ig_state = "configured"
+        ig_label = "Enabled & Configured"
+    elif settings.dev_mock_mode:
+        ig_state = "mock"
+        ig_label = "Dev Mock Mode"
+    else:
+        ig_state = "disabled"
+        ig_label = "Disabled / Missing Token"
+
+    return {
+        "server_time_ist": datetime.now(IST_TZ).strftime("%Y-%m-%d %H:%M IST"),
+        "daily_news_scheduler": {
+            "enabled": settings.daily_news_scheduler_enabled,
+            "time_ist": settings.daily_news_time_ist,
+        },
+        "learning_story_scheduler": {
+            "enabled": settings.learning_story_scheduler_enabled,
+            "time_ist": settings.learning_story_time_ist,
+        },
+        "instagram_publisher": {
+            "state": ig_state,
+            "label": ig_label,
+        },
+        "carousel_assets": {
+            "ready": has_wrong and has_right,
+            "has_wrong_pose": has_wrong,
+            "has_right_pose": has_right,
+            "slide_count": settings.default_carousel_slide_count,
+        },
+        "telegram_enabled": settings.telegram_enabled and settings.has_telegram_config,
+        "news_freshness_hours": settings.news_freshness_hours,
+        "counts": {
+            "scheduled_count": len(scheduled),
+            "total_projects": total_projects,
+            "total_digests": total_digests,
+        },
+        "latest_digest_date": digests[0].digest_date if digests else None,
+        "recent_projects": [
+            {
+                "generation_id": g.id,
+                "original_input": g.original_input,
+                "content_type": g.content_type,
+                "status": g.status,
+                "ig_publish_status": g.ig_publish_status,
+                "trigger_source": g.trigger_source,
+                "created_at": g.created_at.isoformat() if g.created_at else None,
+            }
+            for g in generations
+        ],
+    }
+
+
+# ------------------------------------------------------------------
+# Learning Stories (mirrors /learn)
+# ------------------------------------------------------------------
+
+@router.post("/learning/digest")
+async def create_learning_digest(
+    body: Optional[LearningDigestRequest] = None,
+) -> dict[str, Any]:
+    """Research Top-5 Learning Story topics and persist the digest."""
+    service = LearningStoryService(settings=get_settings())
+    rec, candidates = await service.create_learning_digest(
+        trigger_source="web_ui",
+        topic_hint=(body.topic_hint.strip() if body and body.topic_hint else None),
+    )
+    return {
+        "digest_id": rec.id,
+        "digest_date": rec.digest_date,
+        "topics": [c.model_dump(mode="json") for c in candidates],
+    }
+
+
+@router.post("/learning/digests/{digest_id}/items/{rank}/generate")
+async def generate_learning_from_digest(
+    digest_id: str,
+    rank: int,
+) -> dict[str, Any]:
+    """Generate a 9:16 Learning Story from a selected Top-5 digest item."""
+    service = LearningStoryService(settings=get_settings())
+    gen_id, topic, visual_plan, _img_bytes = await service.generate_story_from_digest_rank(
+        digest_id=digest_id,
+        rank=rank,
+    )
+    return {
+        "generation_id": gen_id,
+        "topic": topic.model_dump(mode="json"),
+        "layout_concept": visual_plan.layout_concept,
+    }
+
+
+@router.post("/learning/custom")
+async def generate_learning_custom_topic(
+    body: LearningCustomRequest,
+) -> dict[str, Any]:
+    """Generate a 9:16 Learning Story directly from a custom topic."""
+    service = LearningStoryService(settings=get_settings())
+    gen_id, topic, visual_plan, _img_bytes = await service.generate_story_for_custom_topic(
+        topic_hint=body.topic_hint.strip(),
+    )
+    return {
+        "generation_id": gen_id,
+        "topic": topic.model_dump(mode="json"),
+        "layout_concept": visual_plan.layout_concept,
+    }
+
+
+@router.post("/learning/{generation_id}/edit")
+async def edit_learning_story(
+    generation_id: str,
+    body: LearningEditRequest,
+) -> dict[str, Any]:
+    """Edit an existing Learning Story image using plain-English instructions."""
+    service = LearningStoryService(settings=get_settings())
+    new_gen_id, topic, visual_plan, _img_bytes = await service.edit_story_image(
+        generation_id,
+        edit_instruction=body.instruction.strip(),
+    )
+    return {
+        "generation_id": new_gen_id,
+        "topic": topic.model_dump(mode="json"),
+        "layout_concept": visual_plan.layout_concept,
+    }
+
+
+@router.post("/learning/{generation_id}/regenerate")
+async def regenerate_learning_story(generation_id: str) -> dict[str, Any]:
+    """Regenerate a brand-new visual layout for an existing Learning Story topic."""
+    service = LearningStoryService(settings=get_settings())
+    new_gen_id, topic, visual_plan, _img_bytes = await service.regenerate_story_design(
+        generation_id,
+    )
+    return {
+        "generation_id": new_gen_id,
+        "topic": topic.model_dump(mode="json"),
+        "layout_concept": visual_plan.layout_concept,
+    }
+
+
+# ------------------------------------------------------------------
+# Comparison Carousels (mirrors /carousel)
+# ------------------------------------------------------------------
+
+@router.post("/carousels/draft")
+async def create_carousel_draft(
+    body: Optional[CarouselDraftRequest] = None,
+) -> dict[str, Any]:
+    """Research a 10-slide comparison Carousel draft BEFORE rendering PNGs."""
+    service = CarouselResearchService(settings=get_settings())
+    gen_id, script = await service.create_carousel_draft(
+        topic_hint=(body.topic_hint.strip() if body and body.topic_hint else None),
+    )
+    return {
+        "generation_id": gen_id,
+        "script": script.model_dump(mode="json"),
+        "formatted_caption": service.format_instagram_caption(script),
+    }
+
+
+@router.get("/carousels/{generation_id}/draft")
+async def get_carousel_draft(
+    generation_id: str,
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Fetch persisted comparison Carousel script draft and metadata."""
+    repo = GenerationRepository(session)
+    rec = await repo.get_generation(generation_id)
+    if not rec:
+        raise NotFoundAppError(f"Carousel '{generation_id}' not found.")
+    script_data = None
+    if rec.plans_json:
+        try:
+            blob = json.loads(rec.plans_json)
+            script_data = blob.get("carousel_comparison") or (
+                blob.get("content_plan") or {}
+            ).get("carousel_comparison")
+        except Exception:
+            script_data = None
+    return {
+        "generation_id": rec.id,
+        "status": rec.status,
+        "approval_status": rec.approval_status,
+        "ig_publish_status": rec.ig_publish_status,
+        "ig_caption": rec.ig_caption,
+        "script": script_data,
+    }
+
+
+@router.post("/carousels/{generation_id}/regenerate-draft")
+async def regenerate_carousel_draft(
+    generation_id: str,
+    body: Optional[CarouselDraftRequest] = None,
+) -> dict[str, Any]:
+    """Replace an unrendered Carousel draft with a newly researched topic."""
+    service = CarouselResearchService(settings=get_settings())
+    script = await service.regenerate_carousel_draft(
+        generation_id,
+        topic_hint=(body.topic_hint.strip() if body and body.topic_hint else None),
+    )
+    return {
+        "generation_id": generation_id,
+        "script": script.model_dump(mode="json"),
+        "formatted_caption": service.format_instagram_caption(script),
+    }
+
+
+@router.post("/carousels/{generation_id}/edit-script")
+async def edit_carousel_script(
+    generation_id: str,
+    body: CarouselEditScriptRequest,
+) -> dict[str, Any]:
+    """Edit Carousel slide copy or design spec using plain instructions."""
+    service = CarouselResearchService(settings=get_settings())
+    updated_script, edit_res = await service.edit_carousel_script(
+        generation_id,
+        body.instruction.strip(),
+        target_slide_number=body.target_slide_number,
+    )
+    return {
+        "generation_id": generation_id,
+        "script": updated_script.model_dump(mode="json"),
+        "summary": edit_res.change_summary,
+        "formatted_caption": service.format_instagram_caption(updated_script),
+    }
+
+
+@router.post("/carousels/{generation_id}/rewrite-caption")
+async def rewrite_carousel_caption(
+    generation_id: str,
+    body: CarouselRewriteCaptionRequest,
+) -> dict[str, Any]:
+    """Rewrite a Carousel Instagram caption with AI."""
+    service = CarouselResearchService(settings=get_settings())
+    caption = await service.rewrite_carousel_caption(
+        generation_id,
+        body.instruction.strip(),
+    )
+    return {
+        "generation_id": generation_id,
+        "caption": caption,
+    }
+
+
+@router.post("/carousels/{generation_id}/render")
+async def render_carousel_slides(generation_id: str) -> dict[str, Any]:
+    """Approve a Carousel draft and render all 10 PNG slides."""
+    service = CarouselResearchService(settings=get_settings())
+    uris = await service.render_carousel_slides(generation_id)
+    return {
+        "generation_id": generation_id,
+        "rendered_count": len(uris),
+        "image_uris": uris,
+    }
+
+
+@router.post("/generations/{generation_id}/caption")
+async def update_generation_caption(
+    generation_id: str,
+    body: UpdateCaptionRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Save a manually edited Instagram caption on any generation."""
+    repo = GenerationRepository(session)
+    rec = await repo.get_generation(generation_id)
+    if not rec:
+        raise NotFoundAppError(f"Generation '{generation_id}' not found.")
+    if rec.ig_publish_status == "published":
+        raise ConflictAppError("Already published to Instagram. Caption editing is locked.")
+    await repo.update_generation_automation(generation_id, ig_caption=body.caption.strip())
+    return {"generation_id": generation_id, "caption": body.caption.strip()}
+
+
+# ------------------------------------------------------------------
+# Idea Review (mirrors /review)
+# ------------------------------------------------------------------
+
+@router.post("/idea-review")
+async def review_idea(body: IdeaReviewRequest) -> dict[str, Any]:
+    """Evaluate a content idea against past Instagram performance and history."""
+    service = IdeaReviewService(settings=get_settings())
+    review_id, result = await service.review_idea(body.idea.strip())
+    return {
+        "review_id": review_id,
+        "idea": body.idea.strip(),
+        "result": result.model_dump(mode="json"),
+    }
+
+
+# ------------------------------------------------------------------
+# Scheduled Stories Queue (mirrors /scheduled)
+# ------------------------------------------------------------------
+
+@router.get("/scheduled")
+async def list_scheduled_stories(
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """List upcoming scheduled Instagram Stories."""
+    repo = GenerationRepository(session)
+    items = await repo.list_scheduled_generations()
+    return {
+        "items": [
+            {
+                "generation_id": item.id,
+                "content_type": item.content_type,
+                "trigger_source": item.trigger_source,
+                "original_input": item.original_input,
+                "scheduled_publish_at_utc": (
+                    item.scheduled_publish_at.isoformat()
+                    if item.scheduled_publish_at
+                    else None
+                ),
+                "scheduled_publish_at_ist": (
+                    item.scheduled_publish_at.astimezone(IST_TZ).strftime(
+                        "%Y-%m-%d %H:%M IST"
+                    )
+                    if item.scheduled_publish_at
+                    else None
+                ),
+                "ig_publish_status": item.ig_publish_status,
+            }
+            for item in items
+        ],
+        "total": len(items),
+    }
+
+
+@router.post("/generations/{generation_id}/schedule")
+async def schedule_story(
+    generation_id: str,
+    body: ScheduleStoryRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Schedule a completed Story for Instagram publishing."""
+    try:
+        raw = body.scheduled_at_iso.strip().replace("Z", "+00:00")
+        parsed = datetime.fromisoformat(raw)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=IST_TZ)
+        utc_dt = parsed.astimezone(timezone.utc)
+    except Exception as exc:
+        raise ValidationAppError("Invalid date/time format. Please pick a valid future IST time.") from exc
+
+    if utc_dt <= datetime.now(timezone.utc):
+        raise ValidationAppError("Scheduled time must be in the future.")
+
+    repo = GenerationRepository(session)
+    rec = await repo.get_generation(generation_id)
+    if not rec:
+        raise NotFoundAppError(f"Generation '{generation_id}' not found.")
+    if rec.ig_publish_status == "published":
+        raise ConflictAppError("This generation is already published to Instagram.")
+
+    await repo.schedule_generation(generation_id, scheduled_publish_at=utc_dt)
+    return {
+        "generation_id": generation_id,
+        "scheduled_publish_at_utc": utc_dt.isoformat(),
+        "scheduled_publish_at_ist": utc_dt.astimezone(IST_TZ).strftime("%Y-%m-%d %H:%M IST"),
+    }
+
+
+@router.delete("/generations/{generation_id}/schedule")
+async def cancel_scheduled_story(
+    generation_id: str,
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Cancel a previously scheduled Story."""
+    repo = GenerationRepository(session)
+    ok = await repo.cancel_scheduled_generation(generation_id)
+    if not ok:
+        raise NotFoundAppError(f"No scheduled generation found for '{generation_id}'.")
+    return {"generation_id": generation_id, "cancelled": True}
+
+
+# ------------------------------------------------------------------
+# Insights (mirrors /insights)
+# ------------------------------------------------------------------
+
+@router.get("/insights")
+async def get_insights(
+    force_sync: bool = Query(default=False),
+) -> dict[str, Any]:
+    """Return Instagram Carousel performance insights and domain rankings."""
+    service = InstagramInsightsService(settings=get_settings())
+    summary = await service.get_performance_summary(force_sync=force_sync)
+    return {
+        "insights_mode": summary.insights_mode,
+        "total_tracked": summary.total_tracked,
+        "mature_scored_count": summary.mature_scored_count,
+        "sync_warning": summary.sync_warning,
+        "last_synced_at": (
+            summary.last_synced_at.isoformat()
+            if getattr(summary, "last_synced_at", None)
+            else None
+        ),
+        "domain_rankings": [
+            {
+                "domain": domain,
+                "post_count": post_count,
+                "avg_score": round(float(avg_score), 2),
+                "avg_reach": 0.0,
+                "avg_saves": 0.0,
+                "avg_shares": 0.0,
+            }
+            for domain, avg_score, post_count in (summary.domain_rankings or [])
+        ],
+        "top_posts": [
+            {
+                "media_id": p.ig_media_id,
+                "title": p.topic_title or p.ig_media_id,
+                "domain": p.domain,
+                "score": round(float(p.engagement_score), 2),
+                "reach": int(p.reach or 0),
+                "views": int(p.views or 0),
+                "saved": int(p.saved or 0),
+                "shares": int(p.shares or 0),
+                "likes": int(p.likes or 0),
+                "comments": int(p.comments or 0),
+                "permalink": p.permalink,
+                "published_at": (
+                    p.published_at.isoformat() if p.published_at else None
+                ),
+            }
+            for p in (summary.top_winners or [])
+        ],
+    }

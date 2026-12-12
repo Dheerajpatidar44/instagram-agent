@@ -6,7 +6,9 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.api.auth import router as auth_router
 from app.api.automation import router as automation_router
+from app.api.dashboard import router as dashboard_router
 from app.api.generations import router as generations_router
 from app.api.images import router as images_router
 from app.config import get_settings
@@ -118,6 +120,8 @@ def create_app() -> FastAPI:
             quality_review_model=cfg.quality_review_model,
         )
 
+    app.include_router(auth_router)
+    app.include_router(dashboard_router)
     app.include_router(generations_router)
     app.include_router(images_router)
     app.include_router(automation_router)

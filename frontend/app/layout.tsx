@@ -1,21 +1,16 @@
 import type { Metadata } from "next";
-import { Geist, Geist_Mono } from "next/font/google";
+import { Inter } from "next/font/google";
+import { ToastProvider } from "@/components/ui/toast";
 import "./globals.css";
 
-const geistSans = Geist({
-  variable: "--font-geist-sans",
-  subsets: ["latin"],
-});
-
-const geistMono = Geist_Mono({
-  variable: "--font-geist-mono",
+const inter = Inter({
+  variable: "--font-inter",
   subsets: ["latin"],
 });
 
 export const metadata: Metadata = {
-  title: "StudioFrame — Instagram AI Image Generation Agent",
-  description:
-    "AI creative studio for generating cohesive Instagram Carousels and Stories.",
+  title: "Instagram Automation Dashboard",
+  description: "Simple control panel for Instagram AI Stories, Carousels, Scheduling & Insights.",
 };
 
 export default function RootLayout({
@@ -24,16 +19,9 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html
-      lang="en"
-      className={`${geistSans.variable} ${geistMono.variable} dark h-full antialiased`}
-      suppressHydrationWarning
-    >
-      <body
-        className="min-h-full bg-[#09090B] font-sans text-zinc-100 selection:bg-amber-500/30 selection:text-amber-100"
-        suppressHydrationWarning
-      >
-        {children}
+    <html lang="en" className={`${inter.variable} h-full antialiased`}>
+      <body className="min-h-full bg-slate-50 font-sans text-slate-900">
+        <ToastProvider>{children}</ToastProvider>
       </body>
     </html>
   );

@@ -234,6 +234,14 @@ class Settings(BaseSettings):
         default=48, ge=0, le=168, alias="INSTAGRAM_INSIGHTS_MIN_POST_AGE_HOURS"
     )
 
+    # Admin Dashboard Login-Only Auth Settings (optional; Telegram bot unaffected)
+    admin_username: str = Field(default="", alias="ADMIN_USERNAME")
+    admin_password: str = Field(default="", alias="ADMIN_PASSWORD")
+    admin_session_secret: str = Field(default="", alias="ADMIN_SESSION_SECRET")
+    admin_session_ttl_hours: int = Field(
+        default=24, ge=1, le=720, alias="ADMIN_SESSION_TTL_HOURS"
+    )
+
     @property
     def resolved_learning_story_image_model(self) -> str:
         """Return dedicated learning story image model if set, otherwise fallback to image_model."""

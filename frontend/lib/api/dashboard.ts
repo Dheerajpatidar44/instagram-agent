@@ -1,0 +1,250 @@
+import { apiRequest, resolveApiUrl } from "./client";
+import type {
+  CarouselDraftResponse,
+  DashboardStatus,
+  GenerationResults,
+  IdeaReviewResponse,
+  InsightsResponse,
+  LearningDigestResponse,
+  NewsDigestSummary,
+  ProjectSummary,
+  ScheduledItem,
+} from "@/types/dashboard";
+
+export function getDashboardStatus() {
+  return apiRequest<DashboardStatus>("/api/dashboard/status");
+}
+
+// News Stories (reuses existing automation endpoints)
+export function listNewsDigests(limit = 10) {
+  return apiRequest<{ items: NewsDigestSummary[]; total: number }>(
+    `/api/automation/digests?limit=${limit}`
+  );
+}
+
+export function triggerNewsDigest(focusHint?: string) {
+  const params = new URLSearchParams({ send_to_telegram: "false" });
+  if (focusHint && focusHint.trim()) {
+    params.set("focus_hint", focusHint.trim());
+  }
+  return apiRequest<{
+    digest_id: string;
+    digest_date: string;
+    items_count: number;
+    items: NewsDigestSummary["items"];
+  }>(`/api/automation/news-digest?${params.toString()}`, {
+    method: "POST",
+  });
+}
+
+export function generateStoryFromNews(digestId: string, rank: number) {
+  return apiRequest<{ generation_id: string; status: string }>(
+    `/api/automation/digests/${encodeURIComponent(digestId)}/items/${rank}/generate?content_type=story&image_count=1`,
+    { method: "POST" }
+  );
+}
+
+// Learning Stories
+export function createLearningDigest(topicHint?: string) {
+  return apiRequest<LearningDigestResponse>("/api/dashboard/learning/digest", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ topic_hint: topicHint?.trim() || null }),
+  });
+}
+
+export function generateLearningFromDigest(digestId: string, rank: number) {
+  return apiRequest<{ generation_id: string; layout_concept: string }>(
+    `/api/dashboard/learning/digests/${encodeURIComponent(digestId)}/items/${rank}/generate`,
+    { method: "POST" }
+  );
+}
+
+export function generateLearningCustom(topicHint: string) {
+  return apiRequest<{ generation_id: string; layout_concept: string }>(
+    "/api/dashboard/learning/custom",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ topic_hint: topicHint.trim() }),
+    }
+  );
+}
+
+export function editLearningStory(generationId: string, instruction: string) {
+  return apiRequest<{ generation_id: string; layout_concept: string }>(
+    `/api/dashboard/learning/${encodeURIComponent(generationId)}/edit`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ instruction: instruction.trim() }),
+    }
+  );
+}
+
+export function regenerateLearningStory(generationId: string) {
+  return apiRequest<{ generation_id: string }>(
+    `/api/dashboard/learning/${encodeURIComponent(generationId)}/regenerate`,
+    { method: "POST" }
+  );
+}
+
+// Carousels
+export function createCarouselDraft(topicHint?: string) {
+  return apiRequest<CarouselDraftResponse>("/api/dashboard/carousels/draft", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ topic_hint: topicHint?.trim() || null }),
+  });
+}
+
+export function getCarouselDraft(generationId: string) {
+  return apiRequest<CarouselDraftResponse & { status: string; approval_status?: string; ig_caption?: string }>(
+    `/api/dashboard/carousels/${encodeURIComponent(generationId)}/draft`
+  );
+}
+
+export function regenerateCarouselDraft(generationId: string, topicHint?: string) {
+  return apiRequest<CarouselDraftResponse>(
+    `/api/dashboard/carousels/${encodeURIComponent(generationId)}/regenerate-draft`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ topic_hint: topicHint?.trim() || null }),
+    }
+  );
+}
+
+export function editCarouselScript(
+  generationId: string,
+  instruction: string,
+  targetSlideNumber?: number | null
+) {
+  return apiRequest<CarouselDraftResponse>(
+    `/api/dashboard/carousels/${encodeURIComponent(generationId)}/edit-script`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        instruction: instruction.trim(),
+        target_slide_number: targetSlideNumber ?? null,
+      }),
+    }
+  );
+}
+
+export function rewriteCarouselCaption(generationId: string, instruction: string) {
+  return apiRequest<{ generation_id: string; caption: string }>(
+    `/api/dashboard/carousels/${encodeURIComponent(generationId)}/rewrite-caption`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ instruction: instruction.trim() }),
+    }
+  );
+}
+
+export function renderCarouselSlides(generationId: string) {
+  return apiRequest<{ generation_id: string; rendered_count: number }>(
+    `/api/dashboard/carousels/${encodeURIComponent(generationId)}/render`,
+    { method: "POST" }
+  );
+}
+
+// Idea Review
+export function reviewIdea(idea: string) {
+  return apiRequest<IdeaReviewResponse>("/api/dashboard/idea-review", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ idea: idea.trim() }),
+  });
+}
+
+// Scheduled Queue
+export function listScheduledStories() {
+  return apiRequest<{ items: ScheduledItem[]; total: number }>("/api/dashboard/scheduled");
+}
+
+export function scheduleStory(generationId: string, scheduledAtIso: string) {
+  return apiRequest<{ generation_id: string; scheduled_publish_at_ist: string }>(
+    `/api/dashboard/generations/${encodeURIComponent(generationId)}/schedule`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ scheduled_at_iso: scheduledAtIso }),
+    }
+  );
+}
+
+export function cancelScheduledStory(generationId: string) {
+  return apiRequest<{ generation_id: string; cancelled: boolean }>(
+    `/api/dashboard/generations/${encodeURIComponent(generationId)}/schedule`,
+    { method: "DELETE" }
+  );
+}
+
+// Insights
+export function getInsights(forceSync = false) {
+  return apiRequest<InsightsResponse>(
+    `/api/dashboard/insights?force_sync=${forceSync ? "true" : "false"}`
+  );
+}
+
+// Library / Generations (reuses existing generation endpoints)
+export function listGenerations(contentType?: "carousel" | "story") {
+  const query = contentType ? `?content_type=${contentType}&limit=60` : "?limit=60";
+  return apiRequest<{ items: ProjectSummary[]; total: number }>(`/api/generations${query}`);
+}
+
+export function getGenerationResults(generationId: string) {
+  return apiRequest<GenerationResults>(
+    `/api/generations/${encodeURIComponent(generationId)}/results`
+  );
+}
+
+export function regenerateSlide(
+  generationId: string,
+  slideNumber: number,
+  correctionInstructions?: string
+) {
+  return apiRequest<{ generation_id: string; slide_number: number }>(
+    `/api/generations/${encodeURIComponent(generationId)}/slides/${slideNumber}/regenerate`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        correction_instructions: correctionInstructions?.trim() || undefined,
+        edit_current_image: true,
+      }),
+    }
+  );
+}
+
+export function saveGenerationCaption(generationId: string, caption: string) {
+  return apiRequest<{ generation_id: string; caption: string }>(
+    `/api/dashboard/generations/${encodeURIComponent(generationId)}/caption`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ caption }),
+    }
+  );
+}
+
+export function publishToInstagram(generationId: string) {
+  return apiRequest<{ status?: string; media_id?: string; message?: string }>(
+    `/api/generations/${encodeURIComponent(generationId)}/publish-instagram`,
+    { method: "POST" }
+  );
+}
+
+export function deleteGeneration(generationId: string) {
+  return apiRequest<{ deleted: boolean }>(
+    `/api/generations/${encodeURIComponent(generationId)}`,
+    { method: "DELETE" }
+  );
+}
+
+export function getDownloadZipUrl(generationId: string) {
+  return resolveApiUrl(`/api/generations/${encodeURIComponent(generationId)}/download`);
+}
