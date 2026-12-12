@@ -20,10 +20,12 @@ from app.image_processing.story_editorial_renderer import (
 )
 from app.schemas.carousel_comparison import CarouselComparisonScript
 from app.schemas.content_plan import StoryEditorialSpec
+from app.schemas.idea_review import IdeaReviewResult
 from app.schemas.learning_story import LearningTopicCandidate, LearningVisualPlan
 from app.schemas.news import CaptionRewriteOutput, NewsSourceSnapshot
 from app.services.carousel_research_service import CarouselResearchService
 from app.services.gemini_service import GeminiService
+from app.services.idea_review_service import IdeaReviewService
 from app.services.instagram_insights_service import (
     CarouselPerformanceSummary,
     InstagramInsightsService,
@@ -51,6 +53,7 @@ class TelegramBotService:
         news_service: NewsResearchService | None = None,
         carousel_service: CarouselResearchService | None = None,
         learning_service: LearningStoryService | None = None,
+        idea_review_service: IdeaReviewService | None = None,
         ig_publisher: InstagramPublisherService | None = None,
         insights_service: InstagramInsightsService | None = None,
         generation_starter: Callable[..., Awaitable[str]] | None = None,
@@ -77,6 +80,11 @@ class TelegramBotService:
             gemini=self.gemini,
             storage=self.storage,
         )
+        self.idea_review_service = idea_review_service or IdeaReviewService(
+            settings=self.settings,
+            gemini=self.gemini,
+            insights_service=self.insights_service,
+        )
         self.ig_publisher = ig_publisher or InstagramPublisherService(self.settings)
         self._generation_starter = generation_starter
         self._slide_regenerator = slide_regenerator
@@ -94,6 +102,7 @@ class TelegramBotService:
         self.insights_service.settings = settings
         self.carousel_service.configure(settings)
         self.learning_service.configure(settings)
+        self.idea_review_service.configure(settings)
         self.ig_publisher.settings = settings
 
     def _bot_api_url(self, method: str) -> str:
@@ -473,6 +482,52 @@ class TelegramBotService:
                 f"{dt_ist.strftime('%Y-%m-%d %H:%M IST')} is already in the past."
             )
         return dt_ist.astimezone(timezone.utc)
+
+    @staticmethod
+    def build_idea_review_message_and_keyboard(
+        review_id: str,
+        idea: str,
+        result: IdeaReviewResult,
+    ) -> tuple[str, dict[str, Any]]:
+        """Format data-grounded Idea Review report with one-click Story & Carousel launch buttons."""
+        hooks_lines = "\n".join(
+            f"  {idx}. {html.escape(h)}"
+            for idx, h in enumerate(result.upgraded_hooks, start=1)
+        )
+        imp_lines = "\n".join(f"• {html.escape(i)}" for i in result.improvements)
+        dup_block = (
+            f"\n<b>Duplicate Alert:</b> {html.escape(result.duplicate_warning)}\n"
+            if result.duplicate_warning.strip()
+            else ""
+        )
+        text = (
+            f"<b>Idea Review</b> (<code>{html.escape(review_id)}</code>)\n"
+            f"<b>Idea:</b> <i>{html.escape(idea[:180])}</i>\n\n"
+            f"<b>Verdict:</b> {html.escape(result.verdict)} (<b>{result.predicted_score:.1f}/10</b>)\n"
+            f"<b>Best Format:</b> {html.escape(result.recommended_format)}\n"
+            f"<i>{html.escape(result.format_reason)}</i>\n\n"
+            f"<b>Performance Feedback:</b>\n{html.escape(result.data_backed_reasoning)}\n"
+            f"{dup_block}\n"
+            f"<b>Upgraded Hooks:</b>\n{hooks_lines}\n\n"
+            f"<b>Suggested Tweaks:</b>\n{imp_lines}"
+        )
+        keyboard = {
+            "inline_keyboard": [
+                [
+                    {
+                        "text": "🚀 Create Learning Story",
+                        "callback_data": f"rev_learn:{review_id}",
+                    }
+                ],
+                [
+                    {
+                        "text": "📊 Create 10-Slide Carousel",
+                        "callback_data": f"rev_car:{review_id}",
+                    }
+                ],
+            ]
+        }
+        return text, keyboard
 
     @staticmethod
     def build_learning_digest_message_and_keyboard(
@@ -1746,6 +1801,75 @@ class TelegramBotService:
             )
             return
 
+        if action == "rev_learn" and len(parts) == 2:
+            review_id = parts[1]
+            cached = self.idea_review_service.get_cached_review(review_id)
+            if not cached:
+                await _ack("Review session expired. Please run /review again.", alert=True)
+                return
+            lock_key = f"lpick:{chat_id}"
+            if lock_key in self._active_render_locks:
+                await _ack("A Learning Story is already generating. Please wait...", alert=True)
+                return
+            self._active_render_locks.add(lock_key)
+            await _ack("Creating Learning Story from reviewed idea...")
+            topic_hint = cached.result.refined_topic_prompt or cached.original_idea
+            await self.send_message(
+                chat_id,
+                f"⏳ <b>Creating Learning Story</b> from your reviewed idea:\n"
+                f"<i>{html.escape(topic_hint[:150])}</i>",
+            )
+
+            async def _run_rev_learn() -> None:
+                try:
+                    gen_id, topic, visual_plan, img_bytes = (
+                        await self.learning_service.generate_story_for_custom_topic(
+                            topic_hint=topic_hint,
+                            telegram_chat_id=chat_id,
+                        )
+                    )
+                    await self.send_learning_story_preview_to_telegram(
+                        generation_id=gen_id,
+                        topic=topic,
+                        visual_plan=visual_plan,
+                        image_bytes=img_bytes,
+                        chat_id=chat_id,
+                    )
+                except Exception as exc:
+                    err = html.escape(exc.user_message if isinstance(exc, AppError) else str(exc))
+                    await self.send_message(chat_id, f"<b>Learning Story generation failed:</b> {err}")
+                finally:
+                    self._active_render_locks.discard(lock_key)
+
+            task = asyncio.create_task(_run_rev_learn())
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+            return
+
+        if action == "rev_car" and len(parts) == 2:
+            review_id = parts[1]
+            cached = self.idea_review_service.get_cached_review(review_id)
+            if not cached:
+                await _ack("Review session expired. Please run /review again.", alert=True)
+                return
+            await _ack("Researching 10-slide Carousel draft...")
+            topic_hint = cached.result.refined_topic_prompt or cached.original_idea
+            await self.send_message(
+                chat_id,
+                f"⏳ <b>Researching 10-Slide Carousel</b> from your reviewed idea:\n"
+                f"<i>{html.escape(topic_hint[:150])}</i>",
+            )
+            try:
+                gen_id, script = await self.carousel_service.create_carousel_draft(
+                    chat_id=chat_id,
+                    topic_hint=topic_hint,
+                )
+                await self.send_carousel_draft_to_telegram(gen_id, script, chat_id=chat_id)
+            except Exception as exc:
+                err = html.escape(exc.user_message if isinstance(exc, AppError) else str(exc))
+                await self.send_message(chat_id, f"<b>Carousel Research Notice:</b> {err}")
+            return
+
         await _ack("Unknown action.")
 
     async def _trigger_and_send_digest(
@@ -1796,6 +1920,7 @@ class TelegramBotService:
                 "• /learn &lt;topic&gt; — Generate a dynamic Learning Story directly on a topic\n"
                 "• /carousel — Research a fresh 10-slide comparison Carousel (Data/Business Analytics, MIS, Data Science, Tech Jobs)\n"
                 "• /carousel &lt;topic&gt; — Focus Carousel research on a specific topic\n"
+                "• /review &lt;idea&gt; — Review a post/story/carousel idea against past IG performance\n"
                 "• /scheduled — View &amp; manage upcoming scheduled Instagram Stories\n"
                 "• /insights — View top-performing Instagram Carousels &amp; Reach/Saves stats\n"
                 "• /status — Check scheduler, presenter assets &amp; Instagram publishing config\n"
@@ -1888,6 +2013,41 @@ class TelegramBotService:
                 "\n".join(lines),
                 reply_markup={"inline_keyboard": buttons},
             )
+            return
+
+        if lower.startswith("/review"):
+            idea = text[7:].strip()
+            if not idea:
+                factory = get_session_factory()
+                async with factory() as session:
+                    repo = GenerationRepository(session)
+                    await repo.set_telegram_pending_action(
+                        chat_id=chat_id,
+                        pending_action="awaiting_idea_review",
+                        target_generation_id="review_idea",
+                        target_slide_number=1,
+                    )
+                await self.send_message(
+                    chat_id,
+                    "<b>Idea Reviewer</b>\n"
+                    "Send your post, Story, or Carousel idea and I will evaluate it against our past Instagram performance.\n\n"
+                    "Send /cancel to abort.",
+                )
+                return
+
+            await self.send_message(
+                chat_id,
+                "Reviewing your idea against past Instagram performance &amp; topic history...",
+            )
+            try:
+                review_id, result = await self.idea_review_service.review_idea(idea)
+                msg_text, kb = self.build_idea_review_message_and_keyboard(
+                    review_id, idea, result
+                )
+                await self.send_message(chat_id, msg_text, reply_markup=kb)
+            except Exception as exc:
+                err = html.escape(exc.user_message if isinstance(exc, AppError) else str(exc))
+                await self.send_message(chat_id, f"<b>Idea Review Notice:</b> {err}")
             return
 
         if lower.startswith("/insights"):
@@ -1987,6 +2147,22 @@ class TelegramBotService:
             gen_id = state.target_generation_id
             slide_num = state.target_slide_number if state.target_slide_number is not None else 1
             await repo.set_telegram_pending_action(chat_id=chat_id, pending_action=None)
+
+        if pending_action == "awaiting_idea_review":
+            await self.send_message(
+                chat_id,
+                "Reviewing your idea against past Instagram performance &amp; topic history...",
+            )
+            try:
+                review_id, result = await self.idea_review_service.review_idea(text)
+                msg_text, kb = self.build_idea_review_message_and_keyboard(
+                    review_id, text, result
+                )
+                await self.send_message(chat_id, msg_text, reply_markup=kb)
+            except Exception as exc:
+                err = html.escape(exc.user_message if isinstance(exc, AppError) else str(exc))
+                await self.send_message(chat_id, f"<b>Idea Review Notice:</b> {err}")
+            return
 
         if pending_action == "awaiting_story_schedule_time":
             try:
