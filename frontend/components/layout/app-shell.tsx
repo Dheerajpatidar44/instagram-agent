@@ -3,7 +3,7 @@
 import React, { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Menu } from "lucide-react";
-import { getMe, logout } from "@/lib/api/auth";
+import { clearCachedAuth, getCachedAuth, getMe, logout } from "@/lib/api/auth";
 import { Sidebar } from "./sidebar";
 
 interface AppShellProps {
@@ -15,8 +15,9 @@ interface AppShellProps {
 
 export function AppShell({ title, subtitle, actions, children }: AppShellProps) {
   const router = useRouter();
-  const [ready, setReady] = useState(false);
-  const [username, setUsername] = useState<string | null>(null);
+  const initialAuth = getCachedAuth();
+  const [ready, setReady] = useState(initialAuth.verified);
+  const [username, setUsername] = useState<string | null>(initialAuth.username);
   const [mobileOpen, setMobileOpen] = useState(false);
 
   useEffect(() => {
@@ -29,6 +30,7 @@ export function AppShell({ title, subtitle, actions, children }: AppShellProps) 
       })
       .catch(() => {
         if (!active) return;
+        clearCachedAuth();
         router.replace("/login");
       });
     return () => {
@@ -40,14 +42,14 @@ export function AppShell({ title, subtitle, actions, children }: AppShellProps) 
     try {
       await logout();
     } catch {
-      // ignore
+      clearCachedAuth();
     }
     router.replace("/login");
   }
 
   if (!ready) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-slate-50">
+      <div className="flex min-h-screen items-center justify-center bg-slate-100/80">
         <div className="text-sm text-slate-500">Loading dashboard...</div>
       </div>
     );
@@ -85,7 +87,7 @@ export function AppShell({ title, subtitle, actions, children }: AppShellProps) 
           {actions && <div className="flex items-center gap-2">{actions}</div>}
         </header>
 
-        <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-6">
+        <main className="page-fade-in mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-6">
           {children}
         </main>
       </div>
