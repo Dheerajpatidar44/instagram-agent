@@ -10,20 +10,26 @@ import {
   ChevronRight,
   Download,
   Loader2,
+  Maximize2,
   Pencil,
   RefreshCw,
   Send,
   Sparkles,
   Trash2,
+  X,
 } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
 import { resolveApiUrl } from "@/lib/api/client";
 import {
   deleteGeneration,
+  editLearningStory,
+  getCarouselDraft,
   getDownloadZipUrl,
   getGenerationResults,
   publishToInstagram,
+  regenerateLearningStory,
   regenerateSlide,
+  renderCarouselSlides,
   rewriteCarouselCaption,
   saveGenerationCaption,
   scheduleStory,
@@ -39,8 +45,10 @@ function ProjectDetailContent() {
   const generationId = String(params?.id || "");
 
   const [data, setData] = useState<GenerationResults | null>(null);
+  const [isDraftCarousel, setIsDraftCarousel] = useState(false);
   const [loading, setLoading] = useState(true);
   const [activeSlideIdx, setActiveSlideIdx] = useState(0);
+  const [lightboxOpen, setLightboxOpen] = useState(false);
   const [panelTab, setPanelTab] = useState<PanelTab>("publish");
   const [caption, setCaption] = useState("");
   const [aiCaptionInstruction, setAiCaptionInstruction] = useState("");
@@ -60,6 +68,21 @@ function ProjectDetailContent() {
       setActiveSlideIdx((prev) =>
         res.images.length > 0 ? Math.min(prev, res.images.length - 1) : 0
       );
+      if (
+        generationId.startsWith("car_") &&
+        res.images.every((img) => !img.image_url)
+      ) {
+        try {
+          const draftInfo = await getCarouselDraft(generationId);
+          setIsDraftCarousel(
+            draftInfo.approval_status === "awaiting_content_approval"
+          );
+        } catch {
+          setIsDraftCarousel(false);
+        }
+      } else {
+        setIsDraftCarousel(false);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load project.");
     } finally {
@@ -72,13 +95,60 @@ function ProjectDetailContent() {
   }, [load]);
 
   useEffect(() => {
-    if (!data) return;
+    if (!data || isDraftCarousel) return;
     if (data.status === "completed" || data.status === "failed") return;
     const id = setInterval(load, 4000);
     return () => clearInterval(id);
-  }, [data, load]);
+  }, [data, isDraftCarousel, load]);
 
   const activeSlide = data?.images[activeSlideIdx] ?? null;
+  const isStory = data?.content_type === "story";
+  const hasAnyRenderedImage = Boolean(
+    data?.images.some((img) => Boolean(img.image_url))
+  );
+
+  const prevSlide = useCallback(() => {
+    if (!data || data.images.length <= 1) return;
+    setActiveSlideIdx((i) => (i === 0 ? data.images.length - 1 : i - 1));
+  }, [data]);
+
+  const nextSlide = useCallback(() => {
+    if (!data || data.images.length <= 1) return;
+    setActiveSlideIdx((i) => (i === data.images.length - 1 ? 0 : i + 1));
+  }, [data]);
+
+  useEffect(() => {
+    if (!lightboxOpen) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") setLightboxOpen(false);
+      else if (e.key === "ArrowLeft") prevSlide();
+      else if (e.key === "ArrowRight") nextSlide();
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [lightboxOpen, prevSlide, nextSlide]);
+
+  useEffect(() => {
+    if (isStory && panelTab === "caption") {
+      setPanelTab("publish");
+    }
+  }, [isStory, panelTab]);
+
+  async function handleRenderDraftCarousel() {
+    setBusyAction("render-draft");
+    setError(null);
+    setMessage(null);
+    try {
+      await renderCarouselSlides(generationId);
+      setIsDraftCarousel(false);
+      setMessage("All 10 Carousel slides rendered!");
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to render slides.");
+    } finally {
+      setBusyAction(null);
+    }
+  }
 
   async function handlePublish() {
     if (!confirm("Publish this generation to Instagram now?")) return;
@@ -158,14 +228,27 @@ function ProjectDetailContent() {
     setError(null);
     setMessage(null);
     try {
-      await regenerateSlide(
-        generationId,
-        activeSlide.slide_number,
-        slideInstruction
-      );
-      setMessage(`Updating Slide ${activeSlide.slide_number}...`);
-      setSlideInstruction("");
-      await load();
+      if (generationId.startsWith("learn_")) {
+        const res = slideInstruction.trim()
+          ? await editLearningStory(generationId, slideInstruction)
+          : await regenerateLearningStory(generationId);
+        setSlideInstruction("");
+        if (res.generation_id && res.generation_id !== generationId) {
+          router.push(`/projects/${res.generation_id}`);
+          return;
+        }
+        setMessage("Learning Story updated.");
+        await load();
+      } else {
+        await regenerateSlide(
+          generationId,
+          activeSlide.slide_number,
+          slideInstruction
+        );
+        setMessage(`Updating Slide ${activeSlide.slide_number}...`);
+        setSlideInstruction("");
+        await load();
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Slide update failed.");
     } finally {
@@ -246,7 +329,34 @@ function ProjectDetailContent() {
             </div>
 
             <div className="relative overflow-hidden rounded-xl border border-slate-200 bg-slate-50">
-              {!activeSlide ? (
+              {isDraftCarousel ? (
+                <div className="flex h-[320px] flex-col items-center justify-center gap-3 p-6 text-center">
+                  <Sparkles className="h-6 w-6 text-indigo-600" />
+                  <div>
+                    <p className="text-sm font-semibold text-slate-800">
+                      Carousel Script Draft
+                    </p>
+                    <p className="mt-1 text-xs text-slate-500">
+                      Slides have not been rendered yet. Click below to generate all 10 PNGs.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleRenderDraftCarousel}
+                    disabled={busyAction !== null}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                  >
+                    {busyAction === "render-draft" ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="h-3.5 w-3.5" />
+                    )}
+                    {busyAction === "render-draft"
+                      ? "Rendering Slides..."
+                      : "Approve & Generate 10 Slides"}
+                  </button>
+                </div>
+              ) : !activeSlide || !activeSlide.image_url ? (
                 <div className="flex h-[320px] flex-col items-center justify-center gap-2 p-6 text-center">
                   <Loader2 className="h-6 w-6 animate-spin text-indigo-600" />
                   <p className="text-sm font-medium text-slate-700">
@@ -257,46 +367,71 @@ function ProjectDetailContent() {
                   </p>
                 </div>
               ) : (
-                <>
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
-                    src={resolveApiUrl(activeSlide.image_url)}
-                    alt={`Slide ${activeSlide.slide_number}`}
-                    className="mx-auto max-h-[380px] w-full object-contain p-2"
-                  />
+                <div className="group relative overflow-hidden">
+                  <div
+                    className="flex transition-transform duration-300 ease-out"
+                    style={{
+                      transform: `translateX(-${activeSlideIdx * 100}%)`,
+                    }}
+                  >
+                    {data.images.map((img) => (
+                      <div key={img.image_id} className="w-full shrink-0">
+                        {img.image_url ? (
+                          <button
+                            type="button"
+                            onClick={() => setLightboxOpen(true)}
+                            title="Click to view full image"
+                            className="block w-full cursor-zoom-in focus:outline-none"
+                          >
+                            {/* eslint-disable-next-line @next/next/no-img-element */}
+                            <img
+                              src={resolveApiUrl(img.image_url)}
+                              alt={`Slide ${img.slide_number}`}
+                              className="mx-auto max-h-[380px] w-full object-contain p-2"
+                            />
+                          </button>
+                        ) : (
+                          <div className="flex h-[320px] items-center justify-center text-xs text-slate-400">
+                            Slide {img.slide_number} pending...
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                  <span className="pointer-events-none absolute right-2.5 top-2.5 inline-flex items-center gap-1 rounded-full bg-slate-900/75 px-2.5 py-1 text-[10px] font-medium text-white opacity-0 transition group-hover:opacity-100">
+                    <Maximize2 className="h-3 w-3" /> Full view
+                  </span>
                   {data.images.length > 1 && (
                     <>
                       <button
                         type="button"
                         aria-label="Previous slide"
-                        onClick={() =>
-                          setActiveSlideIdx((i) =>
-                            i === 0 ? data.images.length - 1 : i - 1
-                          )
-                        }
-                        className="absolute left-2 top-1/2 -translate-y-1/2 rounded-full bg-white/90 p-2 text-slate-800 shadow-sm hover:bg-white"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          prevSlide();
+                        }}
+                        className="absolute left-2 top-1/2 -translate-y-1/2 rounded-full bg-white/95 p-2 text-slate-800 shadow-sm transition hover:scale-105 hover:bg-white"
                       >
                         <ChevronLeft className="h-4 w-4" />
                       </button>
                       <button
                         type="button"
                         aria-label="Next slide"
-                        onClick={() =>
-                          setActiveSlideIdx((i) =>
-                            i === data.images.length - 1 ? 0 : i + 1
-                          )
-                        }
-                        className="absolute right-2 top-1/2 -translate-y-1/2 rounded-full bg-white/90 p-2 text-slate-800 shadow-sm hover:bg-white"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          nextSlide();
+                        }}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 rounded-full bg-white/95 p-2 text-slate-800 shadow-sm transition hover:scale-105 hover:bg-white"
                       >
                         <ChevronRight className="h-4 w-4" />
                       </button>
                     </>
                   )}
-                </>
+                </div>
               )}
             </div>
 
-            {data.images.length > 1 && (
+            {data.images.length > 1 && hasAnyRenderedImage && (
               <div className="mt-3 flex gap-2 overflow-x-auto pb-1">
                 {data.images.map((img, idx) => (
                   <button
@@ -309,12 +444,18 @@ function ProjectDetailContent() {
                         : "border-slate-200 opacity-70 hover:opacity-100"
                     }`}
                   >
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img
-                      src={resolveApiUrl(img.image_url)}
-                      alt={`Thumb ${img.slide_number}`}
-                      className="h-full w-full object-cover"
-                    />
+                    {img.image_url ? (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img
+                        src={resolveApiUrl(img.image_url)}
+                        alt={`Thumb ${img.slide_number}`}
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      <div className="flex h-full w-full items-center justify-center bg-slate-100 text-[10px] text-slate-400">
+                        {img.slide_number}
+                      </div>
+                    )}
                   </button>
                 ))}
               </div>
@@ -323,13 +464,19 @@ function ProjectDetailContent() {
 
           {/* RIGHT: Tabbed Controls Card */}
           <div className="rounded-2xl border border-slate-200 bg-white lg:col-span-7">
-            <div className="grid grid-cols-4 border-b border-slate-200 p-1.5">
+            <div
+              className={`grid border-b border-slate-200 p-1.5 ${
+                isStory ? "grid-cols-3" : "grid-cols-4"
+              }`}
+            >
               {(
                 [
                   { id: "publish", label: "Publish", icon: Send },
                   { id: "schedule", label: "Schedule", icon: CalendarClock },
                   { id: "edit", label: "Edit Slide", icon: Pencil },
-                  { id: "caption", label: "Caption", icon: Sparkles },
+                  ...(!isStory
+                    ? [{ id: "caption" as const, label: "Caption", icon: Sparkles }]
+                    : []),
                 ] as const
               ).map(({ id, label, icon: Icon }) => (
                 <button
@@ -356,13 +503,15 @@ function ProjectDetailContent() {
                       Ready to Publish?
                     </h3>
                     <p className="mt-1 text-xs text-slate-500">
-                      Publish directly to Instagram, download all slides as a ZIP, or refresh status.
+                      {isStory
+                        ? "Publish directly to Instagram, download the Story image, or refresh status."
+                        : "Publish directly to Instagram, download all slides as a ZIP, or refresh status."}
                     </p>
                   </div>
                   <button
                     type="button"
                     onClick={handlePublish}
-                    disabled={busyAction !== null || data.images.length === 0}
+                    disabled={busyAction !== null || !hasAnyRenderedImage}
                     className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-3 text-sm font-semibold text-white transition hover:bg-indigo-700 disabled:opacity-50"
                   >
                     <Send className="h-4 w-4" />
@@ -371,13 +520,37 @@ function ProjectDetailContent() {
                       : "Publish to Instagram Now"}
                   </button>
                   <div className="grid grid-cols-2 gap-3">
-                    <a
-                      href={getDownloadZipUrl(generationId)}
-                      className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-100"
-                    >
-                      <Download className="h-4 w-4" />
-                      Download ZIP
-                    </a>
+                    {isStory ? (
+                      activeSlide?.image_id ? (
+                        <a
+                          href={resolveApiUrl(
+                            `/api/images/${encodeURIComponent(activeSlide.image_id)}?download=true`
+                          )}
+                          download
+                          className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-100"
+                        >
+                          <Download className="h-4 w-4" />
+                          Download
+                        </a>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled
+                          className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-sm font-medium text-slate-400 opacity-60"
+                        >
+                          <Download className="h-4 w-4" />
+                          Download
+                        </button>
+                      )
+                    ) : (
+                      <a
+                        href={getDownloadZipUrl(generationId)}
+                        className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-100"
+                      >
+                        <Download className="h-4 w-4" />
+                        Download ZIP
+                      </a>
+                    )}
                     <button
                       type="button"
                       onClick={load}
@@ -458,7 +631,7 @@ function ProjectDetailContent() {
                 </form>
               )}
 
-              {panelTab === "caption" && (
+              {!isStory && panelTab === "caption" && (
                 <div className="space-y-4">
                   <div>
                     <h3 className="text-sm font-semibold text-slate-900">
@@ -508,6 +681,89 @@ function ProjectDetailContent() {
                 </div>
               )}
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Full Image Lightbox Modal */}
+      {lightboxOpen && activeSlide?.image_url && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 p-4 backdrop-blur-xs"
+          onClick={() => setLightboxOpen(false)}
+        >
+          <button
+            type="button"
+            aria-label="Close full view"
+            onClick={() => setLightboxOpen(false)}
+            className="absolute right-4 top-4 rounded-full bg-white/15 p-2 text-white transition hover:bg-white/25"
+          >
+            <X className="h-5 w-5" />
+          </button>
+
+          {data && data.images.length > 1 && (
+            <>
+              <button
+                type="button"
+                aria-label="Previous slide"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  prevSlide();
+                }}
+                className="absolute left-4 top-1/2 -translate-y-1/2 rounded-full bg-white/15 p-3 text-white transition hover:scale-105 hover:bg-white/25"
+              >
+                <ChevronLeft className="h-6 w-6" />
+              </button>
+              <button
+                type="button"
+                aria-label="Next slide"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  nextSlide();
+                }}
+                className="absolute right-4 top-1/2 -translate-y-1/2 rounded-full bg-white/15 p-3 text-white transition hover:scale-105 hover:bg-white/25"
+              >
+                <ChevronRight className="h-6 w-6" />
+              </button>
+            </>
+          )}
+
+          <div
+            className="relative flex max-h-[90vh] w-full max-w-2xl flex-col items-center overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="w-full overflow-hidden rounded-xl">
+              <div
+                className="flex transition-transform duration-300 ease-out"
+                style={{
+                  transform: `translateX(-${activeSlideIdx * 100}%)`,
+                }}
+              >
+                {(data?.images || []).map((img) => (
+                  <div
+                    key={img.image_id}
+                    className="flex w-full shrink-0 items-center justify-center"
+                  >
+                    {img.image_url ? (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img
+                        src={resolveApiUrl(img.image_url)}
+                        alt={`Slide ${img.slide_number}`}
+                        className="max-h-[84vh] w-auto rounded-xl object-contain shadow-2xl"
+                      />
+                    ) : (
+                      <div className="flex h-[50vh] items-center justify-center text-sm text-white/60">
+                        Slide {img.slide_number} pending...
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+            {data && data.images.length > 1 && (
+              <p className="mt-3 rounded-full bg-white/15 px-3.5 py-1 text-xs font-medium text-white">
+                Slide {activeSlideIdx + 1} / {data.images.length}
+              </p>
+            )}
           </div>
         </div>
       )}

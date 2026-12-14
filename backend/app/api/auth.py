@@ -87,8 +87,15 @@ def require_admin_auth(request: Request) -> str:
     return username
 
 
+def _is_https_request(request: Request) -> bool:
+    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    return proto == "https" or request.url.scheme == "https"
+
+
 @router.post("/login", response_model=AuthStatusResponse)
-async def login(body: LoginRequest, response: Response) -> AuthStatusResponse:
+async def login(
+    body: LoginRequest, request: Request, response: Response
+) -> AuthStatusResponse:
     settings = get_settings()
     expected_user = (settings.admin_username or "").strip()
     expected_pass = (settings.admin_password or "").strip()
@@ -112,12 +119,13 @@ async def login(body: LoginRequest, response: Response) -> AuthStatusResponse:
         settings.admin_session_ttl_hours,
         _get_signing_secret(settings),
     )
+    is_https = _is_https_request(request)
     response.set_cookie(
         key=COOKIE_NAME,
         value=token,
         httponly=True,
-        samesite="lax",
-        secure=False,
+        samesite="none" if is_https else "lax",
+        secure=is_https,
         max_age=settings.admin_session_ttl_hours * 3600,
         path="/",
     )
@@ -125,8 +133,14 @@ async def login(body: LoginRequest, response: Response) -> AuthStatusResponse:
 
 
 @router.post("/logout", response_model=AuthStatusResponse)
-async def logout(response: Response) -> AuthStatusResponse:
-    response.delete_cookie(key=COOKIE_NAME, path="/")
+async def logout(request: Request, response: Response) -> AuthStatusResponse:
+    is_https = _is_https_request(request)
+    response.delete_cookie(
+        key=COOKIE_NAME,
+        path="/",
+        samesite="none" if is_https else "lax",
+        secure=is_https,
+    )
     settings = get_settings()
     configured = bool((settings.admin_username or "").strip() and (settings.admin_password or "").strip())
     return AuthStatusResponse(authenticated=False, username=None, configured=configured)
