@@ -45,15 +45,15 @@ export function Sidebar({
     <div className="flex h-full flex-col border-r border-slate-200 bg-white">
       <div className="flex h-16 items-center justify-between border-b border-slate-200 px-5">
         <Link href="/" className="flex items-center gap-2.5" onClick={onCloseMobile}>
-          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-600 to-slate-900 text-xs font-bold text-white shadow-xs">
-            IA
-          </div>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src="/iota-logo.webp"
+            alt="IOTA Academy"
+            className="h-9 w-9 shrink-0 rounded-full object-cover shadow-xs"
+          />
           <div className="leading-tight">
-            <span className="block text-sm font-semibold tracking-tight text-slate-900">
-              InstaAgent
-            </span>
-            <span className="block text-[10px] font-medium text-slate-400">
-              AI Content Studio
+            <span className="block text-lg font-semibold tracking-tight text-slate-900">
+              Iota IG Agent
             </span>
           </div>
         </Link>

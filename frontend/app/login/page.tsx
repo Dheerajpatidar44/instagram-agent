@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Eye, EyeOff, Lock, LogIn } from "lucide-react";
+import { Eye, EyeOff, LogIn } from "lucide-react";
 import { getMe, login } from "@/lib/api/auth";
 import { ApiError } from "@/lib/api/client";
 
@@ -59,9 +59,12 @@ export default function LoginPage() {
     <div className="flex min-h-screen items-center justify-center bg-slate-50 px-4">
       <div className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-8 shadow-sm">
         <div className="mb-6 flex flex-col items-center text-center">
-          <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-xl bg-slate-900 text-white">
-            <Lock className="h-5 w-5" />
-          </div>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src="/iota-logo.webp"
+            alt="IOTA Academy"
+            className="mb-3 h-14 w-14 rounded-full object-cover shadow-xs"
+          />
           <h1 className="text-xl font-semibold tracking-tight text-slate-900">
             Admin Login
           </h1>
