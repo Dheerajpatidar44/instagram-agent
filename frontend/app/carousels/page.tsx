@@ -3,7 +3,6 @@
 import React, { useState } from "react";
 import { useRouter } from "next/navigation";
 import {
-  ArrowRight,
   CheckCircle2,
   Layers,
   Loader2,
@@ -106,39 +105,6 @@ export default function CarouselsPage() {
       title="Carousel Studio"
       subtitle="Draft, refine, and render 10-slide comparison Carousels"
     >
-      {/* Step Flow Indicator */}
-      <div className="mb-5 flex flex-wrap items-center gap-2 text-xs font-medium text-slate-500">
-        <span
-          className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 ${
-            !draft
-              ? "bg-indigo-50 text-indigo-700"
-              : "bg-emerald-50 text-emerald-700"
-          }`}
-        >
-          <span className="font-bold">1</span> Draft Script
-        </span>
-        <ArrowRight className="h-3.5 w-3.5 text-slate-300" />
-        <span
-          className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 ${
-            draft && !rendering
-              ? "bg-indigo-50 text-indigo-700"
-              : "bg-white text-slate-600 ring-1 ring-slate-200"
-          }`}
-        >
-          <span className="font-bold">2</span> Review &amp; Edit Slides
-        </span>
-        <ArrowRight className="h-3.5 w-3.5 text-slate-300" />
-        <span
-          className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 ${
-            rendering
-              ? "bg-indigo-50 text-indigo-700"
-              : "bg-white text-slate-600 ring-1 ring-slate-200"
-          }`}
-        >
-          <span className="font-bold">3</span> Render &amp; Publish
-        </span>
-      </div>
-
       {/* Topic Input Card */}
       <div className="mb-6 rounded-2xl border border-slate-200 bg-white p-5">
         <form onSubmit={handleCreateDraft} className="flex flex-col gap-3 sm:flex-row">

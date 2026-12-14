@@ -45,6 +45,12 @@ export function generateStoryFromNews(digestId: string, rank: number) {
 }
 
 // Learning Stories
+export function getLatestLearningDigest() {
+  return apiRequest<{ digest: LearningDigestResponse | null }>(
+    "/api/dashboard/learning/digests/latest"
+  );
+}
+
 export function createLearningDigest(topicHint?: string) {
   return apiRequest<LearningDigestResponse>("/api/dashboard/learning/digest", {
     method: "POST",

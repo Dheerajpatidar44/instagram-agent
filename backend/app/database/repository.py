@@ -920,6 +920,14 @@ class GenerationRepository:
         )
         return (await self.session.execute(stmt)).scalar_one_or_none()
 
+    async def get_latest_learning_digest(self) -> Optional[LearningDigestRecord]:
+        stmt = (
+            select(LearningDigestRecord)
+            .order_by(LearningDigestRecord.created_at.desc())
+            .limit(1)
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
     async def has_learning_scheduler_digest_for_date(self, digest_date: str) -> bool:
         stmt = (
             select(LearningDigestRecord.id)

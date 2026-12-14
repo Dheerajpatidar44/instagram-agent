@@ -140,6 +140,26 @@ async def get_dashboard_status(
 # Learning Stories (mirrors /learn)
 # ------------------------------------------------------------------
 
+@router.get("/learning/digests/latest")
+async def get_latest_learning_digest(
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Return the most recently persisted Top-5 Learning Story digest."""
+    repo = GenerationRepository(session)
+    rec = await repo.get_latest_learning_digest()
+    if not rec:
+        return {"digest": None}
+    topics = json.loads(rec.topics_json or "[]")
+    return {
+        "digest": {
+            "digest_id": rec.id,
+            "digest_date": rec.digest_date,
+            "selected_rank": rec.selected_rank,
+            "topics": topics,
+        }
+    }
+
+
 @router.post("/learning/digest")
 async def create_learning_digest(
     body: Optional[LearningDigestRequest] = None,

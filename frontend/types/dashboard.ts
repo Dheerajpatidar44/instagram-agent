@@ -79,6 +79,7 @@ export interface LearningTopicCandidate {
 export interface LearningDigestResponse {
   digest_id: string;
   digest_date: string;
+  selected_rank?: number | null;
   topics: LearningTopicCandidate[];
 }
 
