@@ -13,7 +13,6 @@ export default function LoginPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const [checking, setChecking] = useState(true);
 
   useEffect(() => {
     getMe()
@@ -21,7 +20,7 @@ export default function LoginPage() {
         router.replace("/");
       })
       .catch(() => {
-        setChecking(false);
+        // user is not logged in; stay on login form
       });
   }, [router]);
 
@@ -45,14 +44,6 @@ export default function LoginPage() {
     } finally {
       setLoading(false);
     }
-  }
-
-  if (checking) {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-slate-50">
-        <div className="text-sm text-slate-500">Checking session...</div>
-      </div>
-    );
   }
 
   return (

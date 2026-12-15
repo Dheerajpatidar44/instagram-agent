@@ -15,6 +15,7 @@ from app.database.models import (
     LearningDigestRecord,
     NewsDigestRecord,
     NewsItemRecord,
+    PollBatchRecord,
     ReferenceRecord,
     TelegramChatStateRecord,
 )
@@ -1031,3 +1032,72 @@ class GenerationRepository:
                     continue
 
         return topics[:limit]
+
+    # ------------------------------------------------------------------
+    # Story Poll Batches & Anti-Repetition History
+    # ------------------------------------------------------------------
+
+    async def create_poll_batch(
+        self,
+        *,
+        batch_id: str,
+        batch_date: str,
+        topic_hint: str | None,
+        option_mode: str,
+        polls: list[dict[str, Any]],
+    ) -> PollBatchRecord:
+        record = PollBatchRecord(
+            id=batch_id,
+            batch_date=batch_date,
+            topic_hint=topic_hint,
+            option_mode=option_mode,
+            polls_json=json.dumps(polls, ensure_ascii=False),
+        )
+        self.session.add(record)
+        await self.session.commit()
+        await self.session.refresh(record)
+        return record
+
+    async def get_poll_batch(self, batch_id: str) -> Optional[PollBatchRecord]:
+        stmt = select(PollBatchRecord).where(PollBatchRecord.id == batch_id)
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
+    async def get_latest_poll_batch(self) -> Optional[PollBatchRecord]:
+        stmt = (
+            select(PollBatchRecord)
+            .order_by(PollBatchRecord.created_at.desc())
+            .limit(1)
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
+    async def update_poll_batch_json(
+        self, batch_id: str, polls: list[dict[str, Any]]
+    ) -> Optional[PollBatchRecord]:
+        record = await self.get_poll_batch(batch_id)
+        if not record:
+            return None
+        record.polls_json = json.dumps(polls, ensure_ascii=False)
+        await self.session.commit()
+        await self.session.refresh(record)
+        return record
+
+    async def get_recent_poll_questions(self, *, limit: int = 100) -> list[str]:
+        stmt = (
+            select(PollBatchRecord.polls_json)
+            .order_by(PollBatchRecord.created_at.desc())
+            .limit(20)
+        )
+        raw_list = (await self.session.execute(stmt)).scalars().all()
+        questions: list[str] = []
+        for raw in raw_list:
+            try:
+                items = json.loads(raw or "[]")
+            except Exception:
+                continue
+            for item in items:
+                q = (item.get("question") or "").strip()
+                if q:
+                    questions.append(q)
+                    if len(questions) >= limit:
+                        return questions
+        return questions

@@ -11,6 +11,7 @@ import {
   Code2,
   ExternalLink,
   Layers,
+  ListChecks,
   Loader2,
   Monitor,
   Newspaper,
@@ -18,6 +19,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
+import { PollsSection } from "@/components/stories/polls-section";
 import { useToast } from "@/components/ui/toast";
 import { resolveApiUrl } from "@/lib/api/client";
 import {
@@ -42,7 +44,7 @@ import type {
   ProjectSummary,
 } from "@/types/dashboard";
 
-type StoryMode = "news" | "learning";
+type StoryMode = "news" | "learning" | "polls";
 
 const NEWS_CHIPS = ["AI News", "Data Analytics", "Python & Dev", "Tech Jobs"];
 const LEARNING_CHIPS = [
@@ -56,9 +58,12 @@ function StoriesContent() {
   const router = useRouter();
   const { showToast } = useToast();
   const searchParams = useSearchParams();
+  const tabParam = searchParams.get("tab");
   const initialMode: StoryMode =
-    searchParams.get("tab") === "learning" || searchParams.get("tab") === "custom"
+    tabParam === "learning" || tabParam === "custom"
       ? "learning"
+      : tabParam === "polls"
+      ? "polls"
       : "news";
 
   const [mode, setMode] = useState<StoryMode>(initialMode);
@@ -222,67 +227,63 @@ function StoriesContent() {
     id: StoryMode;
     title: string;
     desc: string;
-    badge: string;
     icon: React.ElementType;
   }> = [
-    {
-      id: "news",
-      title: "Trending News",
-      desc: "Turn verified AI, IT, Tech & Data news into a 9:16 Story.",
-      badge: "Auto-Researched",
-      icon: Newspaper,
-    },
-    {
-      id: "learning",
-      title: "AI Learning",
-      desc: "Find 5 fresh non-repeating topics or create a Story directly from your topic.",
-      badge: "Smart Ideas",
-      icon: BookOpen,
-    },
+   {
+  id: "news",
+  title: "News Stories",
+  desc: "Turn today's latest AI & Tech news into an Instagram Story.",
+  icon: Newspaper,
+},
+{
+  id: "learning",
+  title: "Learning Stories",
+  desc: "Turn fresh learning topics into an Instagram Story.",
+  icon: BookOpen,
+},
+{
+  id: "polls",
+  title: "Story Polls",
+  desc: "Generate quick quiz polls for Instagram Stories.",
+  icon: ListChecks,
+},
   ];
 
   return (
     <AppShell
       title="Stories Studio"
-      subtitle="Pick a source, choose a topic, and let the agent design your 9:16 Instagram Story"
+      subtitle="Create News Stories, Learning Stories, or Interactive Story Polls"
     >
-      {/* 2 Side-by-Side Source Mode Cards */}
-      <section className="mb-6 grid gap-4 md:grid-cols-2">
-        {sourceCards.map(({ id, title, desc, badge, icon: Icon }) => {
+      {/* 3 Side-by-Side Source Mode Cards */}
+      <section className="mb-6 grid gap-4 md:grid-cols-3">
+        {sourceCards.map(({ id, title, desc, icon: Icon }) => {
           const active = mode === id;
           return (
             <button
               key={id}
               type="button"
               onClick={() => switchMode(id)}
-              className={`group flex flex-col items-start rounded-2xl border p-5 text-left transition-all ${
+              className={`group flex flex-col items-start rounded-2xl border p-4 text-left transition-all ${
                 active
                   ? "border-indigo-600 bg-white ring-2 ring-indigo-600/15 shadow-sm"
                   : "border-slate-200 bg-white hover:border-slate-300 hover:shadow-xs"
               }`}
             >
-              <div className="mb-3 flex w-full items-center justify-between gap-2">
+              <div className="mb-2 flex items-center gap-3">
                 <div
-                  className={`flex h-10 w-10 items-center justify-center rounded-xl transition ${
+                  className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition ${
                     active
                       ? "bg-indigo-600 text-white"
                       : "bg-slate-100 text-slate-700 group-hover:bg-slate-200"
                   }`}
                 >
-                  <Icon className="h-5 w-5" />
+                  <Icon className="h-4 w-4" />
                 </div>
-                <span
-                  className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
-                    active
-                      ? "bg-indigo-50 text-indigo-700"
-                      : "bg-slate-100 text-slate-600"
-                  }`}
-                >
-                  {badge}
-                </span>
+                <h2 className="text-base font-semibold text-slate-950">
+                  {title}
+                </h2>
               </div>
-              <h2 className="text-sm font-semibold text-slate-900">{title}</h2>
-              <p className="mt-1 text-xs leading-relaxed text-slate-500">{desc}</p>
+              <p className="text-xs leading-relaxed text-slate-800">{desc}</p>
             </button>
           );
         })}
@@ -326,7 +327,7 @@ function StoriesContent() {
                 value={newsFocusHint}
                 onChange={(e) => setNewsFocusHint(e.target.value)}
                 placeholder="Optional focus topic (e.g. OpenAI, Python, Data Engineering)"
-                className="flex-1 rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 outline-none focus:border-indigo-600 focus:ring-2 focus:ring-indigo-600/15"
+                className="flex-1 rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-950 placeholder:text-slate-500 outline-none focus:border-indigo-600 focus:ring-2 focus:ring-indigo-600/15"
               />
               <button
                 type="submit"
@@ -338,13 +339,13 @@ function StoriesContent() {
               </button>
             </form>
             <div className="mt-3 flex flex-wrap items-center gap-2">
-              <span className="text-[11px] font-medium text-slate-400">Quick focus:</span>
+              <span className="text-[11px] font-semibold text-slate-700">Quick focus:</span>
               {NEWS_CHIPS.map((chip) => (
                 <button
                   key={chip}
                   type="button"
                   onClick={() => setNewsFocusHint(chip)}
-                  className="rounded-full border border-slate-200 bg-slate-50 px-3 py-1 text-xs font-medium text-slate-600 transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700"
+                  className="rounded-full border border-slate-300 bg-slate-50 px-3 py-1 text-xs font-medium text-slate-800 transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700"
                 >
                   {chip}
                 </button>
@@ -368,19 +369,19 @@ function StoriesContent() {
             </div>
           ) : !latestDigest || latestDigest.items.length === 0 ? (
             <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center">
-              <Newspaper className="mx-auto mb-2 h-7 w-7 text-slate-400" />
-              <p className="text-sm font-medium text-slate-700">No verified news yet</p>
-              <p className="mt-1 text-xs text-slate-500">
+              <Newspaper className="mx-auto mb-2 h-7 w-7 text-slate-600" />
+              <p className="text-sm font-semibold text-slate-900">No verified news yet</p>
+              <p className="mt-1 text-xs text-slate-700">
                 Click &quot;Fetch Latest News&quot; above to pull today&apos;s top AI &amp; Tech stories.
               </p>
             </div>
           ) : (
             <div>
               <div className="mb-3 flex items-center justify-between px-1">
-                <h3 className="text-sm font-semibold text-slate-900">
+                <h3 className="text-sm font-semibold text-slate-950">
                   Verified Digest · {latestDigest.digest_date}
                 </h3>
-                <span className="text-xs text-slate-500">
+                <span className="text-xs font-medium text-slate-700">
                   {latestDigest.items.length} stories
                 </span>
               </div>
@@ -406,23 +407,30 @@ function StoriesContent() {
                             {renderCategoryIcon(item.category)}
                             {item.category}
                           </span>
-                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500">
-                            <Clock className="h-3 w-3 text-slate-400" />
-                            {formatRelativeTime(item.published_at)}
-                          </span>
+                          <div className="flex items-center gap-1.5">
+                            {!isAvailable && (
+                              <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
+                                Selected
+                              </span>
+                            )}
+                            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-700">
+                              <Clock className="h-3 w-3 text-slate-600" />
+                              {formatRelativeTime(item.published_at)}
+                            </span>
+                          </div>
                         </div>
 
                         {/* Title + Source */}
-                        <h4 className="line-clamp-2 text-[14px] font-bold leading-snug text-slate-900">
+                        <h4 className="line-clamp-2 text-[14px] font-bold leading-snug text-slate-950">
                           {item.title}
                         </h4>
-                        <p className="mt-1 text-xs font-medium text-slate-500">
+                        <p className="mt-1 text-xs font-semibold text-slate-700">
                           {item.source_name}
                         </p>
 
                         {/* 2-line preview */}
                         {shortSummary && (
-                          <p className="mt-2 line-clamp-2 text-xs leading-relaxed text-slate-600">
+                          <p className="mt-2 line-clamp-2 text-xs leading-relaxed text-slate-800">
                             {shortSummary}
                           </p>
                         )}
@@ -464,9 +472,10 @@ function StoriesContent() {
                                   "info"
                                 )
                               }
-                              className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-3 py-1.5 text-[11px] font-semibold text-amber-700 transition hover:bg-amber-100"
+                              className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3.5 py-1.5 text-xs font-semibold text-emerald-700 transition hover:bg-emerald-100"
                             >
-                              Already Selected
+                              <CheckCircle2 className="h-3.5 w-3.5" />
+                              Already Created
                             </button>
                           )}
                         </div>
@@ -490,7 +499,7 @@ function StoriesContent() {
                 value={learningHint}
                 onChange={(e) => setLearningHint(e.target.value)}
                 placeholder="Enter a topic (e.g. SQL Joins, Power BI) or leave blank for Top 5"
-                className="flex-1 rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 outline-none focus:border-indigo-600 focus:ring-2 focus:ring-indigo-600/15"
+                className="flex-1 rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-950 placeholder:text-slate-500 outline-none focus:border-indigo-600 focus:ring-2 focus:ring-indigo-600/15"
               />
               <div className="flex flex-wrap gap-2">
                 <button
@@ -519,13 +528,13 @@ function StoriesContent() {
               </div>
             </form>
             <div className="mt-3 flex flex-wrap items-center gap-2">
-              <span className="text-[11px] font-medium text-slate-400">Suggestions:</span>
+              <span className="text-[11px] font-semibold text-slate-700">Suggestions:</span>
               {LEARNING_CHIPS.map((chip) => (
                 <button
                   key={chip}
                   type="button"
                   onClick={() => setLearningHint(chip)}
-                  className="rounded-full border border-slate-200 bg-slate-50 px-3 py-1 text-xs font-medium text-slate-600 transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700"
+                  className="rounded-full border border-slate-300 bg-slate-50 px-3 py-1 text-xs font-medium text-slate-800 transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700"
                 >
                   {chip}
                 </button>
@@ -535,9 +544,9 @@ function StoriesContent() {
 
           {!learningDigest ? (
             <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center">
-              <BookOpen className="mx-auto mb-2 h-7 w-7 text-slate-400" />
-              <p className="text-sm font-medium text-slate-700">Ready to brainstorm</p>
-              <p className="mt-1 text-xs text-slate-500">
+              <BookOpen className="mx-auto mb-2 h-7 w-7 text-slate-600" />
+              <p className="text-sm font-semibold text-slate-900">Ready to brainstorm</p>
+              <p className="mt-1 text-xs text-slate-700">
                 Click &quot;Find 5 Fresh Topics&quot; above — the agent checks past topics so nothing repeats.
               </p>
             </div>
@@ -565,21 +574,21 @@ function StoriesContent() {
                             Selected
                           </span>
                         )}
-                        <span className="text-xs font-semibold text-slate-400">
+                        <span className="text-xs font-bold text-slate-700">
                           #{topic.rank}
                         </span>
                       </div>
                     </div>
-                    <h4 className="text-sm font-semibold leading-snug text-slate-900">
+                    <h4 className="text-sm font-bold leading-snug text-slate-950">
                       {topic.topic_title}
                     </h4>
-                    <p className="mt-2 text-xs leading-relaxed text-slate-600">
+                    <p className="mt-2 text-xs leading-relaxed text-slate-800">
                       {topic.key_takeaway}
                     </p>
                   </div>
 
                   <div className="mt-4 space-y-3 border-t border-slate-100 pt-3">
-                    <p className="line-clamp-1 text-[11px] text-slate-400">
+                    <p className="line-clamp-1 text-[11px] font-medium text-slate-700">
                       Style: {topic.suggested_visual_style}
                     </p>
                     {isSelected ? (
@@ -618,11 +627,16 @@ function StoriesContent() {
         </div>
       )}
 
+      {/* MODE 3: STORY POLLS (kept mounted so switching tabs is instant with zero flash) */}
+      <div className={mode === "polls" ? "block" : "hidden"}>
+        <PollsSection />
+      </div>
+
       {/* Recent Stories Strip */}
-      {recentStories.length > 0 && (
+      {mode !== "polls" && recentStories.length > 0 && (
         <section className="mt-8">
           <div className="mb-3 flex items-center justify-between px-1">
-            <h3 className="text-sm font-semibold text-slate-900">
+            <h3 className="text-sm font-semibold text-slate-950">
               Recently Created Stories
             </h3>
             <Link
@@ -664,11 +678,11 @@ function StoriesContent() {
                       >
                         {st.label}
                       </span>
-                      <span className="text-[10px] text-slate-400">
+                      <span className="text-[10px] font-medium text-slate-700">
                         {formatRelativeTime(story.created_at)}
                       </span>
                     </div>
-                    <p className="line-clamp-2 text-xs font-medium text-slate-800 group-hover:text-indigo-700">
+                    <p className="line-clamp-2 text-xs font-semibold text-slate-950 group-hover:text-indigo-700">
                       {story.title || story.prompt_preview || "Untitled"}
                     </p>
                   </div>

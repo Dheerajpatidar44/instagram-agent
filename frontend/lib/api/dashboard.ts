@@ -7,6 +7,8 @@ import type {
   InsightsResponse,
   LearningDigestResponse,
   NewsDigestSummary,
+  PollBatchSummary,
+  PollOptionMode,
   ProjectSummary,
   ScheduledItem,
 } from "@/types/dashboard";
@@ -253,4 +255,49 @@ export function deleteGeneration(generationId: string) {
 
 export function getDownloadZipUrl(generationId: string) {
   return resolveApiUrl(`/api/generations/${encodeURIComponent(generationId)}/download`);
+}
+
+// Story Polls Content Generator
+export function getLatestPolls() {
+  return apiRequest<{ batch: PollBatchSummary | null }>(
+    "/api/dashboard/polls/latest"
+  );
+}
+
+export function generatePolls(params: {
+  topic_hint?: string;
+  count: number;
+  option_mode: PollOptionMode;
+}) {
+  return apiRequest<{ batch: PollBatchSummary }>("/api/dashboard/polls/generate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      topic_hint: params.topic_hint?.trim() || null,
+      count: params.count,
+      option_mode: params.option_mode,
+    }),
+  });
+}
+
+export function togglePollPosted(
+  batchId: string,
+  pollIndex: number,
+  isPosted: boolean
+) {
+  return apiRequest<{ batch: PollBatchSummary }>(
+    `/api/dashboard/polls/${encodeURIComponent(batchId)}/items/${pollIndex}/posted`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ is_posted: isPosted }),
+    }
+  );
+}
+
+export function sendPollsToTelegram(batchId: string) {
+  return apiRequest<{ batch_id: string; telegram_message_id: number }>(
+    `/api/dashboard/polls/${encodeURIComponent(batchId)}/send-telegram`,
+    { method: "POST" }
+  );
 }

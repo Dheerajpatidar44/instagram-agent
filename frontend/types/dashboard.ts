@@ -163,6 +163,27 @@ export interface InsightsResponse {
   }>;
 }
 
+export type PollOptionMode = "auto_mix" | "two" | "three" | "four";
+
+export interface PollItem {
+  index: number;
+  domain: string;
+  question: string;
+  options: string[];
+  correct_option: string;
+  explanation: string;
+  is_posted: boolean;
+}
+
+export interface PollBatchSummary {
+  batch_id: string;
+  batch_date: string;
+  topic_hint?: string | null;
+  option_mode: PollOptionMode;
+  polls: PollItem[];
+  created_at: string;
+}
+
 export interface ProjectSummary {
   generation_id: string;
   title?: string;

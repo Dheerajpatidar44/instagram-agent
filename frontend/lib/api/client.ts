@@ -25,15 +25,23 @@ export function resolveApiUrl(path: string): string {
 
 export async function apiRequest<T>(
   path: string,
-  options: RequestInit = {}
+  options: RequestInit & { timeoutMs?: number } = {}
 ): Promise<T> {
+  const { timeoutMs, ...fetchOptions } = options;
   const url = resolveApiUrl(path);
+  const controller = timeoutMs ? new AbortController() : null;
+  const timer =
+    controller && timeoutMs
+      ? setTimeout(() => controller.abort(), timeoutMs)
+      : null;
+
   let response: Response;
   try {
     response = await fetch(url, {
-      ...options,
+      ...fetchOptions,
       credentials: "include",
       cache: "no-store",
+      signal: controller?.signal ?? fetchOptions.signal,
     });
   } catch {
     throw new ApiError(
@@ -41,6 +49,8 @@ export async function apiRequest<T>(
       0,
       "network_error"
     );
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 
   if (!response.ok) {

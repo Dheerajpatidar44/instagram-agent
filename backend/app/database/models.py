@@ -229,3 +229,20 @@ class LearningDigestRecord(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, nullable=False
     )
+
+
+class PollBatchRecord(Base):
+    """Stores generated Instagram Story Poll batches for copy-paste and tracking."""
+
+    __tablename__ = "poll_batches"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    batch_date: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    topic_hint: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    option_mode: Mapped[str] = mapped_column(
+        String(32), default="auto_mix", nullable=False
+    )
+    polls_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )

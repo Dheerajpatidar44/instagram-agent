@@ -12,11 +12,13 @@ from app.api.auth import require_admin_auth
 from app.config import get_settings
 from app.database.repository import GenerationRepository
 from app.database.session import get_db_session
+from app.schemas.poll import GeneratePollsRequest, TogglePollPostedRequest
 from app.services.carousel_research_service import CarouselResearchService
 from app.services.idea_review_service import IdeaReviewService
 from app.services.instagram_insights_service import InstagramInsightsService
 from app.services.learning_story_service import LearningStoryService
 from app.services.news_research_service import IST_TZ
+from app.services.poll_service import PollService
 from app.utils.errors import ConflictAppError, NotFoundAppError, ValidationAppError
 
 router = APIRouter(
@@ -529,3 +531,51 @@ async def get_insights(
             for p in (summary.top_winners or [])
         ],
     }
+
+
+# ------------------------------------------------------------------
+# Story Polls Content Generator
+# ------------------------------------------------------------------
+
+@router.get("/polls/latest")
+async def get_latest_polls() -> dict[str, Any]:
+    """Return the most recently generated Instagram Story poll batch."""
+    service = PollService(settings=get_settings())
+    batch = await service.get_latest_batch()
+    return {"batch": batch.model_dump(mode="json") if batch else None}
+
+
+@router.post("/polls/generate")
+async def generate_polls(body: GeneratePollsRequest) -> dict[str, Any]:
+    """Generate a fresh batch of 2-4 option Instagram Story poll questions."""
+    service = PollService(settings=get_settings())
+    batch = await service.generate_poll_batch(
+        topic_hint=body.topic_hint,
+        count=body.count,
+        option_mode=body.option_mode,
+    )
+    return {"batch": batch.model_dump(mode="json")}
+
+
+@router.post("/polls/{batch_id}/items/{poll_index}/posted")
+async def toggle_poll_posted(
+    batch_id: str,
+    poll_index: int,
+    body: TogglePollPostedRequest,
+) -> dict[str, Any]:
+    """Mark a poll item as posted or unposted."""
+    service = PollService(settings=get_settings())
+    batch = await service.toggle_poll_posted(
+        batch_id=batch_id,
+        poll_index=poll_index,
+        is_posted=body.is_posted,
+    )
+    return {"batch": batch.model_dump(mode="json")}
+
+
+@router.post("/polls/{batch_id}/send-telegram")
+async def send_polls_to_telegram(batch_id: str) -> dict[str, Any]:
+    """Send generated poll batch to the configured Telegram chat for mobile copy-paste."""
+    service = PollService(settings=get_settings())
+    message_id = await service.send_batch_to_telegram(batch_id)
+    return {"batch_id": batch_id, "telegram_message_id": message_id}
