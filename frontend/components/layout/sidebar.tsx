@@ -19,7 +19,7 @@ import { cn } from "@/lib/utils/cn";
 export const NAV_ITEMS = [
   { href: "/", label: "Dashboard", icon: LayoutDashboard },
   { href: "/stories", label: "Stories", icon: Sparkles },
-  { href: "/carousels", label: "Carousels", icon: Layers },
+  { href: "/carousels", label: "Posts & Carousels", icon: Layers },
   { href: "/idea-review", label: "Idea Review", icon: Lightbulb },
   { href: "/scheduled", label: "Scheduled", icon: CalendarClock },
   { href: "/projects", label: "Library", icon: FolderKanban },

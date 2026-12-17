@@ -1,6 +1,8 @@
 import { apiRequest, resolveApiUrl } from "./client";
 import type {
+  AutonomousPostPlan,
   CarouselDraftResponse,
+  CreativeConceptProposal,
   DashboardStatus,
   GenerationResults,
   IdeaReviewResponse,
@@ -9,7 +11,9 @@ import type {
   NewsDigestSummary,
   PollBatchSummary,
   PollOptionMode,
+  PreferredMedium,
   ProjectSummary,
+  ReferenceMode,
   ScheduledItem,
 } from "@/types/dashboard";
 
@@ -300,4 +304,80 @@ export function sendPollsToTelegram(batchId: string) {
     `/api/dashboard/polls/${encodeURIComponent(batchId)}/send-telegram`,
     { method: "POST" }
   );
+}
+
+// Autonomous AI Content Creator
+export function proposeAutonomousIdeas(count = 3, focusHint?: string) {
+  return apiRequest<{ ideas: CreativeConceptProposal[] }>(
+    "/api/dashboard/creator/ideas",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        count,
+        focus_hint: focusHint?.trim() || null,
+      }),
+    }
+  );
+}
+
+export function createAutonomousDraft(params: {
+  topic?: string;
+  preferred_medium?: PreferredMedium;
+  reference_mode?: ReferenceMode;
+  reference_image?: File | null;
+}) {
+  const formData = new FormData();
+  if (params.topic?.trim()) {
+    formData.append("topic", params.topic.trim());
+  }
+  formData.append("preferred_medium", params.preferred_medium || "auto");
+  formData.append("reference_mode", params.reference_mode || "auto");
+  if (params.reference_image) {
+    formData.append("reference_image", params.reference_image);
+  }
+  return apiRequest<{
+    generation_id: string;
+    plan: AutonomousPostPlan;
+    formatted_caption: string;
+    has_reference_image: boolean;
+  }>("/api/dashboard/creator/draft", {
+    method: "POST",
+    body: formData,
+  });
+}
+
+export function refineAutonomousDraft(generationId: string, instruction: string) {
+  return apiRequest<{
+    generation_id: string;
+    plan: AutonomousPostPlan;
+    formatted_caption: string;
+  }>(`/api/dashboard/creator/${encodeURIComponent(generationId)}/refine`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ instruction }),
+  });
+}
+
+export function renderAutonomousPost(generationId: string) {
+  return apiRequest<{
+    generation_id: string;
+    rendered_count: number;
+    image_uris: string[];
+  }>(`/api/dashboard/creator/${encodeURIComponent(generationId)}/render`, {
+    method: "POST",
+  });
+}
+
+export function repurposeGeneration(generationId: string, instruction?: string) {
+  return apiRequest<{
+    generation_id: string;
+    plan: AutonomousPostPlan;
+    formatted_caption: string;
+    has_reference_image: boolean;
+  }>(`/api/dashboard/generations/${encodeURIComponent(generationId)}/repurpose`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ instruction: instruction?.trim() || null }),
+  });
 }

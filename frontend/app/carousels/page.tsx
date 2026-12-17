@@ -1,275 +1,693 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   CheckCircle2,
+  ImagePlus,
   Layers,
   Loader2,
   Pencil,
   RefreshCw,
   Sparkles,
+  Wand2,
+  X,
 } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
+import { useToast } from "@/components/ui/toast";
 import {
+  createAutonomousDraft,
   createCarouselDraft,
   editCarouselScript,
+  proposeAutonomousIdeas,
+  refineAutonomousDraft,
   regenerateCarouselDraft,
+  renderAutonomousPost,
   renderCarouselSlides,
 } from "@/lib/api/dashboard";
-import type { CarouselDraftResponse } from "@/types/dashboard";
+import type {
+  AutonomousPostPlan,
+  CarouselDraftResponse,
+  CreativeConceptProposal,
+  PreferredMedium,
+  ReferenceMode,
+} from "@/types/dashboard";
 
-const CAROUSEL_CHIPS = [
-  "SQL Interview Mistakes",
-  "Excel vs Power BI",
-  "Data Analyst Resume Tips",
-  "Python for Beginners",
+const REFERENCE_MODE_OPTIONS: Array<{ id: ReferenceMode; label: string }> = [
+  { id: "auto", label: "Auto" },
+  { id: "person", label: "Use Person" },
+  { id: "template", label: "Match Template" },
 ];
+
+type StudioMedium = PreferredMedium | "classic_comparison";
+
+const MEDIUM_OPTIONS: Array<{
+  id: StudioMedium;
+  label: string;
+  hint: string;
+}> = [
+  { id: "auto", label: "AI Auto Pick", hint: "AI picks format & slides" },
+  { id: "single_post", label: "Single Image", hint: "1 punchy frame" },
+  { id: "carousel", label: "Carousel", hint: "Multi-slide story" },
+  {
+    id: "classic_comparison",
+    label: "Do's & Don'ts (Classic)",
+    hint: "10-slide comparison",
+  },
+];
+
+type ActiveDraft =
+  | { kind: "comparison"; data: CarouselDraftResponse }
+  | {
+      kind: "autonomous";
+      generation_id: string;
+      plan: AutonomousPostPlan;
+      caption: string;
+      has_reference_image: boolean;
+    };
 
 export default function CarouselsPage() {
   const router = useRouter();
-  const [topicHint, setTopicHint] = useState("");
-  const [draft, setDraft] = useState<CarouselDraftResponse | null>(null);
-  const [editInstruction, setEditInstruction] = useState("");
+  const { showToast } = useToast();
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Section 1: Autonomous AI Ideas
+  const [ideas, setIdeas] = useState<CreativeConceptProposal[]>([]);
+  const [ideasLoading, setIdeasLoading] = useState(false);
+
+  // Section 2: Create Anything (Prompt + Medium + Optional Reference)
+  const [selectedMedium, setSelectedMedium] = useState<StudioMedium>("auto");
+  const [topicInput, setTopicInput] = useState("");
+  const [referenceFile, setReferenceFile] = useState<File | null>(null);
+  const [referenceMode, setReferenceMode] = useState<ReferenceMode>("auto");
+  const [referencePreviewUrl, setReferencePreviewUrl] = useState<string | null>(
+    null
+  );
+
+  // Section 3: Active Plan / Draft Review
+  const [activeDraft, setActiveDraft] = useState<ActiveDraft | null>(null);
+  const [refineInstruction, setRefineInstruction] = useState("");
   const [loading, setLoading] = useState(false);
-  const [editing, setEditing] = useState(false);
+  const [refining, setRefining] = useState(false);
   const [rendering, setRendering] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [message, setMessage] = useState<string | null>(null);
 
-  async function handleCreateDraft(e: React.FormEvent) {
-    e.preventDefault();
-    setLoading(true);
-    setError(null);
-    setMessage(null);
+  useEffect(() => {
+    return () => {
+      if (referencePreviewUrl) {
+        URL.revokeObjectURL(referencePreviewUrl);
+      }
+    };
+  }, [referencePreviewUrl]);
+
+  function handleReferenceChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0] ?? null;
+    if (referencePreviewUrl) {
+      URL.revokeObjectURL(referencePreviewUrl);
+    }
+    if (!file) {
+      setReferenceFile(null);
+      setReferencePreviewUrl(null);
+      return;
+    }
+    setReferenceFile(file);
+    setReferencePreviewUrl(URL.createObjectURL(file));
+  }
+
+  function clearReferenceImage() {
+    if (referencePreviewUrl) {
+      URL.revokeObjectURL(referencePreviewUrl);
+    }
+    setReferenceFile(null);
+    setReferenceMode("auto");
+    setReferencePreviewUrl(null);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = "";
+    }
+  }
+
+  async function handleSuggestIdeas() {
+    setIdeasLoading(true);
     try {
-      const res = await createCarouselDraft(topicHint);
-      setDraft(res);
-      setMessage("10-slide draft ready! Review the cards below before rendering.");
+      const res = await proposeAutonomousIdeas(3, topicInput);
+      setIdeas(res.ideas);
+      showToast("AI proposed 3 fresh content concepts!", "success");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to create carousel draft.");
+      showToast(
+        err instanceof Error ? err.message : "Failed to generate AI ideas.",
+        "error"
+      );
+    } finally {
+      setIdeasLoading(false);
+    }
+  }
+
+  async function handleLaunchAutonomous(
+    topic?: string,
+    medium: PreferredMedium = "auto"
+  ) {
+    setLoading(true);
+    try {
+      const res = await createAutonomousDraft({
+        topic,
+        preferred_medium: medium,
+        reference_mode: referenceMode,
+        reference_image: referenceFile,
+      });
+      setActiveDraft({
+        kind: "autonomous",
+        generation_id: res.generation_id,
+        plan: res.plan,
+        caption: res.formatted_caption,
+        has_reference_image: res.has_reference_image,
+      });
+      showToast("Creative plan ready! Review below before generating visuals.", "success");
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Failed to create creative plan.",
+        "error"
+      );
     } finally {
       setLoading(false);
     }
   }
 
-  async function handleRegenerate() {
-    if (!draft) return;
+  async function handleIdeaDraft(idea: CreativeConceptProposal, hook?: string) {
+    const topic = hook ? `${idea.topic_title} — Hook: ${hook}` : idea.topic_title;
+    setSelectedMedium(idea.recommended_medium);
+    await handleLaunchAutonomous(topic, idea.recommended_medium);
+  }
+
+  async function handleBuilderSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (selectedMedium === "classic_comparison") {
+      setLoading(true);
+      try {
+        const res = await createCarouselDraft(topicInput.trim() || undefined);
+        setActiveDraft({ kind: "comparison", data: res });
+        showToast("Do's & Don'ts draft ready for review.", "success");
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : "Failed to create classic draft.",
+          "error"
+        );
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
+
+    await handleLaunchAutonomous(topicInput.trim() || undefined, selectedMedium);
+  }
+
+  async function handleRegenerateClassic() {
+    if (!activeDraft || activeDraft.kind !== "comparison") return;
     setLoading(true);
-    setError(null);
-    setMessage(null);
     try {
-      const res = await regenerateCarouselDraft(draft.generation_id, topicHint);
-      setDraft(res);
-      setMessage("Generated a fresh carousel topic draft.");
+      const res = await regenerateCarouselDraft(
+        activeDraft.data.generation_id,
+        topicInput
+      );
+      setActiveDraft({ kind: "comparison", data: res });
+      showToast("Generated a fresh Do's & Don'ts topic.", "success");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to regenerate topic.");
+      showToast(
+        err instanceof Error ? err.message : "Failed to regenerate topic.",
+        "error"
+      );
     } finally {
       setLoading(false);
     }
   }
 
-  async function handleEditScript(e: React.FormEvent) {
+  async function handleRefineDraft(e: React.FormEvent) {
     e.preventDefault();
-    if (!draft || !editInstruction.trim()) return;
-    setEditing(true);
-    setError(null);
-    setMessage(null);
+    if (!activeDraft || !refineInstruction.trim()) return;
+    setRefining(true);
     try {
-      const res = await editCarouselScript(draft.generation_id, editInstruction);
-      setDraft(res);
-      setEditInstruction("");
-      setMessage(res.summary || "Slide content updated.");
+      if (activeDraft.kind === "comparison") {
+        const res = await editCarouselScript(
+          activeDraft.data.generation_id,
+          refineInstruction
+        );
+        setActiveDraft({ kind: "comparison", data: res });
+        showToast(res.summary || "Script updated.", "success");
+      } else {
+        const res = await refineAutonomousDraft(
+          activeDraft.generation_id,
+          refineInstruction
+        );
+        setActiveDraft({
+          kind: "autonomous",
+          generation_id: res.generation_id,
+          plan: res.plan,
+          caption: res.formatted_caption,
+          has_reference_image: activeDraft.has_reference_image,
+        });
+        showToast("Creative plan refined.", "success");
+      }
+      setRefineInstruction("");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to update slide content.");
+      showToast(
+        err instanceof Error ? err.message : "Failed to refine plan.",
+        "error"
+      );
     } finally {
-      setEditing(false);
+      setRefining(false);
     }
   }
 
-  async function handleRenderSlides() {
-    if (!draft) return;
+  async function handleRender() {
+    if (!activeDraft) return;
     setRendering(true);
-    setError(null);
     try {
-      await renderCarouselSlides(draft.generation_id);
-      router.push(`/projects/${draft.generation_id}`);
+      if (activeDraft.kind === "comparison") {
+        await renderCarouselSlides(activeDraft.data.generation_id);
+        router.push(`/projects/${activeDraft.data.generation_id}`);
+      } else {
+        await renderAutonomousPost(activeDraft.generation_id);
+        router.push(`/projects/${activeDraft.generation_id}`);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to render slides.");
+      showToast(
+        err instanceof Error ? err.message : "Failed to generate visuals.",
+        "error"
+      );
       setRendering(false);
     }
   }
 
   return (
     <AppShell
-      title="Carousel Studio"
-      subtitle="Draft, refine, and render 10-slide comparison Carousels"
+      title="Autonomous AI Creative Studio"
+      subtitle="Think, research, design, and generate original Instagram posts & carousels"
     >
-      {/* Topic Input Card */}
-      <div className="mb-6 rounded-2xl border border-slate-200 bg-white p-5">
-        <form onSubmit={handleCreateDraft} className="flex flex-col gap-3 sm:flex-row">
-          <input
-            type="text"
-            value={topicHint}
-            onChange={(e) => setTopicHint(e.target.value)}
-            placeholder="Optional topic hint (leave blank for AI to pick the best topic)"
-            className="flex-1 rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 outline-none focus:border-indigo-600 focus:ring-2 focus:ring-indigo-600/15"
-          />
+      {/* SECTION 1: AI Ideas ("What Should We Create?") */}
+      <section className="mb-6 rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-bold text-slate-950">
+              What Should We Create?
+            </h2>
+            <p className="text-xs text-slate-700">
+              AI analyzes your IG Insights &amp; past posts to propose fresh, non-repeating ideas.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={handleSuggestIdeas}
+            disabled={ideasLoading || loading}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-indigo-700 disabled:opacity-60"
+          >
+            {ideasLoading ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Wand2 className="h-3.5 w-3.5" />
+            )}
+            {ideasLoading ? "Thinking..." : "Suggest Ideas"}
+          </button>
+        </div>
+
+        {ideas.length > 0 && (
+          <div className="mt-4 grid gap-3 lg:grid-cols-3">
+            {ideas.map((idea) => (
+              <div
+                key={idea.rank}
+                className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/60 p-4"
+              >
+                <div>
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-[10px] font-bold text-indigo-700">
+                      {idea.domain}
+                    </span>
+                    <span className="rounded-full bg-slate-200/80 px-2 py-0.5 text-[10px] font-semibold text-slate-800">
+                      {idea.recommended_medium === "single_post"
+                        ? "Single Image"
+                        : `${idea.suggested_slides}-Slide Carousel`}
+                    </span>
+                  </div>
+                  <h3 className="mt-2 text-sm font-bold text-slate-950">
+                    {idea.topic_title}
+                  </h3>
+                  <p className="mt-1 text-xs leading-relaxed text-slate-700">
+                    {idea.creative_angle}
+                  </p>
+                  <p className="mt-1.5 text-[11px] font-medium text-indigo-800">
+                    Why it works: {idea.why_it_will_perform}
+                  </p>
+
+                  {idea.hook_options?.length > 0 && (
+                    <div className="mt-3 space-y-1.5">
+                      <p className="text-[10px] font-bold uppercase tracking-wide text-slate-500">
+                        Pick a hook to draft:
+                      </p>
+                      {idea.hook_options.map((hook, idx) => (
+                        <button
+                          key={idx}
+                          type="button"
+                          disabled={loading}
+                          onClick={() => handleIdeaDraft(idea, hook)}
+                          className="block w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-left text-[11px] font-medium text-slate-800 transition hover:border-indigo-300 hover:bg-indigo-50/40 disabled:opacity-50"
+                        >
+                          &ldquo;{hook}&rdquo;
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => handleIdeaDraft(idea)}
+                  className="mt-3 inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:opacity-60"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  Create Draft
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* SECTION 2: Create Anything (Prompt + Optional Reference Image) */}
+      <form
+        onSubmit={handleBuilderSubmit}
+        className="mb-6 rounded-2xl border border-slate-200 bg-white p-5 shadow-xs"
+      >
+        <div className="mb-3">
+          <h2 className="text-sm font-bold text-slate-950">Create Anything</h2>
+          <p className="text-xs text-slate-700">
+            Describe any topic or goal (or leave blank and let the AI decide everything from scratch).
+          </p>
+        </div>
+
+        {/* Medium Preference */}
+        <div className="mb-4 grid grid-cols-2 gap-2 sm:grid-cols-4">
+          {MEDIUM_OPTIONS.map((opt) => {
+            const active = selectedMedium === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setSelectedMedium(opt.id)}
+                className={`rounded-xl border px-3 py-2.5 text-left transition ${
+                  active
+                    ? "border-indigo-600 bg-indigo-50/70 ring-1 ring-indigo-600"
+                    : "border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50"
+                }`}
+              >
+                <div className="text-xs font-bold text-slate-950">
+                  {opt.label}
+                </div>
+                <div className="text-[10px] font-medium text-slate-600">
+                  {opt.hint}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+          <div className="flex-1">
+            <label className="mb-1 block text-xs font-medium text-slate-700">
+              Topic or Creative Goal (optional)
+            </label>
+            <input
+              type="text"
+              value={topicInput}
+              onChange={(e) => setTopicInput(e.target.value)}
+              placeholder="e.g. Any tech, data, AI, or career topic (or leave blank for AI)"
+              className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-950 placeholder:text-slate-500 outline-none focus:border-indigo-600"
+            />
+          </div>
+
+          {selectedMedium !== "classic_comparison" && (
+            <div>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                onChange={handleReferenceChange}
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2.5 text-xs font-semibold text-slate-800 transition hover:bg-slate-100"
+              >
+                <ImagePlus className="h-4 w-4 text-indigo-600" />
+                {referenceFile ? "Change Reference" : "Reference Image"}
+              </button>
+            </div>
+          )}
+
           <button
             type="submit"
             disabled={loading || rendering}
-            className="inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-medium text-white transition hover:bg-indigo-700 disabled:opacity-60"
+            className="inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-slate-800 disabled:opacity-60"
           >
-            <Sparkles className="h-4 w-4" />
-            {loading ? "Researching..." : "Create 10-Slide Draft"}
+            {loading ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <Sparkles className="h-4 w-4" />
+            )}
+            {loading
+              ? "Creating Plan..."
+              : selectedMedium === "classic_comparison"
+                ? "Create Do's & Don'ts Draft"
+                : "Create Plan with AI"}
           </button>
-        </form>
-        <div className="mt-3 flex flex-wrap items-center gap-2">
-          <span className="text-[11px] font-medium text-slate-400">Ideas:</span>
-          {CAROUSEL_CHIPS.map((chip) => (
+        </div>
+
+        {referencePreviewUrl && selectedMedium !== "classic_comparison" && (
+          <div className="mt-3 flex flex-wrap items-center gap-3 rounded-xl border border-indigo-200 bg-indigo-50/40 p-2.5">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={referencePreviewUrl}
+              alt="Reference preview"
+              className="h-12 w-12 rounded-lg object-cover border border-slate-200"
+            />
+            <div className="flex-1 min-w-[180px]">
+              <p className="truncate text-xs font-semibold text-slate-900">
+                {referenceFile?.name}
+              </p>
+              <p className="text-[11px] text-slate-600">
+                {referenceMode === "person"
+                  ? "Features this person/subject in new scenes."
+                  : referenceMode === "template"
+                    ? "Matches this exact layout & format across slides."
+                    : "AI auto-detects person, template, or style."}
+              </p>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {REFERENCE_MODE_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setReferenceMode(opt.id)}
+                  className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+                    referenceMode === opt.id
+                      ? "bg-indigo-600 text-white"
+                      : "border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
             <button
-              key={chip}
               type="button"
-              onClick={() => setTopicHint(chip)}
-              className="rounded-full border border-slate-200 bg-slate-50 px-3 py-1 text-xs font-medium text-slate-600 transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700"
+              onClick={clearReferenceImage}
+              className="rounded-lg p-1.5 text-slate-500 hover:bg-white hover:text-slate-800"
+              aria-label="Remove reference image"
             >
-              {chip}
+              <X className="h-4 w-4" />
             </button>
-          ))}
-        </div>
-      </div>
-
-      {rendering && (
-        <div className="mb-6 flex items-center gap-3 rounded-2xl border border-indigo-200 bg-indigo-50 p-4 text-indigo-900">
-          <Loader2 className="h-5 w-5 shrink-0 animate-spin text-indigo-600" />
-          <div>
-            <p className="text-sm font-semibold">Rendering all 10 Carousel slides...</p>
-            <p className="text-xs text-indigo-700">
-              This takes a few seconds. You will be redirected to the Review Studio automatically.
-            </p>
           </div>
-        </div>
-      )}
+        )}
+      </form>
 
-      {error && (
-        <div className="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
-          {error}
-        </div>
-      )}
-      {message && (
-        <div className="mb-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700">
-          {message}
-        </div>
-      )}
-
-      {!draft ? (
+      {/* Empty State */}
+      {!activeDraft && (
         <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-12 text-center">
-          <Layers className="mx-auto mb-2 h-7 w-7 text-slate-400" />
-          <p className="text-sm font-medium text-slate-700">No active draft yet</p>
-          <p className="mt-1 text-xs text-slate-500">
-            Generate a draft script first — nothing gets rendered until you approve the slides.
+          <Layers className="mx-auto mb-3 h-8 w-8 text-slate-400" />
+          <p className="text-sm font-semibold text-slate-900">
+            No active plan yet
+          </p>
+          <p className="mt-1 text-xs text-slate-700">
+            Click &ldquo;Suggest Ideas&rdquo; above or describe any topic to let the AI design your post.
           </p>
         </div>
-      ) : (
+      )}
+
+      {/* SECTION 3: Creative Plan Review */}
+      {activeDraft && (
         <div className="space-y-6">
-          {/* Sticky Draft Control Bar */}
-          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
-            <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-start">
+          <div className="rounded-2xl border border-slate-200 bg-white p-5">
+            <div className="flex flex-wrap items-center justify-between gap-4">
               <div>
-                <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-semibold text-indigo-700">
-                  {draft.script.domain}
-                </span>
-                <h2 className="mt-2 text-lg font-semibold text-slate-900">
-                  {draft.script.topic_title}
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-[11px] font-bold text-indigo-700">
+                    {activeDraft.kind === "comparison"
+                      ? "Do's & Don'ts (Classic)"
+                      : activeDraft.plan.medium === "single_post"
+                        ? "Single Image Post"
+                        : `${activeDraft.plan.slides.length}-Slide Carousel`}
+                  </span>
+                  {activeDraft.kind === "autonomous" &&
+                    activeDraft.has_reference_image && (
+                      <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">
+                        Reference Attached
+                      </span>
+                    )}
+                </div>
+                <h2 className="mt-1.5 text-base font-bold text-slate-950">
+                  {activeDraft.kind === "comparison"
+                    ? activeDraft.data.script.topic_title
+                    : activeDraft.plan.title}
                 </h2>
-                <p className="mt-0.5 text-xs text-slate-500">
-                  Target Audience: {draft.script.target_audience_segment}
-                </p>
               </div>
-              <div className="flex flex-wrap gap-2">
+
+              <div className="flex flex-wrap items-center gap-2">
+                {activeDraft.kind === "comparison" && (
+                  <button
+                    type="button"
+                    onClick={handleRegenerateClassic}
+                    disabled={loading || rendering}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+                  >
+                    <RefreshCw
+                      className={`h-4 w-4 ${loading ? "animate-spin" : ""}`}
+                    />
+                    New Topic
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={handleRegenerate}
-                  disabled={loading || rendering}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
-                >
-                  <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
-                  New Topic
-                </button>
-                <button
-                  type="button"
-                  onClick={handleRenderSlides}
+                  onClick={handleRender}
                   disabled={rendering || loading}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-60"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-60"
                 >
-                  <CheckCircle2 className="h-4 w-4" />
-                  {rendering ? "Rendering..." : "Approve & Generate Slides"}
+                  {rendering ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="h-4 w-4" />
+                  )}
+                  {rendering
+                    ? "Generating Visuals..."
+                    : "Approve & Generate Images"}
                 </button>
               </div>
             </div>
 
             <form
-              onSubmit={handleEditScript}
+              onSubmit={handleRefineDraft}
               className="mt-4 flex flex-col gap-2 border-t border-slate-100 pt-4 sm:flex-row"
             >
               <input
                 type="text"
-                value={editInstruction}
-                onChange={(e) => setEditInstruction(e.target.value)}
-                placeholder="Ask AI to edit (e.g. Make slide 3 shorter, use Hinglish tone)"
-                className="flex-1 rounded-xl border border-slate-300 px-3.5 py-2 text-sm outline-none focus:border-indigo-600"
+                value={refineInstruction}
+                onChange={(e) => setRefineInstruction(e.target.value)}
+                placeholder="Ask AI to refine (e.g. Make copy punchier, switch to a warmer editorial look, add a real-world example)"
+                className="flex-1 rounded-xl border border-slate-300 px-3.5 py-2 text-sm text-slate-950 placeholder:text-slate-500 outline-none focus:border-indigo-600"
               />
               <button
                 type="submit"
-                disabled={editing || !editInstruction.trim()}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-slate-50 px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50"
+                disabled={refining || !refineInstruction.trim()}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-slate-50 px-4 py-2 text-sm font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-50"
               >
                 <Pencil className="h-4 w-4" />
-                {editing ? "Updating..." : "Update Script"}
+                {refining ? "Refining..." : "Refine Plan"}
               </button>
             </form>
           </div>
 
-          {/* 3-Column Mini Slide Mockup Cards */}
-          <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
-            {draft.script.slides.map((s) => (
-              <div
-                key={s.slide_number}
-                className="flex flex-col rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs"
-              >
-                <div className="mb-3 flex items-center justify-between gap-2">
-                  <span className="inline-flex h-6 items-center rounded-full bg-slate-900 px-2.5 text-[11px] font-semibold text-white">
-                    Slide {s.slide_number}
-                  </span>
-                  <span className="truncate rounded-full bg-slate-100 px-2.5 py-0.5 text-[10px] font-medium text-slate-600">
-                    {s.slide_number === 10 ? "CTA" : s.concept_title}
-                  </span>
-                </div>
-                <div className="grid flex-1 grid-cols-1 gap-2 text-xs">
-                  <div className="rounded-xl border border-red-100 bg-red-50/70 p-2.5 text-red-900">
-                    <span className="mb-0.5 block text-[10px] font-bold uppercase tracking-wide text-red-600">
-                      Wrong
+          {/* Classic Do's & Don'ts Preview */}
+          {activeDraft.kind === "comparison" && (
+            <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
+              {activeDraft.data.script.slides.map((s) => (
+                <div
+                  key={s.slide_number}
+                  className="flex flex-col rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs"
+                >
+                  <div className="mb-3 flex items-center justify-between gap-2">
+                    <span className="inline-flex h-6 items-center rounded-full bg-slate-900 px-2.5 text-[11px] font-semibold text-white">
+                      Slide {s.slide_number}
                     </span>
-                    {s.wrong_text}
-                  </div>
-                  <div className="rounded-xl border border-emerald-100 bg-emerald-50/70 p-2.5 text-emerald-900">
-                    <span className="mb-0.5 block text-[10px] font-bold uppercase tracking-wide text-emerald-600">
-                      Right
+                    <span className="truncate rounded-full bg-slate-100 px-2.5 py-0.5 text-[10px] font-medium text-slate-700">
+                      {s.slide_number === 10 ? "CTA" : s.concept_title}
                     </span>
-                    {s.right_text}
+                  </div>
+                  <div className="grid flex-1 grid-cols-1 gap-2 text-xs">
+                    <div className="rounded-xl border border-red-100 bg-red-50/70 p-2.5 text-red-900">
+                      <span className="mb-0.5 block text-[10px] font-bold uppercase tracking-wide text-red-600">
+                        Wrong
+                      </span>
+                      {s.wrong_text}
+                    </div>
+                    <div className="rounded-xl border border-emerald-100 bg-emerald-50/70 p-2.5 text-emerald-900">
+                      <span className="mb-0.5 block text-[10px] font-bold uppercase tracking-wide text-emerald-600">
+                        Right
+                      </span>
+                      {s.right_text}
+                    </div>
                   </div>
                 </div>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          )}
 
-          {/* Caption Card */}
+          {/* Autonomous Slide Content Preview (Only On-Image Copy) */}
+          {activeDraft.kind === "autonomous" && (
+            <div
+              className={
+                activeDraft.plan.slides.length === 1
+                  ? "grid grid-cols-1"
+                  : "grid gap-4 sm:grid-cols-2 lg:grid-cols-3"
+              }
+            >
+              {activeDraft.plan.slides.map((s) => (
+                <div
+                  key={s.slide_number}
+                  className="flex flex-col rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs"
+                >
+                  <div className="mb-3 flex items-center justify-between gap-2">
+                    <span className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full bg-slate-900 px-3 py-1 text-[11px] font-semibold text-white">
+                      {activeDraft.plan.slides.length === 1
+                        ? "Single Post"
+                        : `Slide ${s.slide_number}`}
+                    </span>
+                  </div>
+
+                  {s.on_image_copy.length > 0 ? (
+                    <div className="flex-1 rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+                      <ul className="space-y-2 text-sm font-medium leading-relaxed text-slate-900">
+                        {s.on_image_copy.map((line, i) => (
+                          <li key={i}>{line}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : (
+                    <p className="text-xs italic text-slate-500">
+                      Visual-only frame (no overlay text)
+                    </p>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Caption Preview */}
           <div className="rounded-2xl border border-slate-200 bg-white p-5">
-            <h3 className="mb-2 text-sm font-semibold text-slate-900">
+            <h3 className="mb-2 text-sm font-bold text-slate-950">
               Draft Instagram Caption
             </h3>
-            <p className="whitespace-pre-line text-sm leading-relaxed text-slate-600">
-              {draft.formatted_caption || draft.script.instagram_caption}
+            <p className="whitespace-pre-line text-sm leading-relaxed text-slate-800">
+              {activeDraft.kind === "comparison"
+                ? activeDraft.data.formatted_caption ||
+                  activeDraft.data.script.instagram_caption
+                : activeDraft.caption}
             </p>
           </div>
         </div>

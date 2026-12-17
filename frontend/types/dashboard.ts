@@ -184,6 +184,39 @@ export interface PollBatchSummary {
   created_at: string;
 }
 
+export type PreferredMedium = "auto" | "single_post" | "carousel";
+export type ReferenceMode = "auto" | "person" | "template";
+
+export interface CreativeConceptProposal {
+  rank: number;
+  domain: string;
+  topic_title: string;
+  recommended_medium: "single_post" | "carousel";
+  suggested_slides: number;
+  creative_angle: string;
+  why_it_will_perform: string;
+  hook_options: string[];
+}
+
+export interface AutonomousSlidePlan {
+  slide_number: number;
+  purpose: string;
+  visual_direction: string;
+  on_image_copy: string[];
+  image_generation_prompt: string;
+}
+
+export interface AutonomousPostPlan {
+  domain: string;
+  title: string;
+  medium: "single_post" | "carousel";
+  overall_aesthetic: string;
+  slides: AutonomousSlidePlan[];
+  instagram_caption: string;
+  hashtags?: string[];
+  self_critique_note: string;
+}
+
 export interface ProjectSummary {
   generation_id: string;
   title?: string;

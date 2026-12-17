@@ -29,7 +29,9 @@ import {
   publishToInstagram,
   regenerateLearningStory,
   regenerateSlide,
+  renderAutonomousPost,
   renderCarouselSlides,
+  repurposeGeneration,
   rewriteCarouselCaption,
   saveGenerationCaption,
   scheduleStory,
@@ -69,7 +71,9 @@ function ProjectDetailContent() {
         res.images.length > 0 ? Math.min(prev, res.images.length - 1) : 0
       );
       if (
-        generationId.startsWith("car_") &&
+        (generationId.startsWith("car_") ||
+          generationId.startsWith("dcar_") ||
+          generationId.startsWith("post_")) &&
         res.images.every((img) => !img.image_url)
       ) {
         try {
@@ -139,9 +143,14 @@ function ProjectDetailContent() {
     setError(null);
     setMessage(null);
     try {
-      await renderCarouselSlides(generationId);
+      if (generationId.startsWith("acre_")) {
+        await renderAutonomousPost(generationId);
+        setMessage("Autonomous AI visuals rendered!");
+      } else {
+        await renderCarouselSlides(generationId);
+        setMessage("All 10 Carousel slides rendered!");
+      }
       setIsDraftCarousel(false);
-      setMessage("All 10 Carousel slides rendered!");
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to render slides.");
@@ -251,6 +260,25 @@ function ProjectDetailContent() {
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Slide update failed.");
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleRepurpose() {
+    setBusyAction("repurpose");
+    setError(null);
+    setMessage(null);
+    try {
+      const res = await repurposeGeneration(generationId);
+      setMessage(
+        "Repurposed into an autonomous post plan! Opening Review Studio..."
+      );
+      router.push(`/projects/${res.generation_id}`);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to repurpose story."
+      );
     } finally {
       setBusyAction(null);
     }
@@ -561,6 +589,24 @@ function ProjectDetailContent() {
                     </button>
                   </div>
                   <div className="border-t border-slate-100 pt-4">
+                    {isStory && (
+                      <div className="mb-3 space-y-2">
+                        <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                          1-Click Repurpose
+                        </p>
+                        <button
+                          type="button"
+                          onClick={handleRepurpose}
+                          disabled={busyAction !== null}
+                          className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 disabled:opacity-50"
+                        >
+                          <Sparkles className="h-3.5 w-3.5" />
+                          {busyAction === "repurpose"
+                            ? "Repurposing..."
+                            : "Repurpose with AI"}
+                        </button>
+                      </div>
+                    )}
                     <button
                       type="button"
                       onClick={handleDelete}

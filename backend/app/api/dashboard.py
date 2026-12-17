@@ -4,7 +4,7 @@ import json
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,12 +13,18 @@ from app.config import get_settings
 from app.database.repository import GenerationRepository
 from app.database.session import get_db_session
 from app.schemas.poll import GeneratePollsRequest, TogglePollPostedRequest
+from app.schemas.strategist import (
+    AutonomousIdeasRequest,
+    RefineAutonomousDraftRequest,
+    RepurposeGenerationRequest,
+)
 from app.services.carousel_research_service import CarouselResearchService
 from app.services.idea_review_service import IdeaReviewService
 from app.services.instagram_insights_service import InstagramInsightsService
 from app.services.learning_story_service import LearningStoryService
 from app.services.news_research_service import IST_TZ
 from app.services.poll_service import PollService
+from app.services.strategist_service import StrategistService
 from app.utils.errors import ConflictAppError, NotFoundAppError, ValidationAppError
 
 router = APIRouter(
@@ -579,3 +585,114 @@ async def send_polls_to_telegram(batch_id: str) -> dict[str, Any]:
     service = PollService(settings=get_settings())
     message_id = await service.send_batch_to_telegram(batch_id)
     return {"batch_id": batch_id, "telegram_message_id": message_id}
+
+
+# ------------------------------------------------------------------
+# Autonomous AI Content Creator
+# ------------------------------------------------------------------
+
+
+@router.post("/creator/ideas")
+async def propose_autonomous_ideas(
+    body: Optional[AutonomousIdeasRequest] = None,
+) -> dict[str, Any]:
+    """Think & research independently to propose 3-5 creative Instagram post concepts."""
+    service = StrategistService(settings=get_settings())
+    ideas = await service.propose_ideas(
+        count=body.count if body else 3,
+        focus_hint=body.focus_hint if body else None,
+    )
+    return {"ideas": [idea.model_dump(mode="json") for idea in ideas]}
+
+
+@router.post("/creator/draft")
+async def create_autonomous_draft(
+    topic: Optional[str] = Form(default=None),
+    preferred_medium: str = Form(default="auto"),
+    reference_mode: str = Form(default="auto"),
+    reference_image: Optional[UploadFile] = File(default=None),
+    reference_images: Optional[list[UploadFile]] = File(default=None),
+) -> dict[str, Any]:
+    """Create a free-form autonomous post/carousel plan with optional reference image(s)."""
+    medium_val = (
+        preferred_medium
+        if preferred_medium in ("auto", "single_post", "carousel")
+        else "auto"
+    )
+    if reference_mode not in ("auto", "person", "template"):
+        raise ValidationAppError(
+            f"Invalid reference_mode '{reference_mode}'. Must be 'auto', 'person', or 'template'."
+        )
+
+    uploads: list[UploadFile] = []
+    if reference_image is not None and reference_image.filename:
+        uploads.append(reference_image)
+    if reference_images:
+        uploads.extend(f for f in reference_images if f is not None and f.filename)
+    if len(uploads) > 2:
+        raise ValidationAppError("At most 2 reference images can be uploaded per draft.")
+
+    ref_items: list[tuple[bytes, str]] = []
+    for up in uploads:
+        raw_ref = await up.read()
+        if len(raw_ref) > 10 * 1024 * 1024:
+            raise ValidationAppError(f"Reference image '{up.filename}' must be under 10 MB.")
+        if raw_ref:
+            ref_items.append((raw_ref, up.filename or "reference.png"))
+
+    service = StrategistService(settings=get_settings())
+    gen_id, plan, caption, has_ref = await service.create_autonomous_draft(
+        topic_or_goal=topic,
+        preferred_medium=medium_val,  # type: ignore[arg-type]
+        reference_mode=reference_mode,  # type: ignore[arg-type]
+        reference_images=ref_items or None,
+    )
+    return {
+        "generation_id": gen_id,
+        "plan": plan.model_dump(mode="json"),
+        "formatted_caption": caption,
+        "has_reference_image": has_ref,
+    }
+
+
+@router.post("/creator/{generation_id}/refine")
+async def refine_autonomous_draft(
+    generation_id: str,
+    body: RefineAutonomousDraftRequest,
+) -> dict[str, Any]:
+    """Refine an autonomous creative plan using natural-language instructions."""
+    service = StrategistService(settings=get_settings())
+    plan, caption = await service.refine_autonomous_draft(
+        generation_id, instruction=body.instruction
+    )
+    return {
+        "generation_id": generation_id,
+        "plan": plan.model_dump(mode="json"),
+        "formatted_caption": caption,
+    }
+
+
+@router.post("/creator/{generation_id}/render")
+async def render_autonomous_post(generation_id: str) -> dict[str, Any]:
+    """Render all planned visuals using Gemini Image AI + Vision QC."""
+    service = StrategistService(settings=get_settings())
+    urls = await service.render_autonomous_post(generation_id)
+    return {
+        "generation_id": generation_id,
+        "rendered_count": len(urls),
+        "image_uris": urls,
+    }
+
+
+@router.post("/generations/{generation_id}/repurpose")
+async def repurpose_generation(
+    generation_id: str,
+    body: Optional[RepurposeGenerationRequest] = None,
+) -> dict[str, Any]:
+    """1-click autonomous repurpose of an existing Story into a feed post or carousel."""
+    service = StrategistService(settings=get_settings())
+    req = body or RepurposeGenerationRequest()
+    return await service.repurpose_generation(
+        generation_id,
+        instruction=req.instruction,
+    )
