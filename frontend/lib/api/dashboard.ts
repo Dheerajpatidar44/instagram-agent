@@ -196,10 +196,56 @@ export function cancelScheduledStory(generationId: string) {
 }
 
 // Insights
-export function getInsights(forceSync = false) {
-  return apiRequest<InsightsResponse>(
-    `/api/dashboard/insights?force_sync=${forceSync ? "true" : "false"}`
+export function getInsights(
+  params:
+    | boolean
+    | {
+        forceSync?: boolean;
+        media_format?: string;
+        source_origin?: string;
+        domain?: string;
+        days?: number;
+        sort_by?: string;
+      } = false
+) {
+  const opts = typeof params === "boolean" ? { forceSync: params } : params;
+  const qs = new URLSearchParams();
+  qs.set("force_sync", opts.forceSync ? "true" : "false");
+  if (opts.media_format && opts.media_format !== "all") {
+    qs.set("media_format", opts.media_format);
+  }
+  if (opts.source_origin && opts.source_origin !== "all") {
+    qs.set("source_origin", opts.source_origin);
+  }
+  if (opts.domain && opts.domain !== "all") {
+    qs.set("domain", opts.domain);
+  }
+  if (opts.days) {
+    qs.set("days", String(opts.days));
+  }
+  if (opts.sort_by) {
+    qs.set("sort_by", opts.sort_by);
+  }
+  return apiRequest<InsightsResponse>(`/api/dashboard/insights?${qs.toString()}`);
+}
+
+export function triggerInsightsSync() {
+  return apiRequest<{ started: boolean; message: string }>(
+    "/api/dashboard/insights/sync",
+    { method: "POST" }
   );
+}
+
+export function updateInsightDomain(igMediaId: string, domain: string) {
+  return apiRequest<{
+    ig_media_id: string;
+    domain: string;
+    domain_override: string | null;
+  }>(`/api/dashboard/insights/${encodeURIComponent(igMediaId)}/domain`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ domain }),
+  });
 }
 
 // Library / Generations (reuses existing generation endpoints)

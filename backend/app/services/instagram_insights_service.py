@@ -1,11 +1,16 @@
 """Meta Instagram Graph API insights sync and performance scoring for Carousel feedback."""
 
+import asyncio
+import json
 import math
+import re
+import statistics
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
+from pydantic import BaseModel, Field
 
 from app.config import (
     Settings,
@@ -16,9 +21,22 @@ from app.config import (
 from app.database.models import InstagramInsightSnapshot
 from app.database.repository import GenerationRepository
 from app.database.session import get_session_factory
-from app.services.instagram_publisher_service import graph_get_json
-from app.utils.errors import AppError
+from app.services.gemini_service import GeminiService
+from app.services.instagram_publisher_service import (
+    graph_get_json,
+    graph_get_json_with_headers,
+)
+from app.utils.errors import AppError, ErrorCategory
 from app.utils.logging import get_logger
+
+
+class _TopicTagItem(BaseModel):
+    ig_media_id: str
+    topic: str = Field(..., min_length=2, max_length=60)
+
+
+class _TopicTagBatch(BaseModel):
+    items: list[_TopicTagItem] = Field(default_factory=list)
 
 logger = get_logger(__name__)
 
@@ -122,23 +140,101 @@ def _extract_caption_title(caption: str | None) -> str:
 
 
 _DOMAIN_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("MIS Executive", ("mis ", "excel", "xlookup", "vlookup", "pivot", "spreadsheet", "tracker", "google sheets")),
-    ("Data Analytics", ("data analyt", "sql", "power bi", "tableau", "dashboard", "kpi", "query", "join")),
-    ("Business Analytics", ("business analyt", "churn", "conversion", "revenue", "stakeholder", "roi", "funnel")),
-    ("Data Science", ("data scien", "machine learning", "ml ", "model", "statistics", "regression", "feature", "python")),
-    ("Tech Roles & Interviews", ("interview", "resume", "fresher", "job", "hiring", "portfolio", "github", "career", "hr ")),
+    ("Excel / MIS", ("mis", "excel", "xlookup", "vlookup", "pivot", "spreadsheet", "tracker", "google sheets")),
+    ("SQL", ("sql", "query", "join", "cte", "window function", "postgres", "mysql")),
+    ("Power BI", ("power bi", "dax", "tableau", "dashboard", "kpi")),
+    ("Python & Data Science", ("python", "pandas", "numpy", "data science", "machine learning", "ml", "statistics", "regression")),
+    ("AI Tools", ("ai", "llm", "chatgpt", "gemini", "prompt", "automation", "agent")),
+    ("Interview Preparation", ("interview", "resume", "fresher", "job", "hiring", "portfolio", "github", "career", "hr", "placement", "salary")),
+    ("Memes & Relatable", ("meme", "funny", "bhai", "bhayyyy", "glti", "padhai", "bachpan", "relatable", "comedy", "office life")),
 )
 
 
+def normalize_ig_format(media_type: str | None, media_product_type: str | None) -> str:
+    """Distinguish Reels from legacy VIDEO and classify CAROUSEL_ALBUM, IMAGE, VIDEO, STORY."""
+    mtype = str(media_type or "").upper().strip()
+    ptype = str(media_product_type or "").upper().strip()
+    if ptype == "STORY":
+        return "story"
+    if mtype == "CAROUSEL_ALBUM":
+        return "carousel"
+    if mtype == "IMAGE":
+        return "image"
+    if mtype == "VIDEO":
+        return "reel" if ptype == "REELS" else "video"
+    return "image"
+
+
+def parse_meta_usage_pct(headers: dict[str, str]) -> float:
+    """Extract highest usage percentage from x-app-usage / x-business-use-case-usage headers."""
+    max_pct = 0.0
+    for key in ("x-app-usage", "x-business-use-case-usage"):
+        raw = headers.get(key)
+        if not raw:
+            continue
+        try:
+            data = json.loads(raw)
+        except Exception:
+            continue
+        candidates: list[dict[str, Any]] = []
+        if isinstance(data, dict):
+            if "call_count" in data or "total_time" in data or "total_cputime" in data:
+                candidates.append(data)
+            else:
+                for val in data.values():
+                    if isinstance(val, list):
+                        candidates.extend(x for x in val if isinstance(x, dict))
+        for item in candidates:
+            for field_name in ("call_count", "total_cputime", "total_time"):
+                try:
+                    max_pct = max(max_pct, float(item.get(field_name) or 0.0))
+                except (TypeError, ValueError):
+                    pass
+    return max_pct
+
+
+def compute_next_refresh_at(published_at: datetime | None, now: datetime) -> datetime:
+    """Tiered refresh cadence: Hot (<14d)=6h, Warm (14-60d)=3d, Historical (>60d)=14d."""
+    if published_at is None:
+        return now + timedelta(days=3)
+    pub_utc = (
+        published_at
+        if published_at.tzinfo is not None
+        else published_at.replace(tzinfo=timezone.utc)
+    )
+    age = now - pub_utc
+    if age < timedelta(days=14):
+        return now + timedelta(hours=6)
+    if age <= timedelta(days=60):
+        return now + timedelta(days=3)
+    return now + timedelta(days=14)
+
+
+def eligible_milestone_windows(published_at: datetime | None, now: datetime) -> list[tuple[str, float]]:
+    """Return reached immutable milestone windows (24h, 72h, 7d, 30d) for a post."""
+    if published_at is None:
+        return []
+    pub_utc = (
+        published_at
+        if published_at.tzinfo is not None
+        else published_at.replace(tzinfo=timezone.utc)
+    )
+    age_hours = max(0.0, (now - pub_utc).total_seconds() / 3600.0)
+    thresholds = (("24h", 24.0), ("72h", 72.0), ("7d", 168.0), ("30d", 720.0))
+    return [(label, age_hours) for label, min_h in thresholds if age_hours >= min_h]
+
+
 def _infer_carousel_domain(caption: str | None) -> str | None:
-    """Infer role track for already-posted manual Instagram Carousels from caption text."""
-    text = f" {' '.join((caption or '').lower().split())} "
-    if not text.strip():
+    """Infer topic category using strict word-boundary matching so Hindi words never false-match."""
+    text = " ".join((caption or "").lower().split())
+    if not text:
         return None
     best_domain: str | None = None
     best_hits = 0
     for domain, keywords in _DOMAIN_KEYWORDS:
-        hits = sum(1 for kw in keywords if kw in text)
+        hits = sum(
+            1 for kw in keywords if re.search(rf"\b{re.escape(kw)}\b", text)
+        )
         if hits > best_hits:
             best_hits = hits
             best_domain = domain
@@ -325,7 +421,6 @@ class InstagramInsightsService:
 
         async with factory() as session:
             repo = GenerationRepository(session)
-            await repo.delete_non_carousel_ig_insights()
             await repo.upsert_ig_insight_snapshots(snapshots)
 
         return InsightSyncResult(
@@ -501,3 +596,727 @@ class InstagramInsightsService:
             last_synced_at=last_synced,
             sync_warning=sync_warning,
         )
+
+    # ------------------------------------------------------------------
+    # Complete Account Growth Sync (756+ Posts, All Formats, Adaptive Rate Limits)
+    # ------------------------------------------------------------------
+
+    async def _fetch_media_insights_adaptive(
+        self,
+        client: httpx.AsyncClient,
+        media_id: str,
+        access_token: str,
+    ) -> tuple[dict[str, int], str, str | None, float]:
+        """Fetch /{media_id}/insights with exponential backoff on rate limits."""
+        backoff = 15.0
+        max_usage = 0.0
+        for attempt in range(3):
+            try:
+                payload, headers = await graph_get_json_with_headers(
+                    client,
+                    self.settings.instagram_graph_api_version,
+                    f"{media_id}/insights",
+                    {"metric": _INSIGHT_METRICS, "access_token": access_token},
+                )
+                max_usage = max(max_usage, parse_meta_usage_pct(headers))
+                metrics: dict[str, int] = {}
+                for entry in payload.get("data") or []:
+                    if isinstance(entry, dict) and entry.get("name"):
+                        metrics[str(entry["name"])] = _extract_metric_value(entry)
+                return metrics, "full_insights", None, max_usage
+            except AppError as exc:
+                if exc.category == ErrorCategory.RATE_LIMIT:
+                    if attempt < 2:
+                        await asyncio.sleep(backoff)
+                        backoff *= 2.0
+                        continue
+                    raise
+                msg_low = str(exc).lower()
+                if "oauth" in msg_low or "expired" in msg_low:
+                    raise
+                return {}, "basic_media", exc.user_message, max_usage
+        return {}, "basic_media", "Insights temporarily unavailable", max_usage
+
+    async def sync_account_insights(
+        self,
+        *,
+        max_pages: int = 20,
+        max_refresh_items: int = 100,
+    ) -> dict[str, Any]:
+        """Paginated discovery of all feed media + tiered refresh with immutable milestone snapshots."""
+        if not self.settings.instagram_insights_enabled:
+            return {"sync_status": "idle", "discovered": 0, "refreshed": 0}
+        if not (self.settings.instagram_enabled and self.settings.has_instagram_config):
+            return {"sync_status": "idle", "discovered": 0, "refreshed": 0}
+
+        factory = get_session_factory()
+        now = datetime.now(timezone.utc)
+        async with factory() as session:
+            repo = GenerationRepository(session)
+            state = await repo.get_or_create_insight_sync_state()
+            if (
+                state.sync_status == "rate_limited"
+                and state.rate_limit_reset_at is not None
+            ):
+                reset_utc = (
+                    state.rate_limit_reset_at
+                    if state.rate_limit_reset_at.tzinfo is not None
+                    else state.rate_limit_reset_at.replace(tzinfo=timezone.utc)
+                )
+                if now < reset_utc:
+                    return {
+                        "sync_status": "rate_limited",
+                        "discovered": 0,
+                        "refreshed": 0,
+                    }
+            cursor = state.discovery_cursor
+            backfill_completed = bool(state.backfill_completed)
+            await repo.update_insight_sync_state(
+                sync_status="syncing",
+                last_sync_started_at=now,
+                last_error=None,
+            )
+
+        access_token = normalize_instagram_access_token(
+            self.settings.instagram_access_token
+        )
+
+        async def _run(client: httpx.AsyncClient) -> dict[str, Any]:
+            nonlocal cursor, backfill_completed
+            target_id = await self._resolve_target_user_id(client, access_token)
+            async with factory() as session:
+                meta_map = await GenerationRepository(session).get_published_media_metadata_map(
+                    limit=1500
+                )
+
+            discovered_count = 0
+            refreshed_count = 0
+            max_usage_seen = 0.0
+            followers_count = 0
+            ig_media_count = 0
+            pages_to_scan = 2 if backfill_completed else max(1, max_pages)
+
+            try:
+                # 0. Fetch live Instagram account followers & media_count
+                try:
+                    profile_resp, prof_headers = await graph_get_json_with_headers(
+                        client,
+                        self.settings.instagram_graph_api_version,
+                        target_id,
+                        {
+                            "fields": "followers_count,media_count",
+                            "access_token": access_token,
+                        },
+                    )
+                    max_usage_seen = max(max_usage_seen, parse_meta_usage_pct(prof_headers))
+                    followers_count = int(profile_resp.get("followers_count") or 0)
+                    ig_media_count = int(profile_resp.get("media_count") or 0)
+                except Exception as exc:
+                    logger.debug("Profile followers_count lookup skipped: %s", exc)
+
+                # 1. Paginated Media Discovery (Carousels, Single Images, Reels, Videos)
+                for _ in range(pages_to_scan):
+                    params: dict[str, Any] = {
+                        "fields": "id,caption,media_type,media_product_type,thumbnail_url,media_url,timestamp,permalink,like_count,comments_count",
+                        "limit": "50",
+                        "access_token": access_token,
+                    }
+                    if cursor:
+                        params["after"] = cursor
+                    media_resp, headers = await graph_get_json_with_headers(
+                        client,
+                        self.settings.instagram_graph_api_version,
+                        f"{target_id}/media",
+                        params,
+                    )
+                    max_usage_seen = max(max_usage_seen, parse_meta_usage_pct(headers))
+
+                    page_items = [
+                        it for it in (media_resp.get("data") or []) if isinstance(it, dict)
+                    ]
+                    snapshots_to_upsert: list[dict[str, Any]] = []
+                    for item in page_items:
+                        media_id = str(item.get("id") or "").strip()
+                        if not media_id:
+                            continue
+                        norm_fmt = normalize_ig_format(
+                            item.get("media_type"), item.get("media_product_type")
+                        )
+                        if norm_fmt == "story":
+                            continue
+                        local_meta = meta_map.get(media_id)
+                        source_origin = "ai_agent" if local_meta else "manual"
+                        caption = str(item.get("caption") or "").strip()
+                        pub_at = _parse_meta_timestamp(item.get("timestamp"))
+                        likes = int(item.get("like_count") or 0)
+                        comments = int(item.get("comments_count") or 0)
+                        thumb = str(item.get("thumbnail_url") or item.get("media_url") or "").strip() or None
+                        snapshots_to_upsert.append(
+                            {
+                                "ig_media_id": media_id,
+                                "generation_id": local_meta.get("generation_id") if local_meta else None,
+                                "media_type": str(item.get("media_type") or "IMAGE"),
+                                "media_product_type": str(item.get("media_product_type") or "FEED"),
+                                "normalized_format": norm_fmt,
+                                "source_origin": source_origin,
+                                "domain": (local_meta.get("domain") if local_meta else None)
+                                or _infer_carousel_domain(caption),
+                                "topic_classified_by": "generation" if (local_meta and local_meta.get("domain")) else "keyword",
+                                "topic_title": (
+                                    (local_meta.get("topic_title") if local_meta else None)
+                                    or _extract_caption_title(caption)
+                                )[:255],
+                                "caption_excerpt": caption[:500] if caption else None,
+                                "thumbnail_url": thumb,
+                                "permalink": item.get("permalink"),
+                                "published_at": pub_at,
+                                "likes": likes,
+                                "comments": comments,
+                                "total_interactions": likes + comments,
+                                "engagement_score": compute_engagement_score(
+                                    reach=0, saved=0, shares=0, comments=comments, likes=likes
+                                ),
+                                "insights_source": "basic_media",
+                                "fetched_at": datetime.now(timezone.utc),
+                            }
+                        )
+                    if snapshots_to_upsert:
+                        async with factory() as session:
+                            await GenerationRepository(session).upsert_ig_insight_snapshots(
+                                snapshots_to_upsert
+                            )
+                        discovered_count += len(snapshots_to_upsert)
+
+                    paging = media_resp.get("paging") or {}
+                    next_cursor = ((paging.get("cursors") or {}).get("after")) if paging.get("next") else None
+                    if next_cursor and not backfill_completed:
+                        cursor = str(next_cursor)
+                        async with factory() as session:
+                            await GenerationRepository(session).update_insight_sync_state(
+                                discovery_cursor=cursor,
+                                last_api_usage_pct=max_usage_seen,
+                            )
+                    else:
+                        if not backfill_completed and not next_cursor:
+                            backfill_completed = True
+                            cursor = None
+                        break
+
+                # 2. Adaptive Refresh for Due Snapshots + Immutable Milestones
+                async with factory() as session:
+                    due_rows = await GenerationRepository(session).get_due_refresh_ig_snapshots(
+                        now=datetime.now(timezone.utc), limit=max_refresh_items
+                    )
+
+                concurrency = 2 if max_usage_seen >= 60.0 else 4
+                sem = asyncio.Semaphore(concurrency)
+
+                async def _refresh_one(row: InstagramInsightSnapshot) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+                    nonlocal max_usage_seen
+                    async with sem:
+                        if max_usage_seen >= 85.0:
+                            raise AppError(
+                                "Meta Graph API usage >= 85%; pausing sync.",
+                                category=ErrorCategory.RATE_LIMIT,
+                                status_code=429,
+                                retryable=True,
+                            )
+                        if max_usage_seen >= 60.0:
+                            await asyncio.sleep(0.5)
+                        metrics, src_mode, warn, usage_pct = await self._fetch_media_insights_adaptive(
+                            client, row.ig_media_id, access_token
+                        )
+                        max_usage_seen = max(max_usage_seen, usage_pct)
+                        now_ts = datetime.now(timezone.utc)
+                        views = int(metrics.get("views") or row.views or 0)
+                        reach = int(metrics.get("reach") or row.reach or 0)
+                        saved = int(metrics.get("saved") or row.saved or 0)
+                        shares = int(metrics.get("shares") or row.shares or 0)
+                        likes = int(row.likes or 0)
+                        comments = int(row.comments or 0)
+                        total_inter = int(
+                            metrics.get("total_interactions")
+                            or (likes + comments + saved + shares)
+                        )
+                        score = compute_engagement_score(
+                            reach=reach, saved=saved, shares=shares, comments=comments, likes=likes
+                        )
+                        updated_row = {
+                            "ig_media_id": row.ig_media_id,
+                            "generation_id": row.generation_id,
+                            "media_type": row.media_type,
+                            "media_product_type": row.media_product_type,
+                            "normalized_format": row.normalized_format,
+                            "source_origin": row.source_origin,
+                            "domain": row.domain,
+                            "topic_title": row.topic_title,
+                            "caption_excerpt": row.caption_excerpt,
+                            "permalink": row.permalink,
+                            "published_at": row.published_at,
+                            "views": views,
+                            "reach": reach,
+                            "likes": likes,
+                            "comments": comments,
+                            "saved": saved,
+                            "shares": shares,
+                            "total_interactions": total_inter,
+                            "engagement_score": score,
+                            "insights_source": src_mode,
+                            "next_refresh_at": compute_next_refresh_at(row.published_at, now_ts),
+                            "last_sync_error": warn,
+                            "fetched_at": now_ts,
+                        }
+                        milestones: list[dict[str, Any]] = []
+                        save_rate = round((saved / reach) * 100.0, 2) if reach > 0 else 0.0
+                        share_rate = round((shares / reach) * 100.0, 2) if reach > 0 else 0.0
+                        for win, age_h in eligible_milestone_windows(row.published_at, now_ts):
+                            milestones.append(
+                                {
+                                    "ig_media_id": row.ig_media_id,
+                                    "snapshot_window": win,
+                                    "views": views,
+                                    "reach": reach,
+                                    "likes": likes,
+                                    "comments": comments,
+                                    "saved": saved,
+                                    "shares": shares,
+                                    "total_interactions": total_inter,
+                                    "save_rate_pct": save_rate,
+                                    "share_rate_pct": share_rate,
+                                    "post_age_hours": round(age_h, 1),
+                                    "captured_at": now_ts,
+                                }
+                            )
+                        return updated_row, milestones
+
+                refreshed_rows: list[dict[str, Any]] = []
+                all_milestones: list[dict[str, Any]] = []
+                for row in due_rows:
+                    u_row, m_list = await _refresh_one(row)
+                    refreshed_rows.append(u_row)
+                    all_milestones.extend(m_list)
+
+                if refreshed_rows:
+                    async with factory() as session:
+                        repo = GenerationRepository(session)
+                        await repo.upsert_ig_insight_snapshots(refreshed_rows)
+                        if all_milestones:
+                            await repo.insert_milestone_snapshots_if_missing(all_milestones)
+                    refreshed_count = len(refreshed_rows)
+
+                # 3. AI Batch Topic Classification (for unclassified / keyword-only manual posts)
+                if not self.settings.dev_mock_mode and self.settings.has_auth_configured:
+                    await self._classify_untagged_posts_ai(max_items=75)
+
+                async with factory() as session:
+                    repo = GenerationRepository(session)
+                    all_rows = await repo.get_ig_insight_snapshots(limit=5000)
+                    total_rows = len(all_rows)
+                    synced_rows = sum(
+                        1 for r in all_rows if r.insights_source == "full_insights"
+                    )
+                    state_update: dict[str, Any] = {
+                        "sync_status": "completed",
+                        "backfill_completed": backfill_completed,
+                        "discovery_cursor": cursor,
+                        "rate_limit_reset_at": None,
+                        "last_api_usage_pct": max_usage_seen,
+                        "total_discovered": total_rows,
+                        "total_synced": synced_rows,
+                        "last_sync_completed_at": datetime.now(timezone.utc),
+                        "last_error": None,
+                    }
+                    if followers_count > 0:
+                        state_update["followers_count"] = followers_count
+                    if ig_media_count > 0:
+                        state_update["ig_media_count"] = ig_media_count
+                    await repo.update_insight_sync_state(**state_update)
+                return {
+                    "sync_status": "completed",
+                    "discovered": discovered_count,
+                    "refreshed": refreshed_count,
+                    "usage_pct": max_usage_seen,
+                }
+            except AppError as exc:
+                is_rl = exc.category == ErrorCategory.RATE_LIMIT
+                async with factory() as session:
+                    await GenerationRepository(session).update_insight_sync_state(
+                        sync_status="rate_limited" if is_rl else "failed",
+                        discovery_cursor=cursor,
+                        rate_limit_reset_at=(
+                            datetime.now(timezone.utc) + timedelta(minutes=15)
+                            if is_rl
+                            else None
+                        ),
+                        last_api_usage_pct=max_usage_seen,
+                        last_error=exc.user_message,
+                    )
+                return {
+                    "sync_status": "rate_limited" if is_rl else "failed",
+                    "discovered": discovered_count,
+                    "refreshed": refreshed_count,
+                    "error": exc.user_message,
+                }
+            except Exception as exc:
+                async with factory() as session:
+                    await GenerationRepository(session).update_insight_sync_state(
+                        sync_status="failed",
+                        discovery_cursor=cursor,
+                        last_error=str(exc),
+                    )
+                return {
+                    "sync_status": "failed",
+                    "discovered": discovered_count,
+                    "refreshed": refreshed_count,
+                    "error": str(exc),
+                }
+
+        if self._external_client is not None:
+            return await _run(self._external_client)
+        async with httpx.AsyncClient(timeout=httpx.Timeout(25.0)) as client:
+            return await _run(client)
+
+    async def _classify_untagged_posts_ai(self, *, max_items: int = 75) -> int:
+        """Batch-classify manual/Hinglish/Meme/Tech captions into clean dynamic topics via Gemini."""
+        factory = get_session_factory()
+        async with factory() as session:
+            pending = await GenerationRepository(session).get_unclassified_ai_topic_snapshots(
+                limit=max_items
+            )
+        if not pending:
+            return 0
+
+        gemini = GeminiService(self.settings)
+        classified_total = 0
+        for i in range(0, len(pending), 25):
+            batch = pending[i : i + 25]
+            items_block = "\n".join(
+                f"- id={r.ig_media_id} | format={r.normalized_format} | caption={(r.caption_excerpt or r.topic_title or '')[:220]!r}"
+                for r in batch
+            )
+            prompt = f"""Classify each Instagram post from @iotaacademy.in into ONE short, clean, consistent Topic label (2-3 words max).
+
+Understand English, Hinglish, memes, reels, and tech/career posts accurately:
+- Tech/Data examples: "Interview Preparation", "Excel / MIS", "SQL", "Power BI", "Python & Data Science", "AI Tools", "Data Analytics"
+- Non-tech/Relatable examples: "Memes & Relatable", "Student Life", "Career & Motivation", "Institute Updates"
+- You may invent another clean 2-3 word label ONLY if none of the above fit.
+- NEVER tag Hindi/Hinglish words like 'hai', 'gai', 'bhai', 'padhai' as AI unless the post is actually about Artificial Intelligence.
+
+POSTS:
+{items_block}
+
+Return structured JSON matching _TopicTagBatch with exact `ig_media_id` and `topic`."""
+            try:
+                res = await gemini.generate_structured(
+                    prompt=prompt,
+                    response_schema=_TopicTagBatch,
+                    model=self.settings.text_model,
+                    temperature=0.1,
+                    thinking_budget=0,
+                )
+                updates = [
+                    (it.ig_media_id.strip(), it.topic.strip())
+                    for it in res.items
+                    if it.ig_media_id.strip() and it.topic.strip()
+                ]
+                if updates:
+                    async with factory() as session:
+                        classified_total += await GenerationRepository(
+                            session
+                        ).update_ai_classified_topics(updates)
+            except Exception as exc:
+                logger.warning("AI batch topic classification skipped: %s", exc)
+                break
+        return classified_total
+
+    async def get_growth_insights(
+        self,
+        *,
+        media_format: str | None = None,
+        source_origin: str | None = None,
+        domain: str | None = None,
+        days: int | None = None,
+        sort_by: str = "reach",
+        maturity_hours: int = 168,
+    ) -> dict[str, Any]:
+        """Instant PostgreSQL read powering the Growth Insights UI across all feed formats."""
+        factory = get_session_factory()
+        async with factory() as session:
+            repo = GenerationRepository(session)
+            rows = await repo.get_ig_insight_snapshots(limit=2000)
+            sync_state = await repo.get_or_create_insight_sync_state()
+
+        now = datetime.now(timezone.utc)
+        cutoff = now - timedelta(days=days) if days and days > 0 else None
+        prev_cutoff = now - timedelta(days=days * 2) if days and days > 0 else None
+
+        def _pub_utc(dt: datetime | None) -> datetime | None:
+            if dt is None:
+                return None
+            return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+        def _norm_src(r: InstagramInsightSnapshot) -> str:
+            if r.source_origin == "ai_agent" or r.generation_id:
+                return "ai_agent"
+            return "manual"
+
+        def _norm_topic(r: InstagramInsightSnapshot) -> str:
+            return (r.domain_override or r.domain or "General").strip()
+
+        available_topics = sorted(
+            {
+                _norm_topic(r)
+                for r in rows
+                if _norm_topic(r) and _norm_topic(r) != "General"
+            }
+        )
+
+        filtered: list[InstagramInsightSnapshot] = []
+        previous_period: list[InstagramInsightSnapshot] = []
+        for r in rows:
+            fmt = r.normalized_format or normalize_ig_format(r.media_type, r.media_product_type)
+            if media_format and media_format != "all" and fmt != media_format:
+                continue
+            src = _norm_src(r)
+            if source_origin and source_origin != "all" and src != source_origin:
+                continue
+            dom = _norm_topic(r)
+            if domain and domain != "all" and dom.lower() != domain.lower():
+                continue
+            pub = _pub_utc(r.published_at)
+            if cutoff and pub is not None:
+                if pub >= cutoff:
+                    filtered.append(r)
+                elif prev_cutoff and pub >= prev_cutoff:
+                    previous_period.append(r)
+            else:
+                filtered.append(r)
+
+        # Use posts with real synced insights for reach/save/share rates so unsynced 0-reach rows never distort averages
+        synced_rows = [
+            r for r in filtered if r.insights_source == "full_insights" or r.reach > 0
+        ]
+        metric_rows = synced_rows if synced_rows else filtered
+
+        total_reach = sum(r.reach for r in metric_rows)
+        total_saves = sum(r.saved for r in metric_rows)
+        total_shares = sum(r.shares for r in metric_rows)
+
+        def _pct_delta(curr: int, prev_rows: list[InstagramInsightSnapshot], attr: str) -> float | None:
+            if not days or days <= 0 or not prev_rows:
+                return None
+            prev_synced = [
+                x for x in prev_rows if x.insights_source == "full_insights" or x.reach > 0
+            ]
+            prev_total = sum(int(getattr(x, attr) or 0) for x in prev_synced)
+            if prev_total <= 0:
+                return None
+            return round(((curr - prev_total) / prev_total) * 100.0, 1)
+
+        period_deltas = {
+            "reach_delta_pct": _pct_delta(total_reach, previous_period, "reach"),
+            "saves_delta_pct": _pct_delta(total_saves, previous_period, "saved"),
+            "shares_delta_pct": _pct_delta(total_shares, previous_period, "shares"),
+        }
+
+        min_age = timedelta(hours=max(0, maturity_hours))
+        mature_rows: list[InstagramInsightSnapshot] = []
+        for r in metric_rows:
+            pub = _pub_utc(r.published_at)
+            if pub is None or (now - pub) >= min_age:
+                mature_rows.append(r)
+
+        def _summarize_group(group_rows: list[InstagramInsightSnapshot]) -> dict[str, Any]:
+            if not group_rows:
+                return {
+                    "count": 0,
+                    "total_reach": 0,
+                    "reach_share_pct": 0.0,
+                    "avg_reach": 0.0,
+                    "median_reach": 0.0,
+                    "avg_save_rate_pct": 0.0,
+                    "avg_share_rate_pct": 0.0,
+                    "avg_interaction_rate_pct": 0.0,
+                }
+            reaches = [r.reach for r in group_rows]
+            grp_reach = sum(reaches)
+            save_rates = [(r.saved / r.reach) * 100.0 for r in group_rows if r.reach > 0]
+            share_rates = [(r.shares / r.reach) * 100.0 for r in group_rows if r.reach > 0]
+            inter_rates = [
+                (r.total_interactions / r.reach) * 100.0 for r in group_rows if r.reach > 0
+            ]
+            return {
+                "count": len(group_rows),
+                "total_reach": grp_reach,
+                "reach_share_pct": round((grp_reach / total_reach) * 100.0, 1) if total_reach > 0 else 0.0,
+                "avg_reach": round(grp_reach / len(reaches), 1),
+                "median_reach": round(float(statistics.median(reaches)), 1),
+                "avg_save_rate_pct": round(sum(save_rates) / len(save_rates), 2) if save_rates else 0.0,
+                "avg_share_rate_pct": round(sum(share_rates) / len(share_rates), 2) if share_rates else 0.0,
+                "avg_interaction_rate_pct": round(sum(inter_rates) / len(inter_rates), 2) if inter_rates else 0.0,
+            }
+
+        format_buckets: dict[str, list[InstagramInsightSnapshot]] = {}
+        source_buckets: dict[str, list[InstagramInsightSnapshot]] = {}
+        domain_buckets: dict[str, list[InstagramInsightSnapshot]] = {}
+        for r in metric_rows:
+            fmt = r.normalized_format or normalize_ig_format(r.media_type, r.media_product_type)
+            src = _norm_src(r)
+            dom = _norm_topic(r)
+            format_buckets.setdefault(fmt, []).append(r)
+            source_buckets.setdefault(src, []).append(r)
+            if dom != "General":
+                domain_buckets.setdefault(dom, []).append(r)
+
+        def _sort_key(r: InstagramInsightSnapshot) -> tuple[float, int]:
+            if sort_by == "save_rate":
+                return ((r.saved / r.reach) * 100.0 if r.reach > 0 else 0.0, r.saved)
+            if sort_by == "share_rate":
+                return ((r.shares / r.reach) * 100.0 if r.reach > 0 else 0.0, r.shares)
+            if sort_by == "saved":
+                return (float(r.saved), r.reach)
+            if sort_by == "shares":
+                return (float(r.shares), r.reach)
+            if sort_by == "score":
+                return (float(r.engagement_score), r.reach)
+            return (float(r.reach), r.saved)
+
+        def _serialize_row(r: InstagramInsightSnapshot) -> dict[str, Any]:
+            fmt = r.normalized_format or normalize_ig_format(r.media_type, r.media_product_type)
+            src = _norm_src(r)
+            dom = _norm_topic(r)
+            return {
+                "ig_media_id": r.ig_media_id,
+                "generation_id": r.generation_id,
+                "normalized_format": fmt,
+                "source_origin": src,
+                "domain": dom,
+                "domain_override": r.domain_override,
+                "topic_title": r.topic_title or "Instagram Post",
+                "thumbnail_url": r.thumbnail_url,
+                "views": r.views,
+                "reach": r.reach,
+                "likes": r.likes,
+                "comments": r.comments,
+                "saved": r.saved,
+                "shares": r.shares,
+                "total_interactions": r.total_interactions,
+                "save_rate_pct": round((r.saved / r.reach) * 100.0, 2) if r.reach > 0 else 0.0,
+                "share_rate_pct": round((r.shares / r.reach) * 100.0, 2) if r.reach > 0 else 0.0,
+                "engagement_score": r.engagement_score,
+                "published_at": r.published_at.isoformat() if r.published_at else None,
+                "permalink": r.permalink,
+            }
+
+        ranked_posts = sorted(metric_rows, key=_sort_key, reverse=True)
+        recent_all = sorted(
+            filtered,
+            key=lambda r: r.published_at.timestamp() if r.published_at else 0.0,
+            reverse=True,
+        )
+
+        # Top Topics ranked by Save Rate % (with total reach/saves/shares)
+        topic_breakdown = sorted(
+            [
+                {
+                    "domain": dom,
+                    "post_count": len(g_rows),
+                    "total_reach": sum(x.reach for x in g_rows),
+                    "total_saves": sum(x.saved for x in g_rows),
+                    "total_shares": sum(x.shares for x in g_rows),
+                    "save_rate_pct": round(
+                        (sum(x.saved for x in g_rows) / sum(x.reach for x in g_rows)) * 100.0, 2
+                    )
+                    if sum(x.reach for x in g_rows) > 0
+                    else 0.0,
+                    "avg_score": round(sum(x.engagement_score for x in g_rows) / len(g_rows), 2),
+                    "avg_reach": round(sum(x.reach for x in g_rows) / len(g_rows), 1),
+                    "median_reach": round(float(statistics.median([x.reach for x in g_rows])), 1),
+                    "avg_saves": round(sum(x.saved for x in g_rows) / len(g_rows), 1),
+                }
+                for dom, g_rows in domain_buckets.items()
+                if g_rows
+            ],
+            key=lambda x: (x["save_rate_pct"], x["total_saves"]),
+            reverse=True,
+        )
+
+        # Time-bucketed Trend Series (group by week start or month depending on range)
+        trend_buckets: dict[str, dict[str, Any]] = {}
+        for r in metric_rows:
+            pub = _pub_utc(r.published_at)
+            if pub is None:
+                continue
+            if not days or days > 180:
+                bucket_dt = pub.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+                label = bucket_dt.strftime("%b %y")
+            else:
+                # Bi-weekly / weekly bucket
+                week_start = (pub - timedelta(days=pub.weekday())).replace(
+                    hour=0, minute=0, second=0, microsecond=0
+                )
+                bucket_dt = week_start
+                label = bucket_dt.strftime("%b %d")
+            key = bucket_dt.isoformat()
+            entry = trend_buckets.setdefault(
+                key, {"sort_key": bucket_dt.timestamp(), "label": label, "reach": 0, "saves": 0, "shares": 0}
+            )
+            entry["reach"] += int(r.reach or 0)
+            entry["saves"] += int(r.saved or 0)
+            entry["shares"] += int(r.shares or 0)
+
+        trend_series = [
+            {
+                "label": v["label"],
+                "reach": v["reach"],
+                "saves": v["saves"],
+                "shares": v["shares"],
+            }
+            for v in sorted(trend_buckets.values(), key=lambda x: x["sort_key"])[-12:]
+        ]
+
+        return {
+            "total_tracked": len(filtered),
+            "total_synced_metrics": len(synced_rows),
+            "mature_scored_count": len(mature_rows),
+            "maturity_hours": maturity_hours,
+            "followers_count": int(sync_state.followers_count or 0),
+            "ig_media_count": int(sync_state.ig_media_count or 0),
+            "total_reach": total_reach,
+            "total_saves": total_saves,
+            "total_shares": total_shares,
+            "period_deltas": period_deltas,
+            "available_topics": available_topics,
+            "trend_series": trend_series,
+            "insights_mode": (
+                "full_insights"
+                if synced_rows
+                else ("basic_media" if filtered else "none")
+            ),
+            "sync_state": {
+                "sync_status": sync_state.sync_status,
+                "backfill_completed": sync_state.backfill_completed,
+                "total_discovered": sync_state.total_discovered,
+                "total_synced": sync_state.total_synced,
+                "followers_count": sync_state.followers_count,
+                "ig_media_count": sync_state.ig_media_count,
+                "last_api_usage_pct": sync_state.last_api_usage_pct,
+                "last_sync_completed_at": (
+                    sync_state.last_sync_completed_at.isoformat()
+                    if sync_state.last_sync_completed_at
+                    else None
+                ),
+                "last_error": sync_state.last_error,
+            },
+            "format_comparison": {
+                fmt: _summarize_group(g_rows)
+                for fmt, g_rows in sorted(format_buckets.items())
+            },
+            "source_comparison": {
+                src: _summarize_group(g_rows)
+                for src, g_rows in sorted(source_buckets.items())
+            },
+            "domain_rankings": topic_breakdown,
+            "top_posts": [_serialize_row(r) for r in ranked_posts[:20]],
+            "recent_posts": [_serialize_row(r) for r in recent_all[:15]],
+        }

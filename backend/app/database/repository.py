@@ -4,14 +4,16 @@ import json
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy import and_, case, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.database.models import (
     GenerationImageRecord,
     GenerationRecord,
+    InstagramInsightHistory,
     InstagramInsightSnapshot,
+    InstagramInsightSyncState,
     LearningDigestRecord,
     NewsDigestRecord,
     NewsItemRecord,
@@ -787,9 +789,22 @@ class GenerationRepository:
             rec.generation_id = item.get("generation_id")
             rec.media_type = str(item.get("media_type") or "CAROUSEL_ALBUM")
             rec.media_product_type = str(item.get("media_product_type") or "FEED")
-            rec.domain = item.get("domain")
+            rec.normalized_format = str(item.get("normalized_format") or rec.normalized_format or "carousel")
+            raw_src = item.get("source_origin") or rec.source_origin or "manual"
+            rec.source_origin = "manual" if raw_src == "unknown" and not rec.generation_id else str(raw_src)
+            # Preserve user-set domain_override and already-AI-classified topics across syncs
+            if rec.domain_override:
+                rec.domain = rec.domain_override
+            elif rec.topic_classified_by == "ai" and rec.domain:
+                pass
+            else:
+                rec.domain = item.get("domain")
+                if item.get("topic_classified_by"):
+                    rec.topic_classified_by = str(item["topic_classified_by"])
             rec.topic_title = item.get("topic_title")
             rec.caption_excerpt = item.get("caption_excerpt")
+            if item.get("thumbnail_url"):
+                rec.thumbnail_url = item.get("thumbnail_url")
             rec.permalink = item.get("permalink")
             rec.published_at = item.get("published_at")
             rec.views = int(item.get("views") or 0)
@@ -801,8 +816,210 @@ class GenerationRepository:
             rec.total_interactions = int(item.get("total_interactions") or 0)
             rec.engagement_score = float(item.get("engagement_score") or 0.0)
             rec.insights_source = str(item.get("insights_source") or "basic_media")
+            if "next_refresh_at" in item:
+                rec.next_refresh_at = item.get("next_refresh_at")
+            if "last_sync_error" in item:
+                rec.last_sync_error = item.get("last_sync_error")
             rec.fetched_at = item.get("fetched_at") or now
         await self.session.commit()
+
+    async def insert_milestone_snapshots_if_missing(
+        self, milestones: list[dict[str, Any]]
+    ) -> int:
+        """Insert immutable 24h/72h/7d/30d snapshots only if that window is not yet recorded."""
+        inserted = 0
+        for item in milestones:
+            media_id = str(item.get("ig_media_id") or "").strip()
+            window = str(item.get("snapshot_window") or "").strip()
+            if not media_id or window not in ("24h", "72h", "7d", "30d"):
+                continue
+            existing = (
+                await self.session.execute(
+                    select(InstagramInsightHistory.id).where(
+                        InstagramInsightHistory.ig_media_id == media_id,
+                        InstagramInsightHistory.snapshot_window == window,
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing is not None:
+                continue
+            rec = InstagramInsightHistory(
+                id=generate_prefixed_id("mhist"),
+                ig_media_id=media_id,
+                snapshot_window=window,
+                views=int(item.get("views") or 0),
+                reach=int(item.get("reach") or 0),
+                likes=int(item.get("likes") or 0),
+                comments=int(item.get("comments") or 0),
+                saved=int(item.get("saved") or 0),
+                shares=int(item.get("shares") or 0),
+                total_interactions=int(item.get("total_interactions") or 0),
+                save_rate_pct=float(item.get("save_rate_pct") or 0.0),
+                share_rate_pct=float(item.get("share_rate_pct") or 0.0),
+                post_age_hours=float(item.get("post_age_hours") or 0.0),
+                captured_at=item.get("captured_at") or datetime.now(timezone.utc),
+            )
+            self.session.add(rec)
+            inserted += 1
+        if inserted:
+            await self.session.commit()
+        return inserted
+
+    async def get_milestone_snapshots(
+        self, *, ig_media_id: str | None = None, limit: int = 200
+    ) -> list[InstagramInsightHistory]:
+        stmt = select(InstagramInsightHistory)
+        if ig_media_id:
+            stmt = stmt.where(InstagramInsightHistory.ig_media_id == ig_media_id)
+        stmt = stmt.order_by(InstagramInsightHistory.captured_at.desc()).limit(max(1, limit))
+        return list((await self.session.execute(stmt)).scalars().all())
+
+    async def get_or_create_insight_sync_state(self) -> InstagramInsightSyncState:
+        rec = await self.session.get(InstagramInsightSyncState, "default")
+        if not rec:
+            rec = InstagramInsightSyncState(id="default", sync_status="idle")
+            self.session.add(rec)
+            await self.session.commit()
+            await self.session.refresh(rec)
+        return rec
+
+    async def update_insight_sync_state(self, **fields: Any) -> InstagramInsightSyncState:
+        rec = await self.get_or_create_insight_sync_state()
+        for key, value in fields.items():
+            if hasattr(rec, key):
+                setattr(rec, key, value)
+        await self.session.commit()
+        await self.session.refresh(rec)
+        return rec
+
+    async def update_insight_domain_override(
+        self, ig_media_id: str, domain: str
+    ) -> Optional[InstagramInsightSnapshot]:
+        rec = await self.session.get(InstagramInsightSnapshot, ig_media_id)
+        if not rec:
+            return None
+        clean = domain.strip()[:64]
+        rec.domain_override = clean or None
+        if clean:
+            rec.domain = clean
+        await self.session.commit()
+        await self.session.refresh(rec)
+        return rec
+
+    async def get_due_refresh_ig_snapshots(
+        self, *, now: datetime, limit: int = 100
+    ) -> list[InstagramInsightSnapshot]:
+        unfetched_first = case(
+            (InstagramInsightSnapshot.insights_source == "basic_media", 0),
+            else_=1,
+        )
+        stmt = (
+            select(InstagramInsightSnapshot)
+            .where(
+                or_(
+                    InstagramInsightSnapshot.insights_source == "basic_media",
+                    InstagramInsightSnapshot.next_refresh_at.is_(None),
+                    InstagramInsightSnapshot.next_refresh_at <= now,
+                )
+            )
+            .order_by(
+                unfetched_first.asc(),
+                InstagramInsightSnapshot.published_at.desc(),
+                InstagramInsightSnapshot.fetched_at.asc(),
+            )
+            .limit(max(1, limit))
+        )
+        return list((await self.session.execute(stmt)).scalars().all())
+
+    async def get_unclassified_ai_topic_snapshots(
+        self, *, limit: int = 100
+    ) -> list[InstagramInsightSnapshot]:
+        stmt = (
+            select(InstagramInsightSnapshot)
+            .where(
+                InstagramInsightSnapshot.domain_override.is_(None),
+                InstagramInsightSnapshot.topic_classified_by != "ai",
+                InstagramInsightSnapshot.topic_classified_by != "generation",
+            )
+            .order_by(InstagramInsightSnapshot.published_at.desc())
+            .limit(max(1, limit))
+        )
+        return list((await self.session.execute(stmt)).scalars().all())
+
+    async def update_ai_classified_topics(
+        self, updates: list[tuple[str, str]]
+    ) -> int:
+        count = 0
+        for media_id, topic in updates:
+            rec = await self.session.get(InstagramInsightSnapshot, media_id)
+            if not rec or rec.domain_override:
+                continue
+            rec.domain = topic.strip()[:64] or "General"
+            rec.topic_classified_by = "ai"
+            count += 1
+        if count:
+            await self.session.commit()
+        return count
+
+    async def get_published_media_metadata_map(
+        self, *, limit: int = 1000
+    ) -> dict[str, dict[str, str]]:
+        """Map ALL published ig_media_id -> local GenerationRecord domain, topic, and origin."""
+        stmt = (
+            select(
+                GenerationRecord.id,
+                GenerationRecord.ig_media_id,
+                GenerationRecord.plans_json,
+                GenerationRecord.original_input,
+                GenerationRecord.content_type,
+            )
+            .where(
+                GenerationRecord.ig_publish_status == "published",
+                GenerationRecord.ig_media_id.is_not(None),
+            )
+            .order_by(GenerationRecord.ig_published_at.desc())
+            .limit(max(1, limit))
+        )
+        rows = (await self.session.execute(stmt)).all()
+        mapping: dict[str, dict[str, str]] = {}
+        for gen_id, media_id, raw_plans, raw_input, content_type in rows:
+            mid = str(media_id or "").strip()
+            if not mid:
+                continue
+            domain = ""
+            topic_title = ""
+            hook_summary = ""
+            audience = ""
+            if raw_plans:
+                try:
+                    blob = json.loads(raw_plans)
+                    comp = blob.get("carousel_comparison") or (
+                        (blob.get("content_plan") or {}).get("carousel_comparison")
+                    )
+                    aplan = (blob.get("content_plan") or {}).get("autonomous_plan")
+                    if isinstance(comp, dict):
+                        domain = str(comp.get("domain") or "").strip()
+                        topic_title = str(comp.get("topic_title") or "").strip()
+                        hook_summary = str(comp.get("hook_summary") or "").strip()
+                        audience = str(comp.get("target_audience_segment") or "").strip()
+                    elif isinstance(aplan, dict):
+                        domain = str(aplan.get("domain") or "").strip()
+                        topic_title = str(aplan.get("title") or "").strip()
+                    elif isinstance(blob.get("content_plan"), dict):
+                        topic_title = str(blob["content_plan"].get("title") or "").strip()
+                except Exception:
+                    pass
+            if not topic_title and raw_input:
+                topic_title = str(raw_input).strip()[:200]
+            mapping[mid] = {
+                "generation_id": gen_id,
+                "domain": domain,
+                "topic_title": topic_title,
+                "hook_summary": hook_summary,
+                "target_audience_segment": audience,
+                "content_type": str(content_type or ""),
+            }
+        return mapping
 
     async def get_ig_insight_snapshots(
         self, *, limit: int = 30

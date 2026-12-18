@@ -37,16 +37,17 @@ def resolve_graph_base_url(api_version: str, access_token: str = "") -> str:
     return f"https://graph.facebook.com/{ver}"
 
 
-async def graph_get_json(
+async def graph_get_json_with_headers(
     client: httpx.AsyncClient,
     api_version: str,
     path: str,
     params: dict[str, Any],
-) -> dict[str, Any]:
-    """Execute a GET request against the resolved Meta Graph API endpoint."""
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Execute a GET request against Meta Graph API and return (payload, lowercased_headers)."""
     token = str(params.get("access_token") or "")
     url = f"{resolve_graph_base_url(api_version, token)}/{path.lstrip('/')}"
     resp = await client.get(url, params=params)
+    headers = {str(k).lower(): str(v) for k, v in resp.headers.items()}
     try:
         payload = resp.json()
     except Exception:
@@ -54,17 +55,31 @@ async def graph_get_json(
 
     if resp.status_code >= 400 or "error" in payload:
         err_info = payload.get("error") if isinstance(payload, dict) else None
+        err_code = err_info.get("code") if isinstance(err_info, dict) else None
         detail = (
             err_info.get("message")
             if isinstance(err_info, dict)
             else str(payload)
         )
+        is_rate_limit = resp.status_code == 429 or err_code in (4, 17, 32, 613)
         raise AppError(
             f"Meta Graph API error ({resp.status_code}): {detail}",
             user_message=f"Instagram API request failed: {detail}",
-            category=ErrorCategory.NETWORK_ERROR,
-            status_code=502,
+            category=ErrorCategory.RATE_LIMIT if is_rate_limit else ErrorCategory.NETWORK_ERROR,
+            status_code=429 if is_rate_limit else 502,
+            retryable=is_rate_limit,
         )
+    return payload, headers
+
+
+async def graph_get_json(
+    client: httpx.AsyncClient,
+    api_version: str,
+    path: str,
+    params: dict[str, Any],
+) -> dict[str, Any]:
+    """Execute a GET request against the resolved Meta Graph API endpoint."""
+    payload, _ = await graph_get_json_with_headers(client, api_version, path, params)
     return payload
 
 

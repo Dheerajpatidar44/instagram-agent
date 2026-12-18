@@ -1,6 +1,6 @@
 "use client";
 
-import React, { Suspense, useEffect, useState } from "react";
+import React, { Suspense, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
@@ -27,6 +27,7 @@ import {
   generateLearningCustom,
   generateLearningFromDigest,
   generateStoryFromNews,
+  getGenerationResults,
   getLatestLearningDigest,
   listGenerations,
   listNewsDigests,
@@ -98,6 +99,14 @@ function StoriesContent() {
   const [generatingLabel, setGeneratingLabel] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   async function loadNewsDigests() {
     setNewsLoading(true);
@@ -160,15 +169,55 @@ function StoriesContent() {
     }
   }
 
+  async function pollAndOpenStory(generationId: string) {
+    const maxAttempts = 60; // Poll up to ~120s (every 2s)
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (!mountedRef.current) return;
+      let terminalError: Error | null = null;
+      try {
+        const result = await getGenerationResults(generationId);
+        if (!mountedRef.current) return;
+        if (result.status === "completed") {
+          setGeneratingLabel(null);
+          router.push(`/projects/${generationId}`);
+          return;
+        }
+        if (result.status === "failed") {
+          terminalError = new Error(
+            result.errors?.[0] || "Story generation failed."
+          );
+        }
+      } catch (err) {
+        if (attempt === maxAttempts - 1) {
+          throw err;
+        }
+      }
+      if (terminalError) {
+        throw terminalError;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+    if (mountedRef.current) {
+      setGeneratingLabel(null);
+      router.push(`/projects/${generationId}`);
+    }
+  }
+
   async function handleGenerateNewsStory(digestId: string, rank: number, title: string) {
+    if (generatingLabel) return;
     setGeneratingLabel(title);
     setError(null);
     try {
       const res = await generateStoryFromNews(digestId, rank);
-      router.push(`/projects/${res.generation_id}`);
+      await pollAndOpenStory(res.generation_id);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to generate story.");
-      setGeneratingLabel(null);
+      if (mountedRef.current) {
+        setError(err instanceof Error ? err.message : "Failed to generate story.");
+      }
+    } finally {
+      if (mountedRef.current) {
+        setGeneratingLabel(null);
+      }
     }
   }
 
@@ -189,21 +238,27 @@ function StoriesContent() {
   }
 
   async function handlePickLearningTopic(rank: number, title: string) {
-    if (!learningDigest) return;
+    if (!learningDigest || generatingLabel) return;
     setGeneratingLabel(title);
     setError(null);
     try {
       const res = await generateLearningFromDigest(learningDigest.digest_id, rank);
-      router.push(`/projects/${res.generation_id}`);
+      await pollAndOpenStory(res.generation_id);
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to generate learning story."
-      );
-      setGeneratingLabel(null);
+      if (mountedRef.current) {
+        setError(
+          err instanceof Error ? err.message : "Failed to generate learning story."
+        );
+      }
+    } finally {
+      if (mountedRef.current) {
+        setGeneratingLabel(null);
+      }
     }
   }
 
   async function handleDirectLearningCreate() {
+    if (generatingLabel) return;
     if (!learningHint.trim()) {
       setError("Please enter a topic first to create a Story directly.");
       return;
@@ -212,12 +267,17 @@ function StoriesContent() {
     setError(null);
     try {
       const res = await generateLearningCustom(learningHint);
-      router.push(`/projects/${res.generation_id}`);
+      await pollAndOpenStory(res.generation_id);
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to generate learning story."
-      );
-      setGeneratingLabel(null);
+      if (mountedRef.current) {
+        setError(
+          err instanceof Error ? err.message : "Failed to generate learning story."
+        );
+      }
+    } finally {
+      if (mountedRef.current) {
+        setGeneratingLabel(null);
+      }
     }
   }
 

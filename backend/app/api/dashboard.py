@@ -26,6 +26,7 @@ from app.services.news_research_service import IST_TZ
 from app.services.poll_service import PollService
 from app.services.strategist_service import StrategistService
 from app.utils.errors import ConflictAppError, NotFoundAppError, ValidationAppError
+from app.workers.insights_sync_worker import get_insights_sync_worker
 
 router = APIRouter(
     prefix="/api/dashboard",
@@ -489,53 +490,110 @@ async def cancel_scheduled_story(
 # Insights (mirrors /insights)
 # ------------------------------------------------------------------
 
+class UpdateInsightDomainRequest(BaseModel):
+    domain: str = Field(..., min_length=2, max_length=64)
+
+
 @router.get("/insights")
 async def get_insights(
     force_sync: bool = Query(default=False),
+    media_format: Optional[str] = Query(default=None),
+    source_origin: Optional[str] = Query(default=None),
+    domain: Optional[str] = Query(default=None),
+    days: Optional[int] = Query(default=None),
+    sort_by: str = Query(default="reach"),
 ) -> dict[str, Any]:
-    """Return Instagram Carousel performance insights and domain rankings."""
-    service = InstagramInsightsService(settings=get_settings())
-    summary = await service.get_performance_summary(force_sync=force_sync)
+    """Return non-blocking PostgreSQL IOTA Growth Insights across all feed formats."""
+    settings = get_settings()
+    if force_sync:
+        get_insights_sync_worker(settings).trigger_now()
+
+    service = InstagramInsightsService(settings=settings)
+    growth = await service.get_growth_insights(
+        media_format=media_format,
+        source_origin=source_origin,
+        domain=domain,
+        days=days,
+        sort_by=sort_by,
+        maturity_hours=168,
+    )
+    sync_state = growth.get("sync_state") or {}
     return {
-        "insights_mode": summary.insights_mode,
-        "total_tracked": summary.total_tracked,
-        "mature_scored_count": summary.mature_scored_count,
-        "sync_warning": summary.sync_warning,
-        "last_synced_at": (
-            summary.last_synced_at.isoformat()
-            if getattr(summary, "last_synced_at", None)
-            else None
-        ),
-        "domain_rankings": [
-            {
-                "domain": domain,
-                "post_count": post_count,
-                "avg_score": round(float(avg_score), 2),
-                "avg_reach": 0.0,
-                "avg_saves": 0.0,
-                "avg_shares": 0.0,
-            }
-            for domain, avg_score, post_count in (summary.domain_rankings or [])
-        ],
+        "insights_mode": growth.get("insights_mode", "none"),
+        "total_tracked": growth.get("total_tracked", 0),
+        "total_synced_metrics": growth.get("total_synced_metrics", 0),
+        "mature_scored_count": growth.get("mature_scored_count", 0),
+        "maturity_hours": growth.get("maturity_hours", 168),
+        "followers_count": growth.get("followers_count", 0),
+        "ig_media_count": growth.get("ig_media_count", 0),
+        "total_reach": growth.get("total_reach", 0),
+        "total_saves": growth.get("total_saves", 0),
+        "total_shares": growth.get("total_shares", 0),
+        "period_deltas": growth.get("period_deltas", {}),
+        "available_topics": growth.get("available_topics", []),
+        "trend_series": growth.get("trend_series", []),
+        "sync_warning": sync_state.get("last_error"),
+        "last_synced_at": sync_state.get("last_sync_completed_at"),
+        "sync_state": sync_state,
+        "format_comparison": growth.get("format_comparison", {}),
+        "source_comparison": growth.get("source_comparison", {}),
+        "domain_rankings": growth.get("domain_rankings", []),
         "top_posts": [
             {
-                "media_id": p.ig_media_id,
-                "title": p.topic_title or p.ig_media_id,
-                "domain": p.domain,
-                "score": round(float(p.engagement_score), 2),
-                "reach": int(p.reach or 0),
-                "views": int(p.views or 0),
-                "saved": int(p.saved or 0),
-                "shares": int(p.shares or 0),
-                "likes": int(p.likes or 0),
-                "comments": int(p.comments or 0),
-                "permalink": p.permalink,
-                "published_at": (
-                    p.published_at.isoformat() if p.published_at else None
-                ),
+                "media_id": p["ig_media_id"],
+                "title": p["topic_title"],
+                "domain": p["domain"],
+                "domain_override": p.get("domain_override"),
+                "normalized_format": p["normalized_format"],
+                "source_origin": p["source_origin"],
+                "thumbnail_url": p.get("thumbnail_url"),
+                "score": round(float(p["engagement_score"]), 2),
+                "reach": int(p["reach"] or 0),
+                "views": int(p["views"] or 0),
+                "saved": int(p["saved"] or 0),
+                "shares": int(p["shares"] or 0),
+                "likes": int(p["likes"] or 0),
+                "comments": int(p["comments"] or 0),
+                "save_rate_pct": p["save_rate_pct"],
+                "share_rate_pct": p["share_rate_pct"],
+                "permalink": p.get("permalink"),
+                "published_at": p.get("published_at"),
             }
-            for p in (summary.top_winners or [])
+            for p in (growth.get("top_posts") or [])
         ],
+        "recent_posts": growth.get("recent_posts", []),
+    }
+
+
+@router.post("/insights/sync")
+async def trigger_insights_sync() -> dict[str, Any]:
+    """Trigger a non-blocking background Instagram Insights discovery & refresh pass."""
+    started = get_insights_sync_worker(get_settings()).trigger_now()
+    return {
+        "started": started,
+        "message": (
+            "Background Instagram insights sync started."
+            if started
+            else "Insights sync is already running."
+        ),
+    }
+
+
+@router.patch("/insights/{ig_media_id}/domain")
+async def update_insight_domain(
+    ig_media_id: str,
+    body: UpdateInsightDomainRequest,
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, Any]:
+    """Manually override/correct a post's domain classification (preserved across future syncs)."""
+    repo = GenerationRepository(session)
+    updated = await repo.update_insight_domain_override(ig_media_id, body.domain)
+    if not updated:
+        raise NotFoundAppError(f"Insight record '{ig_media_id}' not found.")
+    return {
+        "ig_media_id": updated.ig_media_id,
+        "domain": updated.domain,
+        "domain_override": updated.domain_override,
     }
 
 

@@ -2,11 +2,11 @@
 
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
-import { ArrowRight, FolderKanban, RefreshCw } from "lucide-react";
+import { ArrowRight, FolderKanban, RefreshCw, Trash2 } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
 import { useToast } from "@/components/ui/toast";
 import { resolveApiUrl } from "@/lib/api/client";
-import { listGenerations } from "@/lib/api/dashboard";
+import { deleteGeneration, listGenerations } from "@/lib/api/dashboard";
 import {
   badgeClass,
   formatRelativeTime,
@@ -36,6 +36,31 @@ export default function ProjectsPage() {
   const [filter, setFilter] = useState<"all" | "story" | "carousel">("all");
   const [items, setItems] = useState<ProjectSummary[]>([]);
   const [loading, setLoading] = useState(true);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  async function handleDelete(
+    e: React.MouseEvent,
+    generationId: string,
+    title: string
+  ) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (deletingId) return;
+    if (!confirm(`Delete "${title}" permanently?`)) return;
+    setDeletingId(generationId);
+    try {
+      await deleteGeneration(generationId);
+      setItems((prev) => prev.filter((it) => it.generation_id !== generationId));
+      showToast("Project deleted.", "success");
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Failed to delete project.",
+        "error"
+      );
+    } finally {
+      setDeletingId(null);
+    }
+  }
 
   async function load(type: "all" | "story" | "carousel") {
     setLoading(true);
@@ -190,9 +215,23 @@ export default function ProjectsPage() {
                         ? `${item.completed_images}/${totalSlides} slides`
                         : formatRelativeTime(item.created_at)}
                     </span>
-                    <span className="inline-flex items-center gap-0.5 font-medium text-indigo-600">
-                      Open <ArrowRight className="h-3 w-3" />
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={(e) =>
+                          handleDelete(e, item.generation_id, displayTitle)
+                        }
+                        disabled={deletingId === item.generation_id}
+                        title="Delete project"
+                        aria-label="Delete project"
+                        className="rounded-md p-1 text-slate-400 transition hover:bg-red-50 hover:text-red-600 disabled:opacity-50"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                      <span className="inline-flex items-center gap-0.5 font-medium text-indigo-600">
+                        Open <ArrowRight className="h-3 w-3" />
+                      </span>
+                    </div>
                   </div>
                 </div>
               </Link>

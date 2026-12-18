@@ -257,21 +257,27 @@ export default function CarouselsPage() {
   }
 
   async function handleRender() {
-    if (!activeDraft) return;
+    if (!activeDraft || rendering) return;
     setRendering(true);
     try {
+      const generationId =
+        activeDraft.kind === "comparison"
+          ? activeDraft.data.generation_id
+          : activeDraft.generation_id;
       if (activeDraft.kind === "comparison") {
-        await renderCarouselSlides(activeDraft.data.generation_id);
-        router.push(`/projects/${activeDraft.data.generation_id}`);
+        await renderCarouselSlides(generationId);
       } else {
-        await renderAutonomousPost(activeDraft.generation_id);
-        router.push(`/projects/${activeDraft.generation_id}`);
+        await renderAutonomousPost(generationId);
       }
+      setRendering(false);
+      showToast("Visuals ready! Opening preview...", "success");
+      router.push(`/projects/${generationId}`);
     } catch (err) {
       showToast(
         err instanceof Error ? err.message : "Failed to generate visuals.",
         "error"
       );
+    } finally {
       setRendering(false);
     }
   }
@@ -334,6 +340,17 @@ export default function CarouselsPage() {
                   <p className="mt-1.5 text-[11px] font-medium text-indigo-800">
                     Why it works: {idea.why_it_will_perform}
                   </p>
+                  {idea.forecast && (
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[10px]">
+                      <span className="rounded-full bg-emerald-50 px-2 py-0.5 font-semibold text-emerald-700">
+                        Save {idea.forecast.save_potential}/10 · Share{" "}
+                        {idea.forecast.share_potential}/10
+                      </span>
+                      <span className="rounded-full bg-slate-200/70 px-2 py-0.5 font-medium text-slate-700">
+                        {idea.forecast.audience_segment.replace(/_/g, " ")}
+                      </span>
+                    </div>
+                  )}
 
                   {idea.hook_options?.length > 0 && (
                     <div className="mt-3 space-y-1.5">
@@ -539,6 +556,17 @@ export default function CarouselsPage() {
                     activeDraft.has_reference_image && (
                       <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">
                         Reference Attached
+                      </span>
+                    )}
+                  {activeDraft.kind === "autonomous" &&
+                    activeDraft.plan.forecast && (
+                      <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-semibold text-slate-700">
+                        Reach {activeDraft.plan.forecast.reach_potential}/10 · Save{" "}
+                        {activeDraft.plan.forecast.save_potential}/10 (
+                        {activeDraft.plan.forecast.calibration_status === "calibrated"
+                          ? "Calibrated"
+                          : "Baseline"}
+                        )
                       </span>
                     )}
                 </div>

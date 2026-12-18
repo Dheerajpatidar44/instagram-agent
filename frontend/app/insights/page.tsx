@@ -1,11 +1,65 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
-import { BarChart3, ExternalLink, RefreshCw, Trophy } from "lucide-react";
+import React, { useCallback, useEffect, useState } from "react";
+import {
+  BarChart3,
+  Bookmark,
+  ExternalLink,
+  Eye,
+  RefreshCw,
+  RotateCcw,
+  Share2,
+  Users,
+} from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
 import { useToast } from "@/components/ui/toast";
-import { getInsights } from "@/lib/api/dashboard";
+import { getInsights, triggerInsightsSync } from "@/lib/api/dashboard";
 import type { InsightsResponse } from "@/types/dashboard";
+
+type ViewTab = "overview" | "topics" | "formats" | "source";
+type TrendMetric = "reach" | "saves" | "shares";
+type TableSort = "reach" | "saved" | "shares";
+
+const FORMAT_LABELS: Record<string, string> = {
+  reel: "Reels",
+  carousel: "Carousels",
+  image: "Single Images",
+  video: "Videos",
+};
+
+const FORMAT_BADGE_LABELS: Record<string, string> = {
+  reel: "Reel",
+  carousel: "Carousel",
+  image: "Single Image",
+  video: "Video",
+};
+
+const FORMAT_COLORS: Record<string, string> = {
+  reel: "#6366f1",
+  carousel: "#0ea5e9",
+  image: "#f59e0b",
+  video: "#94a3b8",
+};
+
+function formatCompact(num: number): string {
+  if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(2)}M`;
+  if (num >= 1_000) return `${(num / 1_000).toFixed(1)}K`;
+  return num.toLocaleString();
+}
+
+function DeltaPill({ value }: { value?: number | null }) {
+  if (value === null || value === undefined) return null;
+  const positive = value >= 0;
+  return (
+    <span
+      className={`text-xs font-semibold ${
+        positive ? "text-emerald-600" : "text-rose-600"
+      }`}
+    >
+      {positive ? `+${value}% ↑` : `${value}% ↓`}
+    </span>
+  );
+}
 
 export default function InsightsPage() {
   const { showToast } = useToast();
@@ -13,13 +67,28 @@ export default function InsightsPage() {
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
 
-  async function load(forceSync = false) {
-    if (forceSync) setSyncing(true);
-    else setLoading(true);
+  // Filters
+  const [daysFilter, setDaysFilter] = useState<number>(90);
+  const [mediaFormat, setMediaFormat] = useState("all");
+  const [sourceOrigin, setSourceOrigin] = useState("all");
+  const [topicFilter, setTopicFilter] = useState("all");
+  const [tableSort, setTableSort] = useState<TableSort>("reach");
+
+  // Tabs & Chart toggles
+  const [activeTab, setActiveTab] = useState<ViewTab>("overview");
+  const [trendMetric, setTrendMetric] = useState<TrendMetric>("reach");
+
+  const load = useCallback(async () => {
+    setLoading(true);
     try {
-      const res = await getInsights(forceSync);
+      const res = await getInsights({
+        media_format: mediaFormat,
+        source_origin: sourceOrigin,
+        domain: topicFilter,
+        days: daysFilter > 0 ? daysFilter : undefined,
+        sort_by: tableSort,
+      });
       setData(res);
-      if (forceSync) showToast("Instagram insights synced.", "success");
     } catch (err) {
       showToast(
         err instanceof Error ? err.message : "Failed to load insights.",
@@ -27,39 +96,181 @@ export default function InsightsPage() {
       );
     } finally {
       setLoading(false);
+    }
+  }, [mediaFormat, sourceOrigin, topicFilter, daysFilter, tableSort, showToast]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  async function handleBackgroundSync() {
+    setSyncing(true);
+    try {
+      const res = await triggerInsightsSync();
+      showToast(res.message, "success");
+      await load();
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Failed to start background sync.",
+        "error"
+      );
+    } finally {
       setSyncing(false);
     }
   }
 
-  useEffect(() => {
-    load(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  function handleResetFilters() {
+    setDaysFilter(90);
+    setMediaFormat("all");
+    setSourceOrigin("all");
+    setTopicFilter("all");
+    setTableSort("reach");
+  }
 
-  const topDomain = data?.domain_rankings?.[0] ?? null;
-  const maxDomainScore = Math.max(
-    1,
-    ...(data?.domain_rankings?.map((d) => d.avg_score) || [1])
+  const syncState = data?.sync_state;
+  const totalFeedPosts =
+    syncState?.ig_media_count ||
+    data?.ig_media_count ||
+    syncState?.total_discovered ||
+    data?.total_tracked ||
+    0;
+  const followersCount =
+    data?.followers_count || syncState?.followers_count || 0;
+  const totalReach = data?.total_reach ?? 0;
+  const totalSaves = data?.total_saves ?? 0;
+  const totalShares = data?.total_shares ?? 0;
+
+  // Format Donut geometry
+  const formatEntries = Object.entries(data?.format_comparison || {}).filter(
+    ([, s]) => (s.reach_share_pct ?? 0) > 0 || s.count > 0
   );
+  const donutSegments = (() => {
+    const r = 46;
+    const c = 2 * Math.PI * r;
+    let offset = 0;
+    return formatEntries.map(([fmt, stats]) => {
+      const pct = Math.max(0, stats.reach_share_pct ?? 0);
+      const len = (pct / 100) * c;
+      const seg = {
+        fmt,
+        pct,
+        color: FORMAT_COLORS[fmt] || "#94a3b8",
+        dashArray: `${len} ${c - len}`,
+        dashOffset: -offset,
+      };
+      offset += len;
+      return seg;
+    });
+  })();
+
+  // Top 5 Topics by Save Rate
+  const topTopics = (data?.domain_rankings || []).slice(0, 5);
+  const maxTopicSaveRate = Math.max(
+    1,
+    ...topTopics.map((t) => t.save_rate_pct ?? 0)
+  );
+
+  // Trend SVG line chart points
+  const trendSeries = data?.trend_series || [];
+  const trendValues = trendSeries.map((pt) => pt[trendMetric]);
+  const maxTrendVal = Math.max(1, ...trendValues);
 
   return (
     <AppShell
-      title="Insights"
-      subtitle="Instagram Carousel performance & winning topic tracks"
+      title="Insights – Growth Insights"
+      subtitle={`Instagram Feed Performance (${totalFeedPosts} posts)`}
       actions={
-        <button
-          type="button"
-          onClick={() => load(true)}
-          disabled={syncing || loading}
-          className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-indigo-700 disabled:opacity-60"
-        >
-          <RefreshCw className={`h-4 w-4 ${syncing ? "animate-spin" : ""}`} />
-          {syncing ? "Syncing..." : "Sync Insights"}
-        </button>
+        <div className="flex flex-wrap items-center gap-2.5">
+          {syncState && (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700">
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  syncState.sync_status === "syncing"
+                    ? "animate-pulse bg-amber-500"
+                    : syncState.sync_status === "failed" ||
+                        syncState.sync_status === "rate_limited"
+                      ? "bg-amber-500"
+                      : "bg-emerald-500"
+                }`}
+              />
+              {syncState.sync_status === "syncing"
+                ? `Syncing (${syncState.total_synced ?? 0}/${syncState.total_discovered})`
+                : syncState.last_sync_completed_at
+                  ? `Last Sync: ${new Date(syncState.last_sync_completed_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
+                  : "Ready to Sync"}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={handleBackgroundSync}
+            disabled={syncing || loading}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-indigo-700 disabled:opacity-60"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`} />
+            {syncing ? "Syncing..." : "Sync Insights"}
+          </button>
+        </div>
       }
     >
+      {/* Clean Filter Bar */}
+      <div className="mb-5 flex flex-wrap items-center gap-2.5 rounded-2xl border border-slate-200 bg-white p-3">
+        <select
+          value={daysFilter}
+          onChange={(e) => setDaysFilter(Number(e.target.value))}
+          className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-800 outline-none focus:border-indigo-500"
+        >
+          <option value={30}>Last 30 Days</option>
+          <option value={90}>Last 90 Days</option>
+          <option value={180}>Last 180 Days</option>
+          <option value={0}>All Time</option>
+        </select>
+
+        <select
+          value={mediaFormat}
+          onChange={(e) => setMediaFormat(e.target.value)}
+          className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-800 outline-none focus:border-indigo-500"
+        >
+          <option value="all">All Formats</option>
+          <option value="reel">Reels</option>
+          <option value="carousel">Carousels</option>
+          <option value="image">Single Images</option>
+        </select>
+
+        <select
+          value={sourceOrigin}
+          onChange={(e) => setSourceOrigin(e.target.value)}
+          className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-800 outline-none focus:border-indigo-500"
+        >
+          <option value="all">All (Manual + AI)</option>
+          <option value="ai_agent">AI Agent</option>
+          <option value="manual">Manual</option>
+        </select>
+
+        <select
+          value={topicFilter}
+          onChange={(e) => setTopicFilter(e.target.value)}
+          className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-800 outline-none focus:border-indigo-500"
+        >
+          <option value="all">All Topics</option>
+          {(data?.available_topics || []).map((t) => (
+            <option key={t} value={t}>
+              {t}
+            </option>
+          ))}
+        </select>
+
+        <button
+          type="button"
+          onClick={handleResetFilters}
+          className="ml-auto inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50"
+        >
+          <RotateCcw className="h-3.5 w-3.5" />
+          Reset
+        </button>
+      </div>
+
       {data?.sync_warning && (
-        <div className="mb-5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800">
+        <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-800">
           {data.sync_warning}
         </div>
       )}
@@ -69,138 +280,506 @@ export default function InsightsPage() {
           {[1, 2, 3, 4].map((n) => (
             <div
               key={n}
-              className="h-28 animate-pulse rounded-2xl border border-slate-200 bg-white"
+              className="h-24 animate-pulse rounded-2xl border border-slate-200 bg-white"
             />
           ))}
         </div>
       ) : !data || data.total_tracked === 0 ? (
         <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-12 text-center">
           <BarChart3 className="mx-auto mb-2 h-7 w-7 text-slate-400" />
-          <p className="text-sm font-medium text-slate-700">
+          <p className="text-sm font-semibold text-slate-800">
             No performance data yet
           </p>
           <p className="mt-1 text-xs text-slate-500">
-            Publish a Carousel to Instagram and click &quot;Sync Insights&quot; to see rankings here.
+            Click &quot;Sync Insights&quot; above to pull your Instagram feed metrics.
           </p>
         </div>
       ) : (
-        <div className="space-y-6">
-          {/* KPI + Winning Domain Cards */}
+        <div className="space-y-5">
+          {/* 4 Clean KPI Cards */}
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            <div className="rounded-2xl border border-indigo-200 bg-gradient-to-br from-indigo-600 to-slate-900 p-5 text-white">
-              <div className="flex items-center justify-between">
-                <p className="text-xs font-medium text-indigo-100">
-                  Top Winning Track
-                </p>
-                <Trophy className="h-4 w-4 text-amber-300" />
+            <div className="flex items-center gap-3.5 rounded-2xl bg-gradient-to-br from-indigo-600 to-violet-600 p-5 text-white shadow-xs">
+              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-white/15">
+                <Users className="h-5 w-5" />
               </div>
-              <p className="mt-2 truncate text-base font-semibold">
-                {topDomain?.domain || "—"}
-              </p>
-              <p className="mt-0.5 text-xs text-indigo-100">
-                {topDomain
-                  ? `Score ${topDomain.avg_score} · ${topDomain.post_count} posts`
-                  : "Needs more posts"}
-              </p>
+              <div>
+                <p className="text-2xl font-bold leading-tight">
+                  {followersCount > 0 ? formatCompact(followersCount) : "—"}
+                </p>
+                <p className="text-xs font-medium text-indigo-100">Followers</p>
+              </div>
             </div>
 
-            <div className="rounded-2xl border border-slate-200 bg-white p-5">
-              <p className="text-xs font-medium text-slate-500">Tracking Mode</p>
-              <p className="mt-2 text-base font-semibold text-slate-900">
-                {data.insights_mode === "full_insights"
-                  ? "Full Insights"
-                  : "Basic Engagement"}
-              </p>
-              <p className="mt-0.5 text-xs text-slate-400">
-                {data.insights_mode === "full_insights"
-                  ? "Reach, saves & shares"
-                  : "Likes & comments"}
-              </p>
+            <div className="flex items-center justify-between rounded-2xl border border-slate-200 bg-white p-5">
+              <div className="flex items-center gap-3.5">
+                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600">
+                  <Eye className="h-5 w-5" />
+                </div>
+                <div>
+                  <p className="text-2xl font-bold text-slate-950 leading-tight">
+                    {formatCompact(totalReach)}
+                  </p>
+                  <p className="text-xs font-medium text-slate-500">Reach</p>
+                </div>
+              </div>
+              <DeltaPill value={data.period_deltas?.reach_delta_pct} />
             </div>
 
-            <div className="rounded-2xl border border-slate-200 bg-white p-5">
-              <p className="text-xs font-medium text-slate-500">
-                Tracked Carousels
-              </p>
-              <p className="mt-2 text-2xl font-bold text-slate-900">
-                {data.total_tracked}
-              </p>
+            <div className="flex items-center justify-between rounded-2xl border border-slate-200 bg-white p-5">
+              <div className="flex items-center gap-3.5">
+                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-violet-50 text-violet-600">
+                  <Bookmark className="h-5 w-5" />
+                </div>
+                <div>
+                  <p className="text-2xl font-bold text-slate-950 leading-tight">
+                    {formatCompact(totalSaves)}
+                  </p>
+                  <p className="text-xs font-medium text-slate-500">Saves</p>
+                </div>
+              </div>
+              <DeltaPill value={data.period_deltas?.saves_delta_pct} />
             </div>
 
-            <div className="rounded-2xl border border-slate-200 bg-white p-5">
-              <p className="text-xs font-medium text-slate-500">
-                Mature Scored (48h+)
-              </p>
-              <p className="mt-2 text-2xl font-bold text-slate-900">
-                {data.mature_scored_count}
-              </p>
+            <div className="flex items-center justify-between rounded-2xl border border-slate-200 bg-white p-5">
+              <div className="flex items-center gap-3.5">
+                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-sky-50 text-sky-600">
+                  <Share2 className="h-5 w-5" />
+                </div>
+                <div>
+                  <p className="text-2xl font-bold text-slate-950 leading-tight">
+                    {formatCompact(totalShares)}
+                  </p>
+                  <p className="text-xs font-medium text-slate-500">Shares</p>
+                </div>
+              </div>
+              <DeltaPill value={data.period_deltas?.shares_delta_pct} />
             </div>
           </div>
 
-          {/* Domain Ranking Progress Bars */}
-          {data.domain_rankings.length > 0 && (
-            <div className="rounded-2xl border border-slate-200 bg-white p-5">
-              <h2 className="mb-4 text-sm font-semibold text-slate-900">
-                Domain Performance Rankings
-              </h2>
-              <div className="space-y-4">
-                {data.domain_rankings.map((d) => {
-                  const pct = Math.max(
-                    6,
-                    Math.round((d.avg_score / maxDomainScore) * 100)
-                  );
-                  return (
-                    <div key={d.domain}>
-                      <div className="mb-1.5 flex items-center justify-between gap-2 text-sm">
-                        <span className="font-medium text-slate-900">
-                          {d.domain}
-                        </span>
-                        <span className="text-xs text-slate-500">
-                          {d.post_count} posts ·{" "}
-                          <strong className="text-slate-900">
-                            Score {d.avg_score}
-                          </strong>
-                        </span>
-                      </div>
-                      <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-100">
-                        <div
-                          className="h-full rounded-full bg-indigo-600 transition-all"
-                          style={{ width: `${pct}%` }}
+          {/* 4 View Tabs */}
+          <div className="flex flex-wrap items-center gap-2">
+            {(
+              [
+                { id: "overview", label: "Overview" },
+                { id: "topics", label: "Topics" },
+                { id: "formats", label: "Formats" },
+                { id: "source", label: "Manual vs AI" },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                className={`rounded-xl px-4 py-2 text-xs font-semibold transition ${
+                  activeTab === tab.id
+                    ? "bg-indigo-600 text-white shadow-xs"
+                    : "border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+
+          {/* TAB 1: Overview (Donut + Top Topics + Performance Trend) */}
+          {activeTab === "overview" && (
+            <div className="grid gap-4 lg:grid-cols-3">
+              {/* Format Performance Donut */}
+              <div className="rounded-2xl border border-slate-200 bg-white p-5">
+                <h2 className="mb-4 text-sm font-bold text-slate-900">
+                  Format Performance
+                </h2>
+                <div className="flex items-center gap-5">
+                  <div className="relative h-32 w-32 shrink-0">
+                    <svg viewBox="0 0 120 120" className="h-full w-full -rotate-90">
+                      <circle
+                        cx="60"
+                        cy="60"
+                        r="46"
+                        fill="none"
+                        stroke="#f1f5f9"
+                        strokeWidth="16"
+                      />
+                      {donutSegments.map((seg) => (
+                        <circle
+                          key={seg.fmt}
+                          cx="60"
+                          cy="60"
+                          r="46"
+                          fill="none"
+                          stroke={seg.color}
+                          strokeWidth="16"
+                          strokeDasharray={seg.dashArray}
+                          strokeDashoffset={seg.dashOffset}
                         />
-                      </div>
+                      ))}
+                    </svg>
+                    <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
+                      <span className="text-sm font-bold text-slate-950">
+                        {formatCompact(totalReach)}
+                      </span>
+                      <span className="text-[10px] text-slate-500">
+                        Total Reach
+                      </span>
                     </div>
-                  );
-                })}
+                  </div>
+                  <div className="flex-1 space-y-2.5 text-xs">
+                    {formatEntries.map(([fmt, stats]) => (
+                      <div
+                        key={fmt}
+                        className="flex items-center justify-between gap-2"
+                      >
+                        <div className="flex items-center gap-2">
+                          <span
+                            className="h-2.5 w-2.5 rounded-full"
+                            style={{
+                              backgroundColor: FORMAT_COLORS[fmt] || "#94a3b8",
+                            }}
+                          />
+                          <span className="font-medium text-slate-800">
+                            {FORMAT_LABELS[fmt] || fmt}
+                          </span>
+                        </div>
+                        <span className="font-semibold text-slate-900">
+                          {Math.round(stats.reach_share_pct ?? 0)}%
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* Top Topics (by Save Rate) */}
+              <div className="rounded-2xl border border-slate-200 bg-white p-5">
+                <h2 className="mb-4 text-sm font-bold text-slate-900">
+                  Top Topics{" "}
+                  <span className="font-normal text-slate-500">
+                    (by Save Rate)
+                  </span>
+                </h2>
+                {topTopics.length === 0 ? (
+                  <p className="text-xs text-slate-500">
+                    Sync posts to classify topics automatically.
+                  </p>
+                ) : (
+                  <div className="space-y-3">
+                    {topTopics.map((t) => {
+                      const rate = t.save_rate_pct ?? 0;
+                      const widthPct = Math.max(
+                        10,
+                        Math.round((rate / maxTopicSaveRate) * 100)
+                      );
+                      return (
+                        <div key={t.domain} className="flex items-center gap-3">
+                          <span className="w-32 truncate text-xs font-medium text-slate-800">
+                            {t.domain}
+                          </span>
+                          <div className="h-2.5 flex-1 overflow-hidden rounded-full bg-slate-100">
+                            <div
+                              className="h-full rounded-full bg-gradient-to-r from-indigo-600 to-violet-500"
+                              style={{ width: `${widthPct}%` }}
+                            />
+                          </div>
+                          <span className="w-11 text-right text-xs font-bold text-slate-900">
+                            {rate}%
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Performance Trend */}
+              <div className="rounded-2xl border border-slate-200 bg-white p-5">
+                <div className="mb-3 flex items-center justify-between gap-2">
+                  <h2 className="text-sm font-bold text-slate-900">
+                    Performance Trend
+                  </h2>
+                  <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-0.5 text-[11px]">
+                    {(["reach", "saves", "shares"] as const).map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => setTrendMetric(m)}
+                        className={`rounded-md px-2 py-0.5 font-semibold capitalize transition ${
+                          trendMetric === m
+                            ? "bg-indigo-600 text-white"
+                            : "text-slate-600 hover:text-slate-900"
+                        }`}
+                      >
+                        {m}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                {trendSeries.length < 2 ? (
+                  <p className="py-10 text-center text-xs text-slate-500">
+                    Trend chart appears once multiple date buckets are synced.
+                  </p>
+                ) : (
+                  <div>
+                    <svg viewBox="0 0 280 110" className="h-28 w-full">
+                      <defs>
+                        <linearGradient id="trendGrad" x1="0" y1="0" x2="0" y2="1">
+                          <stop offset="0%" stopColor="#6366f1" stopOpacity="0.28" />
+                          <stop offset="100%" stopColor="#6366f1" stopOpacity="0.02" />
+                        </linearGradient>
+                      </defs>
+                      {(() => {
+                        const pts = trendSeries.map((pt, i) => {
+                          const x =
+                            10 +
+                            (i / Math.max(1, trendSeries.length - 1)) * 260;
+                          const y =
+                            95 - (pt[trendMetric] / maxTrendVal) * 80;
+                          return { x, y };
+                        });
+                        const lineD = pts
+                          .map((p, idx) => `${idx === 0 ? "M" : "L"}${p.x},${p.y}`)
+                          .join(" ");
+                        const areaD = `${lineD} L${pts[pts.length - 1].x},95 L${pts[0].x},95 Z`;
+                        return (
+                          <>
+                            <path d={areaD} fill="url(#trendGrad)" />
+                            <path
+                              d={lineD}
+                              fill="none"
+                              stroke="#6366f1"
+                              strokeWidth="2.5"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            />
+                            {pts.map((p, idx) => (
+                              <circle
+                                key={idx}
+                                cx={p.x}
+                                cy={p.y}
+                                r="3"
+                                fill="#ffffff"
+                                stroke="#6366f1"
+                                strokeWidth="2"
+                              />
+                            ))}
+                          </>
+                        );
+                      })()}
+                    </svg>
+                    <div className="mt-1 flex justify-between text-[10px] text-slate-400">
+                      <span>{trendSeries[0]?.label}</span>
+                      <span>
+                        {trendSeries[Math.floor(trendSeries.length / 2)]?.label}
+                      </span>
+                      <span>{trendSeries[trendSeries.length - 1]?.label}</span>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           )}
 
-          {/* Top Performing Carousels Table */}
+          {/* TAB 2: Topics Breakdown */}
+          {activeTab === "topics" && (
+            <div className="rounded-2xl border border-slate-200 bg-white p-5">
+              <h2 className="mb-4 text-sm font-bold text-slate-900">
+                All AI-Detected Topics
+              </h2>
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                {(data.domain_rankings || []).map((t) => (
+                  <div
+                    key={t.domain}
+                    className="rounded-xl border border-slate-200 bg-slate-50/60 p-4"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold text-slate-900">
+                        {t.domain}
+                      </span>
+                      <span className="text-[11px] font-medium text-slate-500">
+                        {t.post_count} posts
+                      </span>
+                    </div>
+                    <div className="mt-2.5 grid grid-cols-3 gap-2 text-xs">
+                      <div>
+                        <span className="block text-[10px] text-slate-400">
+                          Reach
+                        </span>
+                        <strong className="text-slate-900">
+                          {formatCompact(t.total_reach ?? 0)}
+                        </strong>
+                      </div>
+                      <div>
+                        <span className="block text-[10px] text-slate-400">
+                          Saves
+                        </span>
+                        <strong className="text-emerald-700">
+                          {formatCompact(t.total_saves ?? 0)}
+                        </strong>
+                      </div>
+                      <div>
+                        <span className="block text-[10px] text-slate-400">
+                          Save Rate
+                        </span>
+                        <strong className="text-indigo-700">
+                          {t.save_rate_pct ?? 0}%
+                        </strong>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* TAB 3: Formats Breakdown */}
+          {activeTab === "formats" && (
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              {Object.entries(data.format_comparison || {}).map(([fmt, stats]) => (
+                <div
+                  key={fmt}
+                  className="rounded-2xl border border-slate-200 bg-white p-5"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-sm font-bold text-slate-950">
+                      {FORMAT_LABELS[fmt] || fmt}
+                    </span>
+                    <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-semibold text-slate-700">
+                      {stats.count} posts
+                    </span>
+                  </div>
+                  <div className="mt-3 space-y-1.5 text-xs text-slate-700">
+                    <div className="flex justify-between">
+                      <span>Total Reach</span>
+                      <strong className="text-slate-950">
+                        {formatCompact(stats.total_reach ?? 0)}
+                      </strong>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>Avg Reach / Post</span>
+                      <span>{formatCompact(Math.round(stats.avg_reach))}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>Save Rate</span>
+                      <strong className="text-emerald-700">
+                        {stats.avg_save_rate_pct}%
+                      </strong>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>Share Rate</span>
+                      <strong className="text-indigo-700">
+                        {stats.avg_share_rate_pct}%
+                      </strong>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* TAB 4: Manual vs AI */}
+          {activeTab === "source" && (
+            <div className="grid gap-4 sm:grid-cols-2">
+              {Object.entries(data.source_comparison || {}).map(([src, stats]) => (
+                <div
+                  key={src}
+                  className="rounded-2xl border border-slate-200 bg-white p-5"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-sm font-bold text-slate-950">
+                      {src === "ai_agent" ? "AI Agent" : "Manual Posts"}
+                    </span>
+                    <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-700">
+                      {stats.count} posts
+                    </span>
+                  </div>
+                  <div className="mt-3 grid grid-cols-3 gap-3 text-xs">
+                    <div>
+                      <span className="block text-slate-400">Avg Reach</span>
+                      <strong className="text-sm text-slate-950">
+                        {formatCompact(Math.round(stats.avg_reach))}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="block text-slate-400">Save Rate</span>
+                      <strong className="text-sm text-emerald-700">
+                        {stats.avg_save_rate_pct}%
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="block text-slate-400">Share Rate</span>
+                      <strong className="text-sm text-indigo-700">
+                        {stats.avg_share_rate_pct}%
+                      </strong>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Bottom Table: Top Performing Posts (Clean Topic Text, NO Dropdown) */}
           {data.top_posts.length > 0 && (
             <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white">
-              <div className="border-b border-slate-200 px-5 py-3.5">
-                <h2 className="text-sm font-semibold text-slate-900">
-                  Top Performing Carousels
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-3.5">
+                <h2 className="text-sm font-bold text-slate-900">
+                  Top Performing Posts{" "}
+                  <span className="font-normal text-slate-500">
+                    ({daysFilter > 0 ? `Last ${daysFilter} Days` : "All Time"})
+                  </span>
                 </h2>
+                <div className="flex items-center gap-1 rounded-xl bg-slate-100 p-1 text-xs">
+                  {(
+                    [
+                      { id: "reach", label: "Reach" },
+                      { id: "saved", label: "Saves" },
+                      { id: "shares", label: "Shares" },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setTableSort(opt.id)}
+                      className={`rounded-lg px-3 py-1 font-semibold transition ${
+                        tableSort === opt.id
+                          ? "bg-indigo-600 text-white"
+                          : "text-slate-600 hover:text-slate-900"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
               </div>
+
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-sm">
                   <thead className="bg-slate-50 text-xs text-slate-500">
                     <tr>
                       <th className="px-5 py-3 font-medium">Post</th>
-                      <th className="px-4 py-3 font-medium">Domain</th>
-                      <th className="px-4 py-3 font-medium">Reach</th>
-                      <th className="px-4 py-3 font-medium">Saves</th>
-                      <th className="px-4 py-3 font-medium">Shares</th>
-                      <th className="px-4 py-3 font-medium">Likes</th>
-                      <th className="px-4 py-3 font-medium">Score</th>
+                      <th className="px-4 py-3 font-medium">Format</th>
+                      <th className="px-4 py-3 font-medium">Source</th>
+                      <th className="px-4 py-3 font-medium">Topic</th>
+                      <th className="px-4 py-3 font-medium text-right">Reach</th>
+                      <th className="px-4 py-3 font-medium text-right">Saves</th>
+                      <th className="px-4 py-3 font-medium text-right">Shares</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {data.top_posts.map((post) => (
                       <tr key={post.media_id} className="hover:bg-slate-50">
                         <td className="px-5 py-3">
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-3">
+                            {post.thumbnail_url ? (
+                              /* eslint-disable-next-line @next/next/no-img-element */
+                              <img
+                                src={post.thumbnail_url}
+                                alt=""
+                                className="h-9 w-9 shrink-0 rounded-lg border border-slate-200 object-cover"
+                              />
+                            ) : (
+                              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-[10px] font-bold text-slate-500">
+                                IG
+                              </div>
+                            )}
                             <span className="max-w-xs truncate font-medium text-slate-900">
                               {post.title || post.media_id}
                             </span>
@@ -216,23 +795,37 @@ export default function InsightsPage() {
                             )}
                           </div>
                         </td>
-                        <td className="px-4 py-3 text-slate-600">
-                          {post.domain || "—"}
-                        </td>
-                        <td className="px-4 py-3 font-medium text-slate-800">
-                          {post.reach}
-                        </td>
-                        <td className="px-4 py-3 font-medium text-emerald-700">
-                          {post.saved}
-                        </td>
-                        <td className="px-4 py-3 font-medium text-indigo-700">
-                          {post.shares}
-                        </td>
-                        <td className="px-4 py-3 text-slate-600">{post.likes}</td>
-                        <td className="px-4 py-3">
-                          <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-semibold text-slate-800">
-                            {post.score}
+                        <td className="px-4 py-3 text-xs">
+                          <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 font-semibold text-indigo-700">
+                            {FORMAT_BADGE_LABELS[post.normalized_format || ""] ||
+                              post.normalized_format ||
+                              "Post"}
                           </span>
+                        </td>
+                        <td className="px-4 py-3 text-xs">
+                          <span
+                            className={`rounded-full px-2.5 py-0.5 font-semibold ${
+                              post.source_origin === "ai_agent"
+                                ? "bg-emerald-50 text-emerald-700"
+                                : "bg-sky-50 text-sky-700"
+                            }`}
+                          >
+                            {post.source_origin === "ai_agent"
+                              ? "AI Agent"
+                              : "Manual"}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3 text-xs font-medium text-slate-700">
+                          {post.domain || "General"}
+                        </td>
+                        <td className="px-4 py-3 text-right font-semibold text-slate-900">
+                          {post.reach.toLocaleString()}
+                        </td>
+                        <td className="px-4 py-3 text-right font-semibold text-emerald-600">
+                          {post.saved.toLocaleString()}
+                        </td>
+                        <td className="px-4 py-3 text-right font-semibold text-indigo-600">
+                          {post.shares.toLocaleString()}
                         </td>
                       </tr>
                     ))}

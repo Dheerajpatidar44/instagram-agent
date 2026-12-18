@@ -136,21 +136,85 @@ export interface ScheduledItem {
 export interface InsightsResponse {
   insights_mode: string;
   total_tracked: number;
+  total_synced_metrics?: number;
   mature_scored_count: number;
+  followers_count?: number;
+  ig_media_count?: number;
+  total_reach?: number;
+  total_saves?: number;
+  total_shares?: number;
+  period_deltas?: {
+    reach_delta_pct?: number | null;
+    saves_delta_pct?: number | null;
+    shares_delta_pct?: number | null;
+  };
+  available_topics?: string[];
+  trend_series?: Array<{
+    label: string;
+    reach: number;
+    saves: number;
+    shares: number;
+  }>;
   sync_warning?: string | null;
   last_synced_at?: string | null;
   domain_rankings: Array<{
     domain: string;
     post_count: number;
+    total_reach?: number;
+    total_saves?: number;
+    total_shares?: number;
+    save_rate_pct?: number;
     avg_score: number;
     avg_reach: number;
+    median_reach?: number;
     avg_saves: number;
-    avg_shares: number;
+    avg_shares?: number;
   }>;
+  sync_state?: {
+    sync_status: string;
+    backfill_completed: boolean;
+    total_discovered: number;
+    total_synced?: number;
+    followers_count?: number;
+    ig_media_count?: number;
+    last_api_usage_pct: number;
+    last_sync_completed_at?: string | null;
+    last_error?: string | null;
+  };
+  format_comparison?: Record<
+    string,
+    {
+      count: number;
+      total_reach?: number;
+      reach_share_pct?: number;
+      avg_reach: number;
+      median_reach: number;
+      avg_save_rate_pct: number;
+      avg_share_rate_pct: number;
+      avg_interaction_rate_pct: number;
+    }
+  >;
+  source_comparison?: Record<
+    string,
+    {
+      count: number;
+      total_reach?: number;
+      reach_share_pct?: number;
+      avg_reach: number;
+      median_reach: number;
+      avg_save_rate_pct: number;
+      avg_share_rate_pct: number;
+      avg_interaction_rate_pct: number;
+    }
+  >;
   top_posts: Array<{
     media_id: string;
     title: string;
     domain: string;
+    domain_override?: string | null;
+    normalized_format?: string;
+    source_origin?: string;
+    thumbnail_url?: string | null;
     score: number;
     reach: number;
     views: number;
@@ -158,6 +222,8 @@ export interface InsightsResponse {
     shares: number;
     likes: number;
     comments: number;
+    save_rate_pct?: number;
+    share_rate_pct?: number;
     permalink?: string | null;
     published_at?: string | null;
   }>;
@@ -187,6 +253,18 @@ export interface PollBatchSummary {
 export type PreferredMedium = "auto" | "single_post" | "carousel";
 export type ReferenceMode = "auto" | "person" | "template";
 
+export interface AlgorithmForecast {
+  calibration_status: "calibrated" | "insufficient_history";
+  mature_posts_used: number;
+  audience_segment: string;
+  city_tier: string;
+  reach_potential: number;
+  save_potential: number;
+  share_potential: number;
+  follow_potential: number;
+  optimization_tip: string;
+}
+
 export interface CreativeConceptProposal {
   rank: number;
   domain: string;
@@ -196,6 +274,7 @@ export interface CreativeConceptProposal {
   creative_angle: string;
   why_it_will_perform: string;
   hook_options: string[];
+  forecast?: AlgorithmForecast | null;
 }
 
 export interface AutonomousSlidePlan {
@@ -215,6 +294,7 @@ export interface AutonomousPostPlan {
   instagram_caption: string;
   hashtags?: string[];
   self_critique_note: string;
+  forecast?: AlgorithmForecast | null;
 }
 
 export interface ProjectSummary {

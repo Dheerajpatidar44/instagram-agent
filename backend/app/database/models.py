@@ -2,7 +2,7 @@
 
 from datetime import datetime, timezone
 
-from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -190,9 +190,14 @@ class InstagramInsightSnapshot(Base):
     generation_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     media_type: Mapped[str] = mapped_column(String(32), default="CAROUSEL_ALBUM", nullable=False)
     media_product_type: Mapped[str] = mapped_column(String(32), default="FEED", nullable=False)
+    normalized_format: Mapped[str] = mapped_column(String(24), default="carousel", nullable=False, index=True)
+    source_origin: Mapped[str] = mapped_column(String(24), default="unknown", nullable=False, index=True)
     domain: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    domain_override: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    topic_classified_by: Mapped[str] = mapped_column(String(24), default="keyword", nullable=False)
     topic_title: Mapped[str | None] = mapped_column(String(255), nullable=True)
     caption_excerpt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    thumbnail_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     permalink: Mapped[str | None] = mapped_column(Text, nullable=True)
     published_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
@@ -208,9 +213,70 @@ class InstagramInsightSnapshot(Base):
     insights_source: Mapped[str] = mapped_column(
         String(32), default="basic_media", nullable=False
     )
+    next_refresh_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    last_sync_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     fetched_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, nullable=False
     )
+
+
+class InstagramInsightHistory(Base):
+    """Immutable milestone snapshots (24h, 72h, 7d, 30d) for historical post performance."""
+
+    __tablename__ = "ig_post_metric_snapshots"
+    __table_args__ = (
+        UniqueConstraint("ig_media_id", "snapshot_window", name="uq_ig_metric_snapshot_window"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    ig_media_id: Mapped[str] = mapped_column(
+        String(128),
+        ForeignKey("ig_post_metrics.ig_media_id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    snapshot_window: Mapped[str] = mapped_column(String(16), nullable=False)
+    views: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    reach: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    likes: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    comments: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    saved: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    shares: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_interactions: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    save_rate_pct: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    share_rate_pct: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    post_age_hours: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    captured_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+
+
+class InstagramInsightSyncState(Base):
+    """Tracks paginated Instagram media discovery & adaptive background sync state."""
+
+    __tablename__ = "ig_insight_sync_state"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default="default")
+    sync_status: Mapped[str] = mapped_column(String(24), default="idle", nullable=False)
+    backfill_completed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    discovery_cursor: Mapped[str | None] = mapped_column(Text, nullable=True)
+    rate_limit_reset_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_api_usage_pct: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    total_discovered: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    total_synced: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    followers_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    ig_media_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_sync_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_sync_completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class LearningDigestRecord(Base):

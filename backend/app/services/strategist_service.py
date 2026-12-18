@@ -34,6 +34,7 @@ from app.schemas.strategist import (
     ReferenceMode,
     ResolvedReferenceRole,
 )
+from app.services.algorithm_forecast_service import AlgorithmForecastService
 from app.services.gemini_service import GeminiService
 from app.services.idea_review_service import IdeaReviewService
 from app.services.image_generation_service import (
@@ -87,6 +88,9 @@ class StrategistService:
         self.storage = storage or StorageService(self.settings)
         self.insights_service = insights_service or InstagramInsightsService(
             self.settings
+        )
+        self.forecast_service = AlgorithmForecastService(
+            settings=self.settings, insights_service=self.insights_service
         )
         self.image_gen = image_gen_service or ImageGenerationService(
             settings=self.settings, storage=self.storage
@@ -454,7 +458,21 @@ class StrategistService:
             temperature=0.75,
             thinking_budget=0,
         )
-        return out.ideas[:count]
+        ideas = out.ideas[:count]
+        enriched: list[CreativeConceptProposal] = []
+        for idea in ideas:
+            try:
+                fc = await self.forecast_service.forecast_concept(
+                    domain=idea.domain,
+                    topic_title=idea.topic_title,
+                    medium=idea.recommended_medium,
+                    slide_count=idea.suggested_slides,
+                    copy_text=idea.creative_angle,
+                )
+                enriched.append(idea.model_copy(update={"forecast": fc}))
+            except Exception:
+                enriched.append(idea)
+        return enriched
 
     # ------------------------------------------------------------------
     # Stage 2: Create & Design Free-Form Autonomous Draft
@@ -630,6 +648,21 @@ class StrategistService:
                 "slides": normalized_slides,
             }
         )
+
+        # Attach optional, loosely coupled algorithm forecast
+        try:
+            fc = await self.forecast_service.forecast_concept(
+                domain=plan.domain,
+                topic_title=plan.title,
+                medium=plan.medium,
+                slide_count=len(normalized_slides),
+                copy_text=" ".join(
+                    t for s in normalized_slides for t in s.on_image_copy
+                ),
+            )
+            plan = plan.model_copy(update={"forecast": fc})
+        except Exception as exc:
+            logger.debug("Optional algorithm forecast skipped: %s", exc)
 
         gen_id = generate_prefixed_id("acre")
         formatted_caption = self._format_caption(plan.instagram_caption, plan.hashtags)

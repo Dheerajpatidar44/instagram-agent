@@ -161,6 +161,46 @@ async def init_db() -> None:
                 text("ALTER TABLE news_items ADD COLUMN image_url TEXT")
             )
 
+        ts_type = (
+            "TIMESTAMP WITH TIME ZONE"
+            if conn.dialect.name == "postgresql"
+            else "TIMESTAMP"
+        )
+        ig_cols = await conn.run_sync(
+            lambda sync_conn: {
+                col["name"] for col in inspect(sync_conn).get_columns("ig_post_metrics")
+            }
+        )
+        ig_migrations = {
+            "normalized_format": "VARCHAR(24) NOT NULL DEFAULT 'carousel'",
+            "source_origin": "VARCHAR(24) NOT NULL DEFAULT 'unknown'",
+            "domain_override": "VARCHAR(64)",
+            "topic_classified_by": "VARCHAR(24) NOT NULL DEFAULT 'keyword'",
+            "thumbnail_url": "TEXT",
+            "next_refresh_at": ts_type,
+            "last_sync_error": "TEXT",
+        }
+        for col_name, col_ddl in ig_migrations.items():
+            if ig_cols and col_name not in ig_cols:
+                await conn.execute(
+                    text(f"ALTER TABLE ig_post_metrics ADD COLUMN {col_name} {col_ddl}")
+                )
+
+        sync_cols = await conn.run_sync(
+            lambda sync_conn: {
+                col["name"] for col in inspect(sync_conn).get_columns("ig_insight_sync_state")
+            }
+        )
+        sync_migrations = {
+            "followers_count": "INTEGER NOT NULL DEFAULT 0",
+            "ig_media_count": "INTEGER NOT NULL DEFAULT 0",
+        }
+        for col_name, col_ddl in sync_migrations.items():
+            if sync_cols and col_name not in sync_cols:
+                await conn.execute(
+                    text(f"ALTER TABLE ig_insight_sync_state ADD COLUMN {col_name} {col_ddl}")
+                )
+
 
 async def get_db_session() -> AsyncGenerator[AsyncSession, None]:
     """FastAPI dependency yielding an async database session."""

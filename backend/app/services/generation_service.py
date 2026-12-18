@@ -453,7 +453,7 @@ class GenerationService:
         record = await self.repo.get_generation(generation_id)
         if not record:
             raise NotFoundAppError(f"Generation '{generation_id}' was not found.")
-        if record.status in ("queued", "processing") or self.job_manager.is_running(generation_id):
+        if self.job_manager.is_running(generation_id):
             raise ConflictAppError("Cannot delete a project while generation is still active.")
 
         await self.storage.delete_generation_assets(generation_id)
