@@ -12,6 +12,7 @@ import {
   Lightbulb,
   LogOut,
   MessageSquare,
+  Send,
   Sparkles,
   X,
 } from "lucide-react";
@@ -25,6 +26,7 @@ export const NAV_ITEMS = [
   { href: "/scheduled", label: "Scheduled", icon: CalendarClock },
   { href: "/projects", label: "Library", icon: FolderKanban },
   { href: "/insights", label: "Insights", icon: BarChart3 },
+  { href: "/dm-automation", label: "DM Automation", icon: Send },
   { href: "/comments", label: "Comments", icon: MessageSquare },
 ];
 

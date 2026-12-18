@@ -1,5 +1,7 @@
 import { apiRequest, resolveApiUrl } from "./client";
 import type {
+  AutoDmActivityResponse,
+  AutoDmSettings,
   AutonomousPostPlan,
   CarouselDraftResponse,
   CreativeConceptProposal,
@@ -15,6 +17,7 @@ import type {
   ProjectSummary,
   ReferenceMode,
   ScheduledItem,
+  UpdateAutoDmSettingsPayload,
 } from "@/types/dashboard";
 
 export function getDashboardStatus() {
@@ -435,4 +438,30 @@ export function repurposeGeneration(generationId: string, instruction?: string) 
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ instruction: instruction?.trim() || null }),
   });
+}
+
+// Instagram Auto DM & Reminder Automation
+export function getAutoDmSettings() {
+  return apiRequest<AutoDmSettings>("/api/dashboard/dm-automation/settings");
+}
+
+export function updateAutoDmSettings(payload: UpdateAutoDmSettingsPayload) {
+  return apiRequest<AutoDmSettings>("/api/dashboard/dm-automation/settings", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export function getAutoDmActivity(limit = 20, offset = 0, status?: string) {
+  const params = new URLSearchParams({
+    limit: String(limit),
+    offset: String(offset),
+  });
+  if (status && status !== "all") {
+    params.set("status", status);
+  }
+  return apiRequest<AutoDmActivityResponse>(
+    `/api/dashboard/dm-automation/activity?${params.toString()}`
+  );
 }

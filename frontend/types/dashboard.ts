@@ -335,3 +335,58 @@ export interface GenerationResults {
   ig_caption?: string | null;
   ig_publish_status?: string | null;
 }
+
+export interface AutoDmButton {
+  title: string;
+  url: string;
+}
+
+export interface AutoDmSettings {
+  instagram_account_id: string;
+  is_enabled: boolean;
+  welcome_message: string;
+  welcome_buttons: AutoDmButton[];
+  reminder_enabled: boolean;
+  reminder_delay_minutes: number;
+  reminder_message: string;
+  reminder_buttons: AutoDmButton[];
+  instagram_configured: boolean;
+  webhook_configured: boolean;
+  updated_at: string;
+}
+
+export interface UpdateAutoDmSettingsPayload {
+  is_enabled: boolean;
+  welcome_message: string;
+  welcome_buttons: AutoDmButton[];
+  reminder_enabled: boolean;
+  reminder_delay_minutes: number;
+  reminder_message: string;
+  reminder_buttons: AutoDmButton[];
+}
+
+export interface AutoDmActivityItem {
+  id: string;
+  instagram_scoped_user_id: string;
+  sender_name?: string | null;
+  event_type: string;
+  message_type?: string | null;
+  message_id?: string | null;
+  status: string;
+  error_message?: string | null;
+  sent_at?: string | null;
+  created_at: string;
+}
+
+export interface AutoDmSummaryCounts {
+  total_users: number;
+  welcomes_sent: number;
+  reminders_pending: number;
+  reminders_sent: number;
+}
+
+export interface AutoDmActivityResponse {
+  summary: AutoDmSummaryCounts;
+  total_items: number;
+  items: AutoDmActivityItem[];
+}
