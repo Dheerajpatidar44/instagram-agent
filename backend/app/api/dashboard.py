@@ -516,6 +516,8 @@ async def get_insights(
     domain: Optional[str] = Query(default=None),
     days: Optional[int] = Query(default=None),
     sort_by: str = Query(default="reach"),
+    posts_limit: int = Query(default=20, ge=1, le=100),
+    posts_offset: int = Query(default=0, ge=0),
 ) -> dict[str, Any]:
     """Return non-blocking PostgreSQL IOTA Growth Insights across all feed formats."""
     settings = get_settings()
@@ -530,6 +532,8 @@ async def get_insights(
         days=days,
         sort_by=sort_by,
         maturity_hours=168,
+        posts_limit=posts_limit,
+        posts_offset=posts_offset,
     )
     sync_state = growth.get("sync_state") or {}
     return {
@@ -552,6 +556,7 @@ async def get_insights(
         "format_comparison": growth.get("format_comparison", {}),
         "source_comparison": growth.get("source_comparison", {}),
         "domain_rankings": growth.get("domain_rankings", []),
+        "top_posts_total": growth.get("top_posts_total", 0),
         "top_posts": [
             {
                 "media_id": p["ig_media_id"],

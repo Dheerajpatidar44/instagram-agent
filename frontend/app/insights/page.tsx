@@ -4,6 +4,8 @@ import React, { useCallback, useEffect, useState } from "react";
 import {
   BarChart3,
   Bookmark,
+  ChevronLeft,
+  ChevronRight,
   ExternalLink,
   Eye,
   RefreshCw,
@@ -73,10 +75,17 @@ export default function InsightsPage() {
   const [sourceOrigin, setSourceOrigin] = useState("all");
   const [topicFilter, setTopicFilter] = useState("all");
   const [tableSort, setTableSort] = useState<TableSort>("reach");
+  const [postsOffset, setPostsOffset] = useState(0);
+  const POSTS_PAGE_SIZE = 20;
 
   // Tabs & Chart toggles
   const [activeTab, setActiveTab] = useState<ViewTab>("overview");
   const [trendMetric, setTrendMetric] = useState<TrendMetric>("reach");
+  const [hoveredTrendIdx, setHoveredTrendIdx] = useState<number | null>(null);
+
+  useEffect(() => {
+    setPostsOffset(0);
+  }, [mediaFormat, sourceOrigin, topicFilter, daysFilter, tableSort]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -87,6 +96,8 @@ export default function InsightsPage() {
         domain: topicFilter,
         days: daysFilter > 0 ? daysFilter : undefined,
         sort_by: tableSort,
+        posts_limit: POSTS_PAGE_SIZE,
+        posts_offset: postsOffset,
       });
       setData(res);
     } catch (err) {
@@ -97,7 +108,15 @@ export default function InsightsPage() {
     } finally {
       setLoading(false);
     }
-  }, [mediaFormat, sourceOrigin, topicFilter, daysFilter, tableSort, showToast]);
+  }, [
+    mediaFormat,
+    sourceOrigin,
+    topicFilter,
+    daysFilter,
+    tableSort,
+    postsOffset,
+    showToast,
+  ]);
 
   useEffect(() => {
     load();
@@ -518,61 +537,186 @@ export default function InsightsPage() {
                     Trend chart appears once multiple date buckets are synced.
                   </p>
                 ) : (
-                  <div>
-                    <svg viewBox="0 0 280 110" className="h-28 w-full">
-                      <defs>
-                        <linearGradient id="trendGrad" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="0%" stopColor="#6366f1" stopOpacity="0.28" />
-                          <stop offset="100%" stopColor="#6366f1" stopOpacity="0.02" />
-                        </linearGradient>
-                      </defs>
-                      {(() => {
-                        const pts = trendSeries.map((pt, i) => {
-                          const x =
-                            10 +
-                            (i / Math.max(1, trendSeries.length - 1)) * 260;
-                          const y =
-                            95 - (pt[trendMetric] / maxTrendVal) * 80;
-                          return { x, y };
-                        });
-                        const lineD = pts
-                          .map((p, idx) => `${idx === 0 ? "M" : "L"}${p.x},${p.y}`)
-                          .join(" ");
-                        const areaD = `${lineD} L${pts[pts.length - 1].x},95 L${pts[0].x},95 Z`;
-                        return (
-                          <>
+                  (() => {
+                    const peakVal = Math.max(...trendValues);
+                    const avgVal = Math.round(
+                      trendValues.reduce((a, b) => a + b, 0) /
+                        Math.max(1, trendValues.length)
+                    );
+                    const latestVal = trendValues[trendValues.length - 1] ?? 0;
+
+                    const padLeft = 38;
+                    const padRight = 10;
+                    const padTop = 10;
+                    const padBottom = 14;
+                    const chartW = 300 - padLeft - padRight;
+                    const chartH = 120 - padTop - padBottom;
+
+                    const pts = trendSeries.map((pt, i) => {
+                      const x =
+                        padLeft +
+                        (i / Math.max(1, trendSeries.length - 1)) * chartW;
+                      const y =
+                        padTop + chartH - (pt[trendMetric] / maxTrendVal) * chartH;
+                      return { x, y, pt };
+                    });
+
+                    // Smooth cubic curve path
+                    let lineD = `M${pts[0].x},${pts[0].y}`;
+                    for (let i = 1; i < pts.length; i++) {
+                      const prev = pts[i - 1];
+                      const curr = pts[i];
+                      const cx = (prev.x + curr.x) / 2;
+                      lineD += ` C${cx},${prev.y} ${cx},${curr.y} ${curr.x},${curr.y}`;
+                    }
+                    const baseY = padTop + chartH;
+                    const areaD = `${lineD} L${pts[pts.length - 1].x},${baseY} L${pts[0].x},${baseY} Z`;
+
+                    const activeIdx =
+                      hoveredTrendIdx !== null && hoveredTrendIdx < pts.length
+                        ? hoveredTrendIdx
+                        : null;
+                    const activePt = activeIdx !== null ? pts[activeIdx] : null;
+
+                    return (
+                      <div className="space-y-2">
+                        {/* Quick Peak / Avg / Latest Strip */}
+                        <div className="flex flex-wrap items-center gap-3 rounded-xl bg-slate-50 px-3 py-1.5 text-[11px]">
+                          <span className="text-slate-500">
+                            Peak:{" "}
+                            <strong className="text-slate-900">
+                              {formatCompact(peakVal)}
+                            </strong>
+                          </span>
+                          <span className="text-slate-300">•</span>
+                          <span className="text-slate-500">
+                            Avg:{" "}
+                            <strong className="text-slate-900">
+                              {formatCompact(avgVal)}
+                            </strong>
+                          </span>
+                          <span className="text-slate-300">•</span>
+                          <span className="text-slate-500">
+                            Latest:{" "}
+                            <strong className="text-indigo-700">
+                              {formatCompact(latestVal)}
+                            </strong>
+                          </span>
+                        </div>
+
+                        <div className="relative">
+                          {activePt && (
+                            <div className="pointer-events-none absolute top-0 right-1 z-10 rounded-lg border border-slate-200 bg-slate-900 px-2.5 py-1.5 text-[10px] text-white shadow-md">
+                              <p className="font-semibold text-indigo-300">
+                                {activePt.pt.label}
+                              </p>
+                              <p>
+                                Reach: {formatCompact(activePt.pt.reach)} · Saves:{" "}
+                                {formatCompact(activePt.pt.saves)} · Shares:{" "}
+                                {formatCompact(activePt.pt.shares)}
+                              </p>
+                            </div>
+                          )}
+
+                          <svg
+                            viewBox="0 0 300 120"
+                            className="h-32 w-full select-none"
+                            onMouseLeave={() => setHoveredTrendIdx(null)}
+                          >
+                            <defs>
+                              <linearGradient id="trendGrad" x1="0" y1="0" x2="0" y2="1">
+                                <stop offset="0%" stopColor="#6366f1" stopOpacity="0.28" />
+                                <stop offset="100%" stopColor="#6366f1" stopOpacity="0.02" />
+                              </linearGradient>
+                            </defs>
+
+                            {/* Y-Axis Gridlines + Labels */}
+                            {[1, 0.5, 0].map((ratio) => {
+                              const gy = padTop + chartH * (1 - ratio);
+                              const gVal = Math.round(maxTrendVal * ratio);
+                              return (
+                                <g key={ratio}>
+                                  <line
+                                    x1={padLeft}
+                                    y1={gy}
+                                    x2={padLeft + chartW}
+                                    y2={gy}
+                                    stroke="#e2e8f0"
+                                    strokeDasharray={ratio === 0 ? undefined : "3 3"}
+                                    strokeWidth="1"
+                                  />
+                                  <text
+                                    x={padLeft - 5}
+                                    y={gy + 3}
+                                    textAnchor="end"
+                                    fontSize="8.5"
+                                    fill="#64748b"
+                                  >
+                                    {formatCompact(gVal)}
+                                  </text>
+                                </g>
+                              );
+                            })}
+
                             <path d={areaD} fill="url(#trendGrad)" />
                             <path
                               d={lineD}
                               fill="none"
                               stroke="#6366f1"
-                              strokeWidth="2.5"
+                              strokeWidth="2.4"
                               strokeLinecap="round"
-                              strokeLinejoin="round"
                             />
-                            {pts.map((p, idx) => (
-                              <circle
-                                key={idx}
-                                cx={p.x}
-                                cy={p.y}
-                                r="3"
-                                fill="#ffffff"
+
+                            {activePt && (
+                              <line
+                                x1={activePt.x}
+                                y1={padTop}
+                                x2={activePt.x}
+                                y2={baseY}
                                 stroke="#6366f1"
-                                strokeWidth="2"
+                                strokeDasharray="3 3"
+                                strokeWidth="1"
                               />
-                            ))}
-                          </>
-                        );
-                      })()}
-                    </svg>
-                    <div className="mt-1 flex justify-between text-[10px] text-slate-400">
-                      <span>{trendSeries[0]?.label}</span>
-                      <span>
-                        {trendSeries[Math.floor(trendSeries.length / 2)]?.label}
-                      </span>
-                      <span>{trendSeries[trendSeries.length - 1]?.label}</span>
-                    </div>
-                  </div>
+                            )}
+
+                            {pts.map((p, idx) => {
+                              const isActive = activeIdx === idx;
+                              return (
+                                <g
+                                  key={idx}
+                                  className="cursor-pointer"
+                                  onMouseEnter={() => setHoveredTrendIdx(idx)}
+                                >
+                                  <circle
+                                    cx={p.x}
+                                    cy={p.y}
+                                    r={isActive ? 4.5 : 2.8}
+                                    fill={isActive ? "#6366f1" : "#ffffff"}
+                                    stroke="#6366f1"
+                                    strokeWidth="2"
+                                  />
+                                  <circle
+                                    cx={p.x}
+                                    cy={p.y}
+                                    r="11"
+                                    fill="transparent"
+                                  />
+                                </g>
+                              );
+                            })}
+                          </svg>
+                        </div>
+
+                        <div className="flex justify-between pl-9 text-[10px] text-slate-500">
+                          <span>{trendSeries[0]?.label}</span>
+                          <span>
+                            {trendSeries[Math.floor(trendSeries.length / 2)]?.label}
+                          </span>
+                          <span>{trendSeries[trendSeries.length - 1]?.label}</span>
+                        </div>
+                      </div>
+                    );
+                  })()
                 )}
               </div>
             </div>
@@ -832,6 +976,46 @@ export default function InsightsPage() {
                   </tbody>
                 </table>
               </div>
+              {(() => {
+                const totalPosts = data.top_posts_total ?? data.top_posts.length;
+                const currentPage = Math.floor(postsOffset / POSTS_PAGE_SIZE) + 1;
+                const totalPages = Math.max(1, Math.ceil(totalPosts / POSTS_PAGE_SIZE));
+                const startIdx = totalPosts === 0 ? 0 : postsOffset + 1;
+                const endIdx = Math.min(totalPosts, postsOffset + data.top_posts.length);
+                return (
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 bg-slate-50/70 px-5 py-3 text-xs text-slate-600">
+                    <span>
+                      Showing <strong>{startIdx}–{endIdx}</strong> of{" "}
+                      <strong>{totalPosts}</strong> posts · Page {currentPage} of{" "}
+                      {totalPages}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={postsOffset === 0 || loading}
+                        onClick={() =>
+                          setPostsOffset((prev) => Math.max(0, prev - POSTS_PAGE_SIZE))
+                        }
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-semibold text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        <ChevronLeft className="h-3.5 w-3.5" />
+                        Prev
+                      </button>
+                      <button
+                        type="button"
+                        disabled={postsOffset + POSTS_PAGE_SIZE >= totalPosts || loading}
+                        onClick={() =>
+                          setPostsOffset((prev) => prev + POSTS_PAGE_SIZE)
+                        }
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-semibold text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        Next
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           )}
         </div>

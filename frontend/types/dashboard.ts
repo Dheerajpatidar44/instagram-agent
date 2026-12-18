@@ -207,6 +207,7 @@ export interface InsightsResponse {
       avg_interaction_rate_pct: number;
     }
   >;
+  top_posts_total?: number;
   top_posts: Array<{
     media_id: string;
     title: string;

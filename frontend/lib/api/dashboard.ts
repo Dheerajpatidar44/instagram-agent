@@ -213,6 +213,8 @@ export function getInsights(
         domain?: string;
         days?: number;
         sort_by?: string;
+        posts_limit?: number;
+        posts_offset?: number;
       } = false
 ) {
   const opts = typeof params === "boolean" ? { forceSync: params } : params;
@@ -232,6 +234,12 @@ export function getInsights(
   }
   if (opts.sort_by) {
     qs.set("sort_by", opts.sort_by);
+  }
+  if (opts.posts_limit) {
+    qs.set("posts_limit", String(opts.posts_limit));
+  }
+  if (typeof opts.posts_offset === "number") {
+    qs.set("posts_offset", String(opts.posts_offset));
   }
   return apiRequest<InsightsResponse>(`/api/dashboard/insights?${qs.toString()}`);
 }

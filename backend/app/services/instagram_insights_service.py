@@ -1038,6 +1038,8 @@ Return structured JSON matching _TopicTagBatch with exact `ig_media_id` and `top
         days: int | None = None,
         sort_by: str = "reach",
         maturity_hours: int = 168,
+        posts_limit: int = 20,
+        posts_offset: int = 0,
     ) -> dict[str, Any]:
         """Instant PostgreSQL read powering the Growth Insights UI across all feed formats."""
         factory = get_session_factory()
@@ -1317,6 +1319,10 @@ Return structured JSON matching _TopicTagBatch with exact `ig_media_id` and `top
                 for src, g_rows in sorted(source_buckets.items())
             },
             "domain_rankings": topic_breakdown,
-            "top_posts": [_serialize_row(r) for r in ranked_posts[:20]],
+            "top_posts_total": len(ranked_posts),
+            "top_posts": [
+                _serialize_row(r)
+                for r in ranked_posts[posts_offset : posts_offset + posts_limit]
+            ],
             "recent_posts": [_serialize_row(r) for r in recent_all[:15]],
         }
