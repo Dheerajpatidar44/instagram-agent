@@ -390,3 +390,97 @@ export interface AutoDmActivityResponse {
   total_items: number;
   items: AutoDmActivityItem[];
 }
+
+export type CommentTriggerMode = "any_comment" | "keywords";
+export type CommentMatchType = "contains" | "exact";
+
+export interface CommentDmRuleConfig {
+  id?: string | null;
+  instagram_account_id: string;
+  media_id: string;
+  media_caption_preview?: string | null;
+  media_thumbnail_url?: string | null;
+  media_permalink?: string | null;
+  media_published_at?: string | null;
+  is_enabled: boolean;
+  trigger_mode: CommentTriggerMode;
+  match_type: CommentMatchType;
+  keywords: string[];
+  include_replies: boolean;
+  dm_message: string;
+  resources: AutoDmButton[];
+  public_reply_enabled: boolean;
+  public_reply_messages: string[];
+  dms_sent_count: number;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface UpsertCommentDmRulePayload {
+  is_enabled: boolean;
+  trigger_mode: CommentTriggerMode;
+  match_type: CommentMatchType;
+  keywords: string[];
+  include_replies: boolean;
+  dm_message: string;
+  resources: AutoDmButton[];
+  public_reply_enabled: boolean;
+  public_reply_messages: string[];
+  media_caption_preview?: string | null;
+  media_thumbnail_url?: string | null;
+  media_permalink?: string | null;
+  media_published_at?: string | null;
+}
+
+export interface InstagramPostItem {
+  media_id: string;
+  caption: string;
+  media_type: string;
+  media_product_type?: string | null;
+  thumbnail_url?: string | null;
+  permalink?: string | null;
+  published_at?: string | null;
+  comments_count?: number | null;
+  likes_count?: number | null;
+  rule?: CommentDmRuleConfig | null;
+}
+
+export interface InstagramPostsPageResponse {
+  items: InstagramPostItem[];
+  rules: CommentDmRuleConfig[];
+  next_cursor?: string | null;
+}
+
+export interface CommentDmDeliveryItem {
+  id: string;
+  media_id: string;
+  media_caption_preview?: string | null;
+  comment_id: string;
+  commenter_igsid: string;
+  commenter_username?: string | null;
+  comment_text?: string | null;
+  matched_keyword?: string | null;
+  resources_sent: AutoDmButton[];
+  status: string;
+  meta_message_id?: string | null;
+  public_reply_status: string;
+  public_reply_id?: string | null;
+  public_reply_error?: string | null;
+  error_code?: string | null;
+  error_message?: string | null;
+  received_at: string;
+  sent_at?: string | null;
+}
+
+export interface CommentDmSummaryCounts {
+  active_rules: number;
+  total_deliveries: number;
+  dms_sent: number;
+  failed_or_uncertain: number;
+}
+
+export interface CommentDmActivityResponse {
+  summary: CommentDmSummaryCounts;
+  total_items: number;
+  items: CommentDmDeliveryItem[];
+}

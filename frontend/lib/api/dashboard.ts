@@ -4,11 +4,14 @@ import type {
   AutoDmSettings,
   AutonomousPostPlan,
   CarouselDraftResponse,
+  CommentDmActivityResponse,
+  CommentDmRuleConfig,
   CreativeConceptProposal,
   DashboardStatus,
   GenerationResults,
   IdeaReviewResponse,
   InsightsResponse,
+  InstagramPostsPageResponse,
   LearningDigestResponse,
   NewsDigestSummary,
   PollBatchSummary,
@@ -18,6 +21,7 @@ import type {
   ReferenceMode,
   ScheduledItem,
   UpdateAutoDmSettingsPayload,
+  UpsertCommentDmRulePayload,
 } from "@/types/dashboard";
 
 export function getDashboardStatus() {
@@ -463,5 +467,52 @@ export function getAutoDmActivity(limit = 20, offset = 0, status?: string) {
   }
   return apiRequest<AutoDmActivityResponse>(
     `/api/dashboard/dm-automation/activity?${params.toString()}`
+  );
+}
+
+// Instagram Per-Post Comment-to-DM Automation
+export function listCommentDmPosts(after?: string | null, limit = 12) {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (after) params.set("after", after);
+  return apiRequest<InstagramPostsPageResponse>(
+    `/api/dashboard/comment-dm/posts?${params.toString()}`
+  );
+}
+
+export function upsertCommentDmRule(
+  mediaId: string,
+  payload: UpsertCommentDmRulePayload
+) {
+  return apiRequest<CommentDmRuleConfig>(
+    `/api/dashboard/comment-dm/rules/${encodeURIComponent(mediaId)}`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function toggleCommentDmRule(mediaId: string, isEnabled: boolean) {
+  return apiRequest<CommentDmRuleConfig>(
+    `/api/dashboard/comment-dm/rules/${encodeURIComponent(mediaId)}/toggle`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ is_enabled: isEnabled }),
+    }
+  );
+}
+
+export function getCommentDmActivity(limit = 20, offset = 0, status?: string) {
+  const params = new URLSearchParams({
+    limit: String(limit),
+    offset: String(offset),
+  });
+  if (status && status !== "all") {
+    params.set("status", status);
+  }
+  return apiRequest<CommentDmActivityResponse>(
+    `/api/dashboard/comment-dm/activity?${params.toString()}`
   );
 }

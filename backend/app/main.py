@@ -18,6 +18,7 @@ from app.schemas.generation import HealthResponse
 from app.services.telegram_bot_service import get_telegram_bot_service
 from app.utils.errors import AppError
 from app.utils.logging import get_logger, setup_logging
+from app.workers.comment_dm_worker import get_comment_dm_worker
 from app.workers.daily_news_scheduler import get_daily_news_scheduler
 from app.workers.dm_reminder_worker import get_dm_reminder_worker
 from app.workers.insights_sync_worker import get_insights_sync_worker
@@ -39,12 +40,14 @@ async def lifespan(_app: FastAPI):
     publish_worker = get_scheduled_publish_worker(settings)
     insights_worker = get_insights_sync_worker(settings)
     dm_reminder_worker = get_dm_reminder_worker(settings)
+    comment_dm_worker = get_comment_dm_worker(settings)
     telegram_bot.start_polling()
     scheduler.start()
     learning_scheduler.start()
     publish_worker.start()
     insights_worker.start()
     dm_reminder_worker.start()
+    comment_dm_worker.start()
     logger.info(
         "Instagram AI Image Generation Agent started (dev_mock_mode=%s, auth_mode=%s, cloudinary=%s, telegram=%s, instagram=%s, scheduler=%s, text_model=%s, image_model=%s)",
         settings.dev_mock_mode,
@@ -57,6 +60,7 @@ async def lifespan(_app: FastAPI):
         settings.image_model,
     )
     yield
+    await comment_dm_worker.shutdown()
     await dm_reminder_worker.shutdown()
     await insights_worker.shutdown()
     await publish_worker.shutdown()

@@ -247,6 +247,12 @@ class Settings(BaseSettings):
     dm_reminder_poll_interval_seconds: int = Field(
         default=30, ge=5, le=300, alias="DM_REMINDER_POLL_INTERVAL_SECONDS"
     )
+    comment_dm_worker_enabled: bool = Field(
+        default=True, alias="COMMENT_DM_WORKER_ENABLED"
+    )
+    comment_dm_poll_interval_seconds: int = Field(
+        default=10, ge=3, le=300, alias="COMMENT_DM_POLL_INTERVAL_SECONDS"
+    )
 
     # Admin Dashboard Login-Only Auth Settings (optional; Telegram bot unaffected)
     admin_username: str = Field(default="", alias="ADMIN_USERNAME")

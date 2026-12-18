@@ -243,6 +243,26 @@ class AutoDmService:
             )
 
             if is_first_time:
+                already_comment_dm = await repo.has_sent_comment_dm_for_user(
+                    instagram_account_id=account_id, commenter_igsid=sender_igsid
+                )
+                if already_comment_dm:
+                    state.welcome_message_status = "skipped_comment_dm"
+                    state.reminder_status = "none"
+                    await repo.create_auto_dm_activity_log(
+                        user_state_id=state.id,
+                        instagram_account_id=account_id,
+                        instagram_scoped_user_id=sender_igsid,
+                        sender_name=cached_sender_name,
+                        event_type="inbound_dm",
+                        message_type="inbound",
+                        message_id=message_id,
+                        status="skipped",
+                        error_message="Skipped general Welcome DM (user already received Comment-to-DM resource).",
+                    )
+                    await session.commit()
+                    return DmRoutingResult(allow_downstream_flow=True)
+
                 if not cfg.is_enabled:
                     state.welcome_message_status = "disabled_skipped"
                     state.reminder_status = "none"

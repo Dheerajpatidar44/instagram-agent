@@ -27,7 +27,7 @@ export const NAV_ITEMS = [
   { href: "/projects", label: "Library", icon: FolderKanban },
   { href: "/insights", label: "Insights", icon: BarChart3 },
   { href: "/dm-automation", label: "DM Automation", icon: Send },
-  { href: "/comments", label: "Comments", icon: MessageSquare },
+  { href: "/comments", label: "Comment-to-DM", icon: MessageSquare },
 ];
 
 interface SidebarProps {

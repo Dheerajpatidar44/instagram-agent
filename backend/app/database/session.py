@@ -223,6 +223,38 @@ async def init_db() -> None:
                     text(f"ALTER TABLE {tbl_name} ADD COLUMN sender_name VARCHAR(128)")
                 )
 
+        cdm_rule_cols = await conn.run_sync(
+            lambda sync_conn: {
+                col["name"] for col in inspect(sync_conn).get_columns("comment_dm_rules")
+            }
+        )
+        if cdm_rule_cols:
+            if "public_reply_enabled" not in cdm_rule_cols:
+                await conn.execute(
+                    text("ALTER TABLE comment_dm_rules ADD COLUMN public_reply_enabled BOOLEAN NOT NULL DEFAULT FALSE")
+                )
+            if "public_reply_messages_json" not in cdm_rule_cols:
+                await conn.execute(
+                    text("ALTER TABLE comment_dm_rules ADD COLUMN public_reply_messages_json TEXT NOT NULL DEFAULT '[]'")
+                )
+
+        cdm_del_cols = await conn.run_sync(
+            lambda sync_conn: {
+                col["name"] for col in inspect(sync_conn).get_columns("comment_dm_deliveries")
+            }
+        )
+        cdm_del_migrations = {
+            "public_reply_snapshot": "TEXT",
+            "public_reply_status": "VARCHAR(32) NOT NULL DEFAULT 'none'",
+            "public_reply_id": "VARCHAR(256)",
+            "public_reply_error": "TEXT",
+        }
+        for col_name, col_ddl in cdm_del_migrations.items():
+            if cdm_del_cols and col_name not in cdm_del_cols:
+                await conn.execute(
+                    text(f"ALTER TABLE comment_dm_deliveries ADD COLUMN {col_name} {col_ddl}")
+                )
+
 
 async def get_db_session() -> AsyncGenerator[AsyncSession, None]:
     """FastAPI dependency yielding an async database session."""

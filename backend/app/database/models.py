@@ -445,3 +445,128 @@ class AutoDmActivityLogRecord(Base):
     )
 
     user_state: Mapped[AutoDmUserStateRecord] = relationship(back_populates="logs")
+
+
+class CommentDmRuleRecord(Base):
+    """Per-post Comment-to-DM automation configuration."""
+
+    __tablename__ = "comment_dm_rules"
+    __table_args__ = (
+        UniqueConstraint(
+            "instagram_account_id",
+            "media_id",
+            name="uq_comment_dm_account_media",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    instagram_account_id: Mapped[str] = mapped_column(
+        String(64), index=True, nullable=False
+    )
+    media_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    media_caption_preview: Mapped[str | None] = mapped_column(
+        String(300), nullable=True
+    )
+    media_thumbnail_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    media_permalink: Mapped[str | None] = mapped_column(Text, nullable=True)
+    media_published_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    is_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    trigger_mode: Mapped[str] = mapped_column(
+        String(32), default="keywords", nullable=False
+    )
+    match_type: Mapped[str] = mapped_column(
+        String(32), default="contains", nullable=False
+    )
+    keywords_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    include_replies: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False
+    )
+    dm_message: Mapped[str] = mapped_column(Text, nullable=False)
+    resources_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    public_reply_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False
+    )
+    public_reply_messages_json: Mapped[str] = mapped_column(
+        Text, default="[]", nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+
+    deliveries: Mapped[list["CommentDmDeliveryRecord"]] = relationship(
+        back_populates="rule",
+        cascade="all, delete-orphan",
+    )
+
+
+class CommentDmDeliveryRecord(Base):
+    """Durable outbox & audit log for per-comment private replies."""
+
+    __tablename__ = "comment_dm_deliveries"
+    __table_args__ = (
+        Index(
+            "ix_comment_dm_queue",
+            "status",
+            "next_retry_at",
+            "received_at",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    rule_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("comment_dm_rules.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    instagram_account_id: Mapped[str] = mapped_column(
+        String(64), index=True, nullable=False
+    )
+    media_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    comment_id: Mapped[str] = mapped_column(
+        String(128), unique=True, index=True, nullable=False
+    )
+    commenter_igsid: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    commenter_username: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    comment_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    parent_comment_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    comment_timestamp: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+    matched_keyword: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    message_snapshot: Mapped[str] = mapped_column(Text, nullable=False)
+    resources_snapshot_json: Mapped[str] = mapped_column(
+        Text, default="[]", nullable=False
+    )
+    public_reply_snapshot: Mapped[str | None] = mapped_column(Text, nullable=True)
+    public_reply_status: Mapped[str] = mapped_column(
+        String(32), default="none", nullable=False
+    )
+    public_reply_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    public_reply_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(32), default="queued", index=True, nullable=False
+    )
+    meta_message_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    next_retry_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    received_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, index=True, nullable=False
+    )
+    processing_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    sent_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    rule: Mapped[CommentDmRuleRecord] = relationship(back_populates="deliveries")

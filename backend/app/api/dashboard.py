@@ -17,6 +17,13 @@ from app.schemas.auto_dm import (
     AutoDmSettingsResponse,
     UpdateAutoDmSettingsRequest,
 )
+from app.schemas.comment_dm import (
+    CommentDmActivityResponse,
+    CommentDmRuleConfig,
+    InstagramPostsPageResponse,
+    ToggleCommentDmRuleRequest,
+    UpsertCommentDmRuleRequest,
+)
 from app.schemas.poll import GeneratePollsRequest, TogglePollPostedRequest
 from app.schemas.strategist import (
     AutonomousIdeasRequest,
@@ -25,6 +32,7 @@ from app.schemas.strategist import (
 )
 from app.services.auto_dm_service import AutoDmService
 from app.services.carousel_research_service import CarouselResearchService
+from app.services.comment_dm_service import CommentDmService
 from app.services.idea_review_service import IdeaReviewService
 from app.services.instagram_insights_service import InstagramInsightsService
 from app.services.learning_story_service import LearningStoryService
@@ -815,4 +823,59 @@ async def get_dm_automation_activity(
         limit=limit,
         offset=offset,
         status_filter=status,
+    )
+
+
+# ------------------------------------------------------------------
+# Instagram Per-Post Comment-to-DM Automation
+# ------------------------------------------------------------------
+
+
+@router.get("/comment-dm/posts", response_model=InstagramPostsPageResponse)
+async def list_comment_dm_posts(
+    after: Optional[str] = Query(default=None),
+    limit: int = Query(default=12, ge=1, le=50),
+) -> InstagramPostsPageResponse:
+    """List published Instagram posts merged with per-post Comment-to-DM rules."""
+    service = CommentDmService(settings=get_settings())
+    return await service.list_published_posts(after=after, limit=limit)
+
+
+@router.get("/comment-dm/rules/{media_id}", response_model=Optional[CommentDmRuleConfig])
+async def get_comment_dm_rule(media_id: str) -> Optional[CommentDmRuleConfig]:
+    """Fetch per-post Comment-to-DM configuration."""
+    service = CommentDmService(settings=get_settings())
+    return await service.get_rule(media_id)
+
+
+@router.put("/comment-dm/rules/{media_id}", response_model=CommentDmRuleConfig)
+async def upsert_comment_dm_rule(
+    media_id: str,
+    body: UpsertCommentDmRuleRequest,
+) -> CommentDmRuleConfig:
+    """Create or update per-post Comment-to-DM automation configuration."""
+    service = CommentDmService(settings=get_settings())
+    return await service.upsert_rule(media_id, body)
+
+
+@router.patch("/comment-dm/rules/{media_id}/toggle", response_model=CommentDmRuleConfig)
+async def toggle_comment_dm_rule(
+    media_id: str,
+    body: ToggleCommentDmRuleRequest,
+) -> CommentDmRuleConfig:
+    """Enable or pause Comment-to-DM automation for a single post."""
+    service = CommentDmService(settings=get_settings())
+    return await service.toggle_rule(media_id, body.is_enabled)
+
+
+@router.get("/comment-dm/activity", response_model=CommentDmActivityResponse)
+async def get_comment_dm_activity(
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    status: Optional[str] = Query(default=None),
+) -> CommentDmActivityResponse:
+    """Return Comment-to-DM summary counts and paginated delivery activity."""
+    service = CommentDmService(settings=get_settings())
+    return await service.get_activity(
+        limit=limit, offset=offset, status_filter=status
     )

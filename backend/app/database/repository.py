@@ -14,6 +14,8 @@ from app.database.models import (
     AutoDmSettingsRecord,
     AutoDmUserStateRecord,
     AutoDmWebhookEventRecord,
+    CommentDmDeliveryRecord,
+    CommentDmRuleRecord,
     GenerationImageRecord,
     GenerationRecord,
     InstagramInsightHistory,
@@ -1579,6 +1581,360 @@ class GenerationRepository:
         )
         await self.session.commit()
         return int(del_logs.rowcount or 0), int(del_webhooks.rowcount or 0)
+
+    # ------------------------------------------------------------------
+    # Instagram Comment-to-DM Repository
+    # ------------------------------------------------------------------
+
+    async def get_comment_dm_rule(
+        self, *, instagram_account_id: str, media_id: str
+    ) -> Optional[CommentDmRuleRecord]:
+        stmt = select(CommentDmRuleRecord).where(
+            and_(
+                CommentDmRuleRecord.instagram_account_id == instagram_account_id,
+                CommentDmRuleRecord.media_id == media_id,
+            )
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
+    async def list_comment_dm_rules(
+        self, *, instagram_account_id: str
+    ) -> list[CommentDmRuleRecord]:
+        stmt = (
+            select(CommentDmRuleRecord)
+            .where(CommentDmRuleRecord.instagram_account_id == instagram_account_id)
+            .order_by(CommentDmRuleRecord.updated_at.desc())
+        )
+        return list((await self.session.execute(stmt)).scalars().all())
+
+    async def upsert_comment_dm_rule(
+        self,
+        *,
+        instagram_account_id: str,
+        media_id: str,
+        is_enabled: bool,
+        trigger_mode: str,
+        match_type: str,
+        keywords_json: str,
+        include_replies: bool,
+        dm_message: str,
+        resources_json: str,
+        public_reply_enabled: bool = False,
+        public_reply_messages_json: str = "[]",
+        media_caption_preview: str | None = None,
+        media_thumbnail_url: str | None = None,
+        media_permalink: str | None = None,
+        media_published_at: datetime | None = None,
+    ) -> CommentDmRuleRecord:
+        existing = await self.get_comment_dm_rule(
+            instagram_account_id=instagram_account_id, media_id=media_id
+        )
+        if existing:
+            existing.is_enabled = is_enabled
+            existing.trigger_mode = trigger_mode
+            existing.match_type = match_type
+            existing.keywords_json = keywords_json
+            existing.include_replies = include_replies
+            existing.dm_message = dm_message
+            existing.resources_json = resources_json
+            existing.public_reply_enabled = public_reply_enabled
+            existing.public_reply_messages_json = public_reply_messages_json
+            if media_caption_preview is not None:
+                existing.media_caption_preview = media_caption_preview
+            if media_thumbnail_url is not None:
+                existing.media_thumbnail_url = media_thumbnail_url
+            if media_permalink is not None:
+                existing.media_permalink = media_permalink
+            if media_published_at is not None:
+                existing.media_published_at = media_published_at
+            existing.updated_at = datetime.now(timezone.utc)
+            await self.session.commit()
+            await self.session.refresh(existing)
+            return existing
+
+        record = CommentDmRuleRecord(
+            id=generate_prefixed_id("cdmr"),
+            instagram_account_id=instagram_account_id,
+            media_id=media_id,
+            media_caption_preview=media_caption_preview,
+            media_thumbnail_url=media_thumbnail_url,
+            media_permalink=media_permalink,
+            media_published_at=media_published_at,
+            is_enabled=is_enabled,
+            trigger_mode=trigger_mode,
+            match_type=match_type,
+            keywords_json=keywords_json,
+            include_replies=include_replies,
+            dm_message=dm_message,
+            resources_json=resources_json,
+            public_reply_enabled=public_reply_enabled,
+            public_reply_messages_json=public_reply_messages_json,
+        )
+        self.session.add(record)
+        await self.session.commit()
+        await self.session.refresh(record)
+        return record
+
+    async def set_comment_dm_rule_enabled(
+        self, *, instagram_account_id: str, media_id: str, is_enabled: bool
+    ) -> Optional[CommentDmRuleRecord]:
+        existing = await self.get_comment_dm_rule(
+            instagram_account_id=instagram_account_id, media_id=media_id
+        )
+        if not existing:
+            return None
+        existing.is_enabled = is_enabled
+        existing.updated_at = datetime.now(timezone.utc)
+        await self.session.commit()
+        await self.session.refresh(existing)
+        return existing
+
+    async def enqueue_comment_dm_delivery(
+        self,
+        *,
+        rule_id: str,
+        instagram_account_id: str,
+        media_id: str,
+        comment_id: str,
+        commenter_igsid: str,
+        commenter_username: str | None,
+        comment_text: str,
+        parent_comment_id: str | None,
+        comment_timestamp: datetime,
+        matched_keyword: str | None,
+        message_snapshot: str,
+        resources_snapshot_json: str,
+        public_reply_snapshot: str | None = None,
+    ) -> Optional[CommentDmDeliveryRecord]:
+        """Insert queued delivery atomically; return None if comment_id already exists."""
+        record = CommentDmDeliveryRecord(
+            id=generate_prefixed_id("cdmd"),
+            rule_id=rule_id,
+            instagram_account_id=instagram_account_id,
+            media_id=media_id,
+            comment_id=comment_id,
+            commenter_igsid=commenter_igsid,
+            commenter_username=commenter_username,
+            comment_text=comment_text,
+            parent_comment_id=parent_comment_id,
+            comment_timestamp=comment_timestamp,
+            matched_keyword=matched_keyword,
+            message_snapshot=message_snapshot,
+            resources_snapshot_json=resources_snapshot_json,
+            public_reply_snapshot=public_reply_snapshot,
+            public_reply_status="pending" if public_reply_snapshot else "none",
+            status="queued",
+            received_at=datetime.now(timezone.utc),
+        )
+        try:
+            async with self.session.begin_nested():
+                self.session.add(record)
+                await self.session.flush()
+            await self.session.commit()
+            await self.session.refresh(record)
+            return record
+        except IntegrityError:
+            return None
+
+    async def claim_due_comment_dm_deliveries(
+        self, *, now_utc: datetime, limit: int = 20
+    ) -> list[CommentDmDeliveryRecord]:
+        """Recover stale processing records and atomically claim due queued deliveries."""
+        stale_cutoff = now_utc - timedelta(minutes=5)
+        # If worker crashed mid-send (attempt_count >= 1), mark 'uncertain' to prevent duplicate DM!
+        await self.session.execute(
+            update(CommentDmDeliveryRecord)
+            .where(
+                and_(
+                    CommentDmDeliveryRecord.status == "processing",
+                    CommentDmDeliveryRecord.processing_started_at.is_not(None),
+                    CommentDmDeliveryRecord.processing_started_at < stale_cutoff,
+                    CommentDmDeliveryRecord.attempt_count >= 1,
+                )
+            )
+            .values(
+                status="uncertain",
+                error_message="Worker restarted during send; marked uncertain to prevent duplicate DM.",
+            )
+        )
+        await self.session.commit()
+
+        due_stmt = (
+            select(CommentDmDeliveryRecord.id)
+            .where(
+                and_(
+                    CommentDmDeliveryRecord.status == "queued",
+                    or_(
+                        CommentDmDeliveryRecord.next_retry_at.is_(None),
+                        CommentDmDeliveryRecord.next_retry_at <= now_utc,
+                    ),
+                )
+            )
+            .order_by(CommentDmDeliveryRecord.received_at.asc())
+            .limit(limit)
+        )
+        candidate_ids = list((await self.session.execute(due_stmt)).scalars().all())
+        if not candidate_ids:
+            return []
+
+        claim_stmt = (
+            update(CommentDmDeliveryRecord)
+            .where(
+                and_(
+                    CommentDmDeliveryRecord.id.in_(candidate_ids),
+                    CommentDmDeliveryRecord.status == "queued",
+                )
+            )
+            .values(
+                status="processing",
+                processing_started_at=now_utc,
+                attempt_count=CommentDmDeliveryRecord.attempt_count + 1,
+            )
+            .returning(CommentDmDeliveryRecord.id)
+        )
+        claimed_ids = list((await self.session.execute(claim_stmt)).scalars().all())
+        await self.session.commit()
+        if not claimed_ids:
+            return []
+
+        rows_stmt = select(CommentDmDeliveryRecord).where(
+            CommentDmDeliveryRecord.id.in_(claimed_ids)
+        )
+        return list((await self.session.execute(rows_stmt)).scalars().all())
+
+    async def has_sent_comment_dm_for_user(
+        self, *, instagram_account_id: str, commenter_igsid: str
+    ) -> bool:
+        """True if this commenter already received a Comment-to-DM private reply."""
+        stmt = (
+            select(CommentDmDeliveryRecord.id)
+            .where(
+                and_(
+                    CommentDmDeliveryRecord.instagram_account_id == instagram_account_id,
+                    CommentDmDeliveryRecord.commenter_igsid == commenter_igsid,
+                    CommentDmDeliveryRecord.status == "sent",
+                )
+            )
+            .limit(1)
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none() is not None
+
+    async def get_comment_dm_sent_counts_by_rule(
+        self, *, instagram_account_id: str
+    ) -> dict[str, int]:
+        stmt = (
+            select(
+                CommentDmDeliveryRecord.rule_id,
+                func.count(CommentDmDeliveryRecord.id),
+            )
+            .where(
+                and_(
+                    CommentDmDeliveryRecord.instagram_account_id == instagram_account_id,
+                    CommentDmDeliveryRecord.status == "sent",
+                )
+            )
+            .group_by(CommentDmDeliveryRecord.rule_id)
+        )
+        rows = (await self.session.execute(stmt)).all()
+        return {str(rule_id): int(cnt or 0) for rule_id, cnt in rows}
+
+    async def list_comment_dm_deliveries(
+        self,
+        *,
+        instagram_account_id: str,
+        limit: int = 20,
+        offset: int = 0,
+        status_filter: str | None = None,
+    ) -> tuple[list[tuple[CommentDmDeliveryRecord, str | None]], int]:
+        conditions = [
+            CommentDmDeliveryRecord.instagram_account_id == instagram_account_id
+        ]
+        if status_filter and status_filter != "all":
+            conditions.append(CommentDmDeliveryRecord.status == status_filter)
+        where_clause = and_(*conditions)
+
+        total_items = (
+            await self.session.execute(
+                select(func.count(CommentDmDeliveryRecord.id)).where(where_clause)
+            )
+        ).scalar_one()
+
+        stmt = (
+            select(CommentDmDeliveryRecord, CommentDmRuleRecord.media_caption_preview)
+            .outerjoin(
+                CommentDmRuleRecord,
+                CommentDmDeliveryRecord.rule_id == CommentDmRuleRecord.id,
+            )
+            .where(where_clause)
+            .order_by(CommentDmDeliveryRecord.received_at.desc())
+            .offset(offset)
+            .limit(limit)
+        )
+        rows = list((await self.session.execute(stmt)).all())
+        return [(d, cap) for d, cap in rows], int(total_items or 0)
+
+    async def get_comment_dm_summary_counts(
+        self, *, instagram_account_id: str
+    ) -> dict[str, int]:
+        active_rules = (
+            await self.session.execute(
+                select(func.count(CommentDmRuleRecord.id)).where(
+                    and_(
+                        CommentDmRuleRecord.instagram_account_id == instagram_account_id,
+                        CommentDmRuleRecord.is_enabled.is_(True),
+                    )
+                )
+            )
+        ).scalar_one()
+        total_deliveries = (
+            await self.session.execute(
+                select(func.count(CommentDmDeliveryRecord.id)).where(
+                    CommentDmDeliveryRecord.instagram_account_id == instagram_account_id
+                )
+            )
+        ).scalar_one()
+        dms_sent = (
+            await self.session.execute(
+                select(func.count(CommentDmDeliveryRecord.id)).where(
+                    and_(
+                        CommentDmDeliveryRecord.instagram_account_id == instagram_account_id,
+                        CommentDmDeliveryRecord.status == "sent",
+                    )
+                )
+            )
+        ).scalar_one()
+        failed_or_uncertain = (
+            await self.session.execute(
+                select(func.count(CommentDmDeliveryRecord.id)).where(
+                    and_(
+                        CommentDmDeliveryRecord.instagram_account_id == instagram_account_id,
+                        CommentDmDeliveryRecord.status.in_(["failed", "uncertain"]),
+                    )
+                )
+            )
+        ).scalar_one()
+        return {
+            "active_rules": int(active_rules or 0),
+            "total_deliveries": int(total_deliveries or 0),
+            "dms_sent": int(dms_sent or 0),
+            "failed_or_uncertain": int(failed_or_uncertain or 0),
+        }
+
+    async def purge_old_comment_dm_deliveries(
+        self, *, retention_days: int = 30, now_utc: datetime | None = None
+    ) -> int:
+        """Delete Comment-to-DM delivery logs older than retention_days (rules are preserved)."""
+        cutoff = (now_utc or datetime.now(timezone.utc)) - timedelta(days=retention_days)
+        res = await self.session.execute(
+            delete(CommentDmDeliveryRecord).where(
+                and_(
+                    CommentDmDeliveryRecord.received_at < cutoff,
+                    CommentDmDeliveryRecord.status.notin_(["queued", "processing"]),
+                )
+            )
+        )
+        await self.session.commit()
+        return int(res.rowcount or 0)
 
     async def get_auto_dm_summary_counts(
         self, *, instagram_account_id: str

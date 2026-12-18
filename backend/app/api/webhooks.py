@@ -9,7 +9,9 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 
 from app.config import get_settings
+from app.schemas.comment_dm import NormalizedCommentEvent
 from app.services.auto_dm_service import AutoDmService
+from app.services.comment_dm_service import CommentDmService
 from app.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -75,6 +77,7 @@ async def receive_instagram_webhook(request: Request) -> dict[str, Any]:
         return {"status": "ignored", "reason": "non_instagram_object"}
 
     service = AutoDmService(settings=settings)
+    comment_service = CommentDmService(settings=settings)
     processed_count = 0
 
     for entry in payload.get("entry") or []:
@@ -83,13 +86,15 @@ async def receive_instagram_webhook(request: Request) -> dict[str, Any]:
         if not account_id:
             continue
         events: list[dict[str, Any]] = list(entry.get("messaging") or [])
+        comment_changes: list[dict[str, Any]] = []
         for change in entry.get("changes") or []:
-            if (
-                isinstance(change, dict)
-                and change.get("field") == "messages"
-                and isinstance(change.get("value"), dict)
-            ):
+            if not isinstance(change, dict) or not isinstance(change.get("value"), dict):
+                continue
+            field = change.get("field")
+            if field == "messages":
                 events.append(change["value"])
+            elif field == "comments":
+                comment_changes.append(change["value"])
 
         for event in events:
             sender_id = str((event.get("sender") or {}).get("id") or "").strip()
@@ -120,6 +125,43 @@ async def receive_instagram_webhook(request: Request) -> dict[str, Any]:
                 message_id=mid,
                 inbound_at=inbound_at,
                 message_text=str(msg.get("text") or ""),
+            )
+            processed_count += 1
+
+        for cval in comment_changes:
+            c_id = str(cval.get("id") or "").strip()
+            media_id = str((cval.get("media") or {}).get("id") or "").strip()
+            from_obj = cval.get("from") or {}
+            commenter_id = str(from_obj.get("id") or "").strip()
+            if not c_id or not media_id or not commenter_id:
+                continue
+            if commenter_id == account_id or (
+                raw_entry_id and commenter_id == raw_entry_id
+            ):
+                continue
+
+            raw_cts = cval.get("timestamp") or entry.get("time")
+            if isinstance(raw_cts, (int, float)) and raw_cts > 0:
+                cts_sec = raw_cts / 1000.0 if raw_cts > 1e12 else float(raw_cts)
+                comment_ts = datetime.fromtimestamp(cts_sec, tz=timezone.utc)
+            else:
+                comment_ts = datetime.now(timezone.utc)
+
+            await comment_service.ingest_comment_event(
+                NormalizedCommentEvent(
+                    instagram_account_id=account_id,
+                    media_id=media_id,
+                    comment_id=c_id,
+                    commenter_igsid=commenter_id,
+                    commenter_username=from_obj.get("username"),
+                    comment_text=str(cval.get("text") or ""),
+                    parent_comment_id=(
+                        str(cval["parent_id"]).strip()
+                        if cval.get("parent_id")
+                        else None
+                    ),
+                    comment_timestamp=comment_ts,
+                )
             )
             processed_count += 1
 
