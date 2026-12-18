@@ -148,10 +148,29 @@ Return the complete updated AutonomousPostPlan JSON."""
 
 def build_reference_analysis_prompt(
     requested_mode: ReferenceMode = "auto",
+    image_count: int = 1,
+    per_image_modes: list[ReferenceMode] | None = None,
 ) -> str:
-    if requested_mode == "person":
+    overrides = list(per_image_modes or [])
+    if overrides and len(overrides) == image_count:
+        per_image_lines = []
+        for idx, m in enumerate(overrides, start=1):
+            if m == "person":
+                per_image_lines.append(
+                    f"- Image {idx}: User locked mode='person' (`detected_mode='person'`, `confidence=1.0`). Describe exact facial features, hair, skin tone, expression, clothing/vibe, and how to place them naturally in a fresh 4:5 scene."
+                )
+            elif m == "template":
+                per_image_lines.append(
+                    f"- Image {idx}: User locked mode='template' (`detected_mode='template'`, `confidence=1.0`). Extract exact layout geometry, header/hero/card zones, typography hierarchy, and color palette; also set `slide_scope` ('cover', 'inner', or 'all')."
+                )
+            else:
+                per_image_lines.append(
+                    f"- Image {idx}: Auto-classify independently into 'person', 'template', or 'style' with honest `confidence` (0.0–1.0) and `slide_scope` ('cover' if cover-style layout, 'inner' if content-slide layout, else 'all')."
+                )
+        mode_guidance = "\n".join(per_image_lines)
+    elif requested_mode == "person":
         mode_guidance = (
-            "The user explicitly wants to USE THIS PERSON / SUBJECT (`detected_mode='person'`, `confidence=1.0`). "
+            "The user explicitly wants to USE THIS PERSON / SUBJECT (`detected_mode='person'`, `confidence=1.0`) for all attached images. "
             "In `subject_or_layout_blueprint`, describe their exact facial features, hair, skin tone, expression, clothing/vibe, "
             "and instruct to place this exact person naturally into a new 4:5 scene without copying the old photo's background."
         )
@@ -159,22 +178,23 @@ def build_reference_analysis_prompt(
         mode_guidance = (
             "The user explicitly wants to MATCH THIS TEMPLATE / FORMAT (`detected_mode='template'`, `confidence=1.0`). "
             "In `subject_or_layout_blueprint`, extract the exact layout blueprint: header zone, hero visual zone, card/grid geometry, "
-            "typography hierarchy, color palette, and framing — instructing to strictly preserve this layout across all slides while completely replacing the old topic and text."
+            "typography hierarchy, color palette, and framing — instructing to strictly preserve this layout while completely replacing the old topic and text. "
+            "If multiple templates are attached (e.g. a cover slide and an inner content slide), set `slide_scope` to 'cover' vs 'inner' accordingly."
         )
     else:
         mode_guidance = (
-            "Classify the uploaded image into `detected_mode`: "
-            "'person' (if it is clearly a portrait/person/presenter or hero product to feature in a new scene), "
-            "'template' (if it is clearly an Instagram post/carousel graphic layout or design format to replicate), or "
-            "'style' (if it is mood/color/lighting/aesthetic inspiration or ambiguous). "
-            "Set `confidence` (0.0 to 1.0) honestly based on how unambiguous the classification is."
+            "Classify EACH attached image independently (`image_index` 1 through N) into `detected_mode`:\n"
+            "- 'person': clearly a portrait/person/presenter or hero product to feature in a new scene.\n"
+            "- 'template': clearly an Instagram post/carousel graphic layout, card structure, or design format to replicate.\n"
+            "- 'style': mood/color/lighting/aesthetic inspiration or ambiguous.\n"
+            "If the user attached BOTH a person photo AND a template layout (e.g. Image 1 = person, Image 2 = template), classify them as 'person' and 'template' separately so both are applied together!\n"
+            "If multiple templates are attached (e.g. a Cover slide + an Inner content slide), set `slide_scope` to 'cover' or 'inner'; otherwise use 'all'.\n"
+            "Set `confidence` (0.0 to 1.0) honestly for each image."
         )
 
-    return f"""Analyze the uploaded reference image(s) for an Instagram AI Creative Studio.
+    return f"""Analyze all {image_count} uploaded reference image(s) (ordered Image 1 to Image {image_count}) for an Instagram AI Creative Studio.
 {mode_guidance}
 
-Return structured JSON matching ReferenceImageAnalysis:
-- `detected_mode`: 'person' | 'template' | 'style'
-- `confidence`: 0.0 to 1.0
-- `subject_or_layout_blueprint`: Concrete visual details (person appearance OR exact template layout geometry OR style/color/lighting mood).
-- `how_to_use`: Clear instructions for the Art Director and Image Generator."""
+Return structured JSON matching MultiReferenceImageAnalysis:
+- `items`: Exactly {image_count} item(s), one per image (`image_index` 1..{image_count}), each with `detected_mode`, `confidence`, `slide_scope` ('all' | 'cover' | 'inner'), `subject_or_layout_blueprint`, and `how_to_use`.
+- `combined_direction`: Clear art-direction summary explaining how all {image_count} reference(s) work together cohesively."""

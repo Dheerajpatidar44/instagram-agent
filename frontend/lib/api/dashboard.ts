@@ -371,6 +371,8 @@ export function createAutonomousDraft(params: {
   topic?: string;
   preferred_medium?: PreferredMedium;
   reference_mode?: ReferenceMode;
+  reference_roles?: ReferenceMode[];
+  reference_images?: File[];
   reference_image?: File | null;
 }) {
   const formData = new FormData();
@@ -379,7 +381,14 @@ export function createAutonomousDraft(params: {
   }
   formData.append("preferred_medium", params.preferred_medium || "auto");
   formData.append("reference_mode", params.reference_mode || "auto");
-  if (params.reference_image) {
+  if (params.reference_roles && params.reference_roles.length > 0) {
+    formData.append("reference_roles", JSON.stringify(params.reference_roles));
+  }
+  if (params.reference_images && params.reference_images.length > 0) {
+    for (const file of params.reference_images) {
+      formData.append("reference_images", file);
+    }
+  } else if (params.reference_image) {
     formData.append("reference_image", params.reference_image);
   }
   return apiRequest<{

@@ -30,8 +30,9 @@ from app.schemas.strategist import (
     AutonomousSlidePlan,
     CreativeConceptProposal,
     CreativePostQCResult,
-    ReferenceImageAnalysis,
+    MultiReferenceImageAnalysis,
     ReferenceMode,
+    ReferenceSlideScope,
     ResolvedReferenceRole,
 )
 from app.services.algorithm_forecast_service import AlgorithmForecastService
@@ -155,6 +156,8 @@ class StrategistService:
                     continue
         return perf_context, recent_titles, recent_styles
 
+    MAX_REFERENCE_IMAGES = 4
+
     @staticmethod
     def _normalize_reference_role(role: str | None) -> ResolvedReferenceRole:
         if role in ("person", "template", "style"):
@@ -162,11 +165,71 @@ class StrategistService:
         return "style"
 
     @staticmethod
+    def _parse_reference_scope(instructions: str | None) -> ReferenceSlideScope:
+        text = instructions or ""
+        if "[scope=cover]" in text:
+            return "cover"
+        if "[scope=inner]" in text:
+            return "inner"
+        return "all"
+
+    @staticmethod
+    def _prepare_reference_for_gemini(raw_bytes: bytes, max_edge: int = 1536) -> bytes:
+        """Downscale oversized reference images so 3-4 refs stay fast and within Gemini limits."""
+        try:
+            with Image.open(io.BytesIO(raw_bytes)) as img:
+                w, h = img.size
+                if max(w, h) <= max_edge:
+                    return raw_bytes
+                scale = max_edge / float(max(w, h))
+                new_size = (max(1, int(w * scale)), max(1, int(h * scale)))
+                resized = img.resize(new_size, Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                if resized.mode in ("RGBA", "LA", "P"):
+                    resized.save(buf, format="PNG", optimize=True)
+                else:
+                    resized.convert("RGB").save(buf, format="JPEG", quality=90, optimize=True)
+                return buf.getvalue()
+        except Exception:
+            return raw_bytes
+
+    @classmethod
+    def _select_refs_for_slide(
+        cls,
+        slide_idx: int,
+        ref_entries: list[tuple[bytes, ResolvedReferenceRole, ReferenceSlideScope]],
+    ) -> tuple[list[bytes], list[ResolvedReferenceRole]]:
+        """Pick the right reference images (Person + matching Cover/Inner Template + Style) for a slide."""
+        if not ref_entries:
+            return [], []
+
+        persons = [(b, r) for b, r, _ in ref_entries if r == "person"]
+        templates_all = [(b, r, s) for b, r, s in ref_entries if r == "template"]
+        styles = [(b, r) for b, r, _ in ref_entries if r == "style"]
+
+        has_scoped_templates = any(s in ("cover", "inner") for _, _, s in templates_all)
+        if has_scoped_templates:
+            target_scope: ReferenceSlideScope = "cover" if slide_idx == 0 else "inner"
+            chosen_templates = [
+                (b, r) for b, r, s in templates_all if s in (target_scope, "all")
+            ]
+            if not chosen_templates:
+                chosen_templates = [(b, r) for b, r, _ in templates_all]
+        else:
+            chosen_templates = [(b, r) for b, r, _ in templates_all]
+
+        combined = (persons + chosen_templates + styles)[: cls.MAX_REFERENCE_IMAGES]
+        return [b for b, _ in combined], [r for _, r in combined]
+
+    @classmethod
     def _validate_reference_items(
+        cls,
         items: list[tuple[bytes, str]],
     ) -> list[tuple[bytes, str]]:
-        if len(items) > 2:
-            raise ValidationAppError("At most 2 reference images are allowed per post.")
+        if len(items) > cls.MAX_REFERENCE_IMAGES:
+            raise ValidationAppError(
+                f"At most {cls.MAX_REFERENCE_IMAGES} reference images are allowed per post."
+            )
         validated: list[tuple[bytes, str]] = []
         for raw_bytes, filename in items:
             if not raw_bytes:
@@ -198,6 +261,7 @@ class StrategistService:
         image_bytes: bytes,
         expected_text_blocks: list[str],
         reference_mode: ResolvedReferenceRole | None = None,
+        reference_roles: list[ResolvedReferenceRole] | None = None,
         original_ref_bytes: list[bytes] | None = None,
         style_anchor_bytes: bytes | None = None,
     ) -> CreativePostQCResult:
@@ -210,6 +274,7 @@ class StrategistService:
             prompt = build_creative_qc_prompt(
                 expected_text_blocks=expected_text_blocks,
                 reference_mode=reference_mode,
+                reference_roles=reference_roles,
                 has_reference_image=bool(orig_refs),
                 ref_count=len(orig_refs),
                 has_style_anchor=bool(style_anchor_bytes),
@@ -299,6 +364,7 @@ class StrategistService:
         width: int,
         height: int,
         reference_mode: ResolvedReferenceRole | None = None,
+        reference_roles: list[ResolvedReferenceRole] | None = None,
         original_ref_bytes: list[bytes] | None = None,
         style_anchor_bytes: bytes | None = None,
     ) -> tuple[bytes, dict[str, Any]]:
@@ -325,6 +391,7 @@ class StrategistService:
             image_bytes=raw_bytes,
             expected_text_blocks=expected_texts,
             reference_mode=reference_mode,
+            reference_roles=reference_roles,
             original_ref_bytes=orig_refs,
             style_anchor_bytes=style_anchor_bytes,
         )
@@ -370,6 +437,7 @@ class StrategistService:
                 image_bytes=raw_bytes,
                 expected_text_blocks=expected_texts,
                 reference_mode=reference_mode,
+                reference_roles=reference_roles,
                 original_ref_bytes=orig_refs,
                 style_anchor_bytes=style_anchor_bytes,
             )
@@ -483,50 +551,87 @@ class StrategistService:
         image_bytes_list: list[bytes],
         *,
         requested_mode: ReferenceMode = "auto",
-    ) -> tuple[ResolvedReferenceRole, str]:
-        fallback_role: ResolvedReferenceRole = (
-            requested_mode if requested_mode in ("person", "template") else "style"
+        per_image_modes: list[ReferenceMode] | None = None,
+    ) -> tuple[list[tuple[ResolvedReferenceRole, ReferenceSlideScope, str]], str]:
+        count = len(image_bytes_list)
+        effective_modes: list[ReferenceMode] = (
+            list(per_image_modes)
+            if per_image_modes and len(per_image_modes) == count
+            else [requested_mode] * count
         )
+        prepared_images = [self._prepare_reference_for_gemini(b) for b in image_bytes_list]
+
         try:
             analysis = await self.gemini.generate_structured(
-                prompt=build_reference_analysis_prompt(requested_mode=requested_mode),
-                response_schema=ReferenceImageAnalysis,
+                prompt=build_reference_analysis_prompt(
+                    requested_mode=requested_mode,
+                    image_count=count,
+                    per_image_modes=effective_modes,
+                ),
+                response_schema=MultiReferenceImageAnalysis,
                 model=self.settings.text_model,
-                image_bytes_list=image_bytes_list,
+                image_bytes_list=prepared_images,
                 temperature=0.2,
             )
-            if requested_mode in ("person", "template"):
-                resolved_role: ResolvedReferenceRole = requested_mode
-                if analysis.detected_mode != requested_mode:
-                    logger.warning(
-                        "Reference mode override: user chose '%s' (Vision detected '%s' with confidence %.2f)",
-                        requested_mode,
-                        analysis.detected_mode,
-                        analysis.confidence,
-                    )
-            else:
-                if analysis.confidence < 0.65:
+            by_idx = {item.image_index: item for item in analysis.items}
+            per_image_results: list[tuple[ResolvedReferenceRole, ReferenceSlideScope, str]] = []
+            note_lines: list[str] = []
+
+            for idx in range(1, count + 1):
+                req_m = effective_modes[idx - 1]
+                item = by_idx.get(idx)
+                if req_m in ("person", "template"):
+                    resolved_role: ResolvedReferenceRole = req_m
+                    if item and item.detected_mode != req_m:
+                        logger.warning(
+                            "Reference %d mode override: user chose '%s' (Vision detected '%s' with confidence %.2f)",
+                            idx,
+                            req_m,
+                            item.detected_mode,
+                            item.confidence,
+                        )
+                elif item is None:
+                    resolved_role = "style"
+                elif item.confidence < 0.65:
                     logger.info(
-                        "Auto reference detection low confidence (%.2f < 0.65 for '%s'); falling back to 'style'.",
-                        analysis.confidence,
-                        analysis.detected_mode,
+                        "Auto reference %d detection low confidence (%.2f < 0.65 for '%s'); falling back to 'style'.",
+                        idx,
+                        item.confidence,
+                        item.detected_mode,
                     )
                     resolved_role = "style"
                 else:
-                    resolved_role = analysis.detected_mode
+                    resolved_role = item.detected_mode
 
-            notes = (
-                f"Reference Role: {resolved_role}\n"
-                f"Blueprint: {analysis.subject_or_layout_blueprint}\n"
-                f"How to use: {analysis.how_to_use}"
+                scope: ReferenceSlideScope = item.slide_scope if item else "all"
+                blueprint = item.subject_or_layout_blueprint if item else "Incorporate cleanly."
+                how_to = item.how_to_use if item else "Follow reference visual direction."
+                item_note = (
+                    f"[scope={scope}]\n"
+                    f"Reference {idx} Role: {resolved_role}\n"
+                    f"Blueprint: {blueprint}\n"
+                    f"How to use: {how_to}"
+                )
+                per_image_results.append((resolved_role, scope, item_note))
+                note_lines.append(
+                    f"- Image {idx} ({resolved_role.upper()}, scope={scope}): {blueprint} | {how_to}"
+                )
+
+            combined_notes = (
+                f"Combined Direction: {analysis.combined_direction}\n"
+                + "\n".join(note_lines)
             )
-            return resolved_role, notes
+            return per_image_results, combined_notes
         except Exception as exc:
-            logger.warning("Reference image analysis fallback to '%s': %s", fallback_role, exc)
-            return (
-                fallback_role,
-                f"User uploaded reference image(s) with role '{fallback_role}' — incorporate cleanly.",
-            )
+            logger.warning("Reference image analysis fallback: %s", exc)
+            fallback_results: list[tuple[ResolvedReferenceRole, ReferenceSlideScope, str]] = []
+            fallback_lines: list[str] = []
+            for idx, req_m in enumerate(effective_modes, start=1):
+                role: ResolvedReferenceRole = req_m if req_m in ("person", "template") else "style"
+                note = f"[scope=all]\nReference {idx} Role: {role} — incorporate cleanly."
+                fallback_results.append((role, "all", note))
+                fallback_lines.append(f"- Image {idx} ({role.upper()}): incorporate cleanly.")
+            return fallback_results, "\n".join(fallback_lines)
 
     async def create_autonomous_draft(
         self,
@@ -534,6 +639,7 @@ class StrategistService:
         topic_or_goal: str | None = None,
         preferred_medium: Literal["auto", "single_post", "carousel"] = "auto",
         reference_mode: ReferenceMode = "auto",
+        reference_roles: list[ReferenceMode] | None = None,
         reference_images: list[tuple[bytes, str]] | None = None,
         reference_image_bytes: bytes | None = None,
         reference_filename: str | None = None,
@@ -548,20 +654,35 @@ class StrategistService:
             raw_items.append((reference_image_bytes, reference_filename or "reference.png"))
         validated_refs = self._validate_reference_items(raw_items) if raw_items else []
 
+        if reference_roles is not None and validated_refs and len(reference_roles) != len(validated_refs):
+            raise ValidationAppError(
+                "reference_roles length must match the number of uploaded reference images."
+            )
+
         brand = (self.settings.carousel_brand_handle or "@iotaacademy.in").strip()
-        resolved_role: ResolvedReferenceRole = (
-            reference_mode if reference_mode in ("person", "template") else "style"
-        )
+        per_image_meta: list[tuple[ResolvedReferenceRole, ReferenceSlideScope, str]] = []
         reference_notes: str | None = None
         if validated_refs:
+            modes_list = (
+                list(reference_roles)
+                if reference_roles
+                else [reference_mode] * len(validated_refs)
+            )
             if self.settings.dev_mock_mode:
+                for idx, m in enumerate(modes_list, start=1):
+                    r: ResolvedReferenceRole = m if m in ("person", "template") else "style"
+                    per_image_meta.append(
+                        (r, "all", f"[scope=all]\nReference {idx} Role: {r}")
+                    )
                 reference_notes = (
-                    f"Reference Role: {resolved_role} ({len(validated_refs)} image(s) attached)."
+                    f"{len(validated_refs)} reference image(s) attached: "
+                    + ", ".join(r for r, _, _ in per_image_meta)
                 )
             else:
-                resolved_role, reference_notes = await self._analyze_reference_images(
+                per_image_meta, reference_notes = await self._analyze_reference_images(
                     [b for b, _ in validated_refs],
                     requested_mode=reference_mode,
+                    per_image_modes=modes_list,
                 )
 
         if self.settings.dev_mock_mode:
@@ -695,15 +816,20 @@ class StrategistService:
                     for s in plan.slides
                 ],
             )
-            for uri, filename in uploaded_refs:
+            for idx, (uri, filename) in enumerate(uploaded_refs):
+                item_role, _, item_note = (
+                    per_image_meta[idx]
+                    if idx < len(per_image_meta)
+                    else ("style", "all", reference_notes or "User-uploaded creative reference")
+                )
                 await repo.add_reference_record(
                     reference_id=generate_prefixed_id("ref"),
                     generation_id=gen_id,
                     filename=filename or "reference.png",
                     file_path=uri,
-                    role=resolved_role,
-                    description=reference_notes or "User-uploaded creative reference",
-                    preservation_instructions=reference_notes,
+                    role=item_role,
+                    description=item_note,
+                    preservation_instructions=item_note,
                 )
 
         return gen_id, plan, formatted_caption, bool(uploaded_refs)
@@ -814,9 +940,8 @@ class StrategistService:
         w, h = self.settings.get_dimensions("carousel")
         factory = get_session_factory()
 
-        ref_bytes_list: list[bytes] = []
-        resolved_role: ResolvedReferenceRole | None = None
-        ref_uris: list[str] = []
+        ref_entries: list[tuple[bytes, ResolvedReferenceRole, ReferenceSlideScope]] = []
+        ref_specs: list[tuple[str, ResolvedReferenceRole, ReferenceSlideScope]] = []
         async with factory() as session:
             repo = GenerationRepository(session)
             rec = await repo.get_generation(generation_id)
@@ -829,9 +954,16 @@ class StrategistService:
             plan = AutonomousPostPlan.model_validate(raw)
             refs = await repo.get_references(generation_id)
             if refs:
-                resolved_role = self._normalize_reference_role(refs[0].role)
-                ref_uris = [r.file_path for r in refs if r.file_path]
-                if not ref_uris:
+                ref_specs = [
+                    (
+                        r.file_path,
+                        self._normalize_reference_role(r.role),
+                        self._parse_reference_scope(r.preservation_instructions),
+                    )
+                    for r in refs
+                    if r.file_path
+                ]
+                if not ref_specs:
                     await repo.update_generation_status(
                         generation_id,
                         status="failed",
@@ -851,12 +983,13 @@ class StrategistService:
                 progress=20,
             )
 
-        for uri in ref_uris[:2]:
+        for uri, item_role, item_scope in ref_specs[: self.MAX_REFERENCE_IMAGES]:
             try:
                 fetched = await self.storage.fetch_image_bytes(uri)
                 if not fetched:
                     raise AppError("Fetched empty reference image bytes.")
-                ref_bytes_list.append(fetched)
+                prepared = self._prepare_reference_for_gemini(fetched)
+                ref_entries.append((prepared, item_role, item_scope))
             except Exception as exc:
                 async with factory() as session:
                     repo = GenerationRepository(session)
@@ -905,11 +1038,14 @@ class StrategistService:
                 if idx > 0:
                     await asyncio.sleep(3.0)
                 style_anchor = slide_1_bytes if idx > 0 else None
+                slide_refs, slide_roles = self._select_refs_for_slide(idx, ref_entries)
+                primary_role = slide_roles[0] if slide_roles else None
                 prompt_text, expected_texts = build_autonomous_slide_image_prompt(
                     plan,
                     slide,
-                    reference_mode=resolved_role,
-                    has_reference_image=bool(ref_bytes_list),
+                    reference_mode=primary_role,
+                    reference_roles=slide_roles,
+                    has_reference_image=bool(slide_refs),
                     has_style_anchor=style_anchor is not None,
                 )
                 try:
@@ -920,8 +1056,9 @@ class StrategistService:
                         expected_texts=expected_texts,
                         width=w,
                         height=h,
-                        reference_mode=resolved_role,
-                        original_ref_bytes=ref_bytes_list,
+                        reference_mode=primary_role,
+                        reference_roles=slide_roles,
+                        original_ref_bytes=slide_refs,
                         style_anchor_bytes=style_anchor,
                     )
                     val = ImageValidator.validate_image_bytes(

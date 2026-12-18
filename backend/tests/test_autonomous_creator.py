@@ -17,7 +17,8 @@ from app.schemas.strategist import (
     AutonomousPostPlan,
     AutonomousSlidePlan,
     CreativePostQCResult,
-    ReferenceImageAnalysis,
+    MultiReferenceImageAnalysis,
+    SingleReferenceItemAnalysis,
 )
 from app.services.strategist_service import StrategistService
 from app.utils.errors import AppError, ErrorCategory, ValidationAppError
@@ -69,9 +70,9 @@ def test_legacy_reference_role_normalization():
 def test_validate_reference_items_errors():
     valid_png = _make_png_bytes(64, 64)
 
-    with pytest.raises(ValidationAppError, match="At most 2"):
+    with pytest.raises(ValidationAppError, match="At most 4"):
         StrategistService._validate_reference_items(
-            [(valid_png, "a.png"), (valid_png, "b.png"), (valid_png, "c.png")]
+            [(valid_png, f"{i}.png") for i in range(5)]
         )
 
     with pytest.raises(ValidationAppError, match="10 MB"):
@@ -80,8 +81,18 @@ def test_validate_reference_items_errors():
     with pytest.raises(ValidationAppError, match="corrupted"):
         StrategistService._validate_reference_items([(b"not-an-image", "bad.png")])
 
-    res = StrategistService._validate_reference_items([(valid_png, "ok.png")])
-    assert len(res) == 1
+    res = StrategistService._validate_reference_items(
+        [(valid_png, f"ok_{i}.png") for i in range(4)]
+    )
+    assert len(res) == 4
+
+
+def test_prepare_reference_for_gemini_resizes_oversized_image():
+    big_png = _make_png_bytes(2400, 1600)
+    prepared = StrategistService._prepare_reference_for_gemini(big_png, max_edge=1536)
+    with Image.open(io.BytesIO(prepared)) as img:
+        assert max(img.size) == 1536
+        assert img.size == (1536, 1024)
 
 
 @pytest.mark.asyncio
@@ -92,37 +103,49 @@ async def test_auto_reference_confidence_fallback(isolated_env):
 
     # Low confidence -> falls back to 'style'
     service.gemini.generate_structured = AsyncMock(
-        return_value=ReferenceImageAnalysis(
-            detected_mode="person",
-            confidence=0.42,
-            subject_or_layout_blueprint="Ambiguous silhouette",
-            how_to_use="Use mood",
+        return_value=MultiReferenceImageAnalysis(
+            items=[
+                SingleReferenceItemAnalysis(
+                    image_index=1,
+                    detected_mode="person",
+                    confidence=0.42,
+                    subject_or_layout_blueprint="Ambiguous silhouette",
+                    how_to_use="Use mood",
+                )
+            ],
+            combined_direction="Use ambiguous mood softly.",
         )
     )
-    role, _ = await service._analyze_reference_images(
+    meta, _ = await service._analyze_reference_images(
         [_make_png_bytes(64, 64)], requested_mode="auto"
     )
-    assert role == "style"
+    assert meta[0][0] == "style"
 
     # High confidence -> keeps detected mode
     service.gemini.generate_structured = AsyncMock(
-        return_value=ReferenceImageAnalysis(
-            detected_mode="template",
-            confidence=0.91,
-            subject_or_layout_blueprint="Header + hero + bottom CTA",
-            how_to_use="Match layout",
+        return_value=MultiReferenceImageAnalysis(
+            items=[
+                SingleReferenceItemAnalysis(
+                    image_index=1,
+                    detected_mode="template",
+                    confidence=0.91,
+                    subject_or_layout_blueprint="Header + hero + bottom CTA",
+                    how_to_use="Match layout",
+                )
+            ],
+            combined_direction="Replicate clean header + hero template.",
         )
     )
-    role_high, _ = await service._analyze_reference_images(
+    meta_high, _ = await service._analyze_reference_images(
         [_make_png_bytes(64, 64)], requested_mode="auto"
     )
-    assert role_high == "template"
+    assert meta_high[0][0] == "template"
 
     # Explicit mode overrides low/different detection
-    role_explicit, _ = await service._analyze_reference_images(
+    meta_explicit, _ = await service._analyze_reference_images(
         [_make_png_bytes(64, 64)], requested_mode="person"
     )
-    assert role_explicit == "person"
+    assert meta_explicit[0][0] == "person"
 
 
 @pytest.mark.asyncio
@@ -168,12 +191,25 @@ async def test_multi_reference_persistence_and_carousel_continuity(initialized_d
     )
 
     async def fake_structured(*, response_schema, **kwargs):
-        if response_schema is ReferenceImageAnalysis:
-            return ReferenceImageAnalysis(
-                detected_mode="template",
-                confidence=0.95,
-                subject_or_layout_blueprint="Top title zone + central 3D hero",
-                how_to_use="Replicate layout",
+        if response_schema is MultiReferenceImageAnalysis:
+            return MultiReferenceImageAnalysis(
+                items=[
+                    SingleReferenceItemAnalysis(
+                        image_index=1,
+                        detected_mode="template",
+                        confidence=0.95,
+                        subject_or_layout_blueprint="Top title zone + central 3D hero",
+                        how_to_use="Replicate layout",
+                    ),
+                    SingleReferenceItemAnalysis(
+                        image_index=2,
+                        detected_mode="template",
+                        confidence=0.92,
+                        subject_or_layout_blueprint="Secondary card framing",
+                        how_to_use="Replicate card framing",
+                    ),
+                ],
+                combined_direction="Combine template geometry across slides.",
             )
         if response_schema is AutonomousPostPlan:
             return plan
@@ -230,8 +266,8 @@ async def test_multi_reference_persistence_and_carousel_continuity(initialized_d
     # Slide 1 gets 2 original refs; Slide 2 gets 2 original refs + Slide 1 anchor
     assert len(recorded_payloads[0].reference_images_bytes) == 2
     assert len(recorded_payloads[1].reference_images_bytes) == 3
-    assert "TEMPLATE / FORMAT REFERENCE" in recorded_payloads[1].prompt
-    assert "CAROUSEL CONTINUITY ANCHOR" in recorded_payloads[1].prompt
+    assert "TEMPLATE / LAYOUT" in recorded_payloads[1].prompt
+    assert "SLIDE 1 CONTINUITY ANCHOR" in recorded_payloads[1].prompt
 
 
 @pytest.mark.asyncio
@@ -337,11 +373,17 @@ async def test_missing_cloudinary_reference_raises_storage_error(initialized_db)
     service.gemini = MagicMock()
     service.gemini.generate_structured = AsyncMock(
         side_effect=[
-            ReferenceImageAnalysis(
-                detected_mode="person",
-                confidence=0.95,
-                subject_or_layout_blueprint="Presenter portrait",
-                how_to_use="Feature person",
+            MultiReferenceImageAnalysis(
+                items=[
+                    SingleReferenceItemAnalysis(
+                        image_index=1,
+                        detected_mode="person",
+                        confidence=0.95,
+                        subject_or_layout_blueprint="Presenter portrait",
+                        how_to_use="Feature person",
+                    )
+                ],
+                combined_direction="Feature presenter cleanly.",
             ),
             plan,
         ]
@@ -397,3 +439,138 @@ def test_prompts_cover_style_mode_and_text_fidelity():
     )
     assert "text_fidelity_ok" in qc_prompt
     assert "SLIDE 1 STYLE CONTINUITY ANCHOR" in qc_prompt
+
+
+@pytest.mark.asyncio
+async def test_mixed_4_references_auto_pick_and_slide_scope(initialized_db):
+    settings = get_settings().model_copy(update={"dev_mock_mode": False})
+    service = StrategistService(settings=settings)
+    _attach_inmemory_storage(service)
+    service.insights_service = MagicMock()
+    service.insights_service.get_performance_context_summary = AsyncMock(return_value="Reach good")
+    service.forecast_service = MagicMock()
+    service.forecast_service.score_plan = AsyncMock(return_value=None)
+
+    plan = AutonomousPostPlan(
+        domain="Data Analytics",
+        title="Data Analyst Roadmap 2027",
+        medium="carousel",
+        overall_aesthetic="Warm editorial photography + clean structured cards",
+        slides=[
+            AutonomousSlidePlan(
+                slide_number=1,
+                purpose="Cover hook",
+                visual_direction="Presenter in studio",
+                on_image_copy=["Data Analyst 2027"],
+                image_generation_prompt="Editorial portrait cover with bold headline.",
+            ),
+            AutonomousSlidePlan(
+                slide_number=2,
+                purpose="Inner skill card",
+                visual_direction="Clean spreadsheet card",
+                on_image_copy=["01 / EXCEL"],
+                image_generation_prompt="Clean inner template card for Excel skills.",
+            ),
+        ],
+        instagram_caption="Save this roadmap!",
+        hashtags=["#DataAnalytics"],
+        self_critique_note="Visual-first.",
+    )
+
+    qc_prompts: list[str] = []
+
+    async def fake_structured(*, response_schema, **kwargs):
+        if response_schema is MultiReferenceImageAnalysis:
+            return MultiReferenceImageAnalysis(
+                items=[
+                    SingleReferenceItemAnalysis(
+                        image_index=1,
+                        detected_mode="person",
+                        confidence=0.96,
+                        slide_scope="all",
+                        subject_or_layout_blueprint="Young analyst in blue shirt",
+                        how_to_use="Preserve face and identity",
+                    ),
+                    SingleReferenceItemAnalysis(
+                        image_index=2,
+                        detected_mode="template",
+                        confidence=0.94,
+                        slide_scope="cover",
+                        subject_or_layout_blueprint="Bold top headline + centered portrait",
+                        how_to_use="Use for cover slide",
+                    ),
+                    SingleReferenceItemAnalysis(
+                        image_index=3,
+                        detected_mode="template",
+                        confidence=0.93,
+                        slide_scope="inner",
+                        subject_or_layout_blueprint="Left UI card + right numbered pills",
+                        how_to_use="Use for inner slides",
+                    ),
+                    SingleReferenceItemAnalysis(
+                        image_index=4,
+                        detected_mode="style",
+                        confidence=0.85,
+                        slide_scope="all",
+                        subject_or_layout_blueprint="Warm cream + yellow highlight accents",
+                        how_to_use="Apply color mood",
+                    ),
+                ],
+                combined_direction="Feature person in cover template and inner cards with warm yellow style.",
+            )
+        if response_schema is AutonomousPostPlan:
+            return plan
+        if response_schema is CreativePostQCResult:
+            qc_prompts.append(kwargs.get("prompt", ""))
+            return CreativePostQCResult(
+                passed=True,
+                spelling_ok=True,
+                text_fidelity_ok=True,
+                visual_richness_ok=True,
+                reference_fidelity_ok=True,
+                readability_score=9.2,
+                issues=[],
+                fix_instruction="",
+            )
+        raise AssertionError(f"Unexpected schema {response_schema}")
+
+    service.gemini = MagicMock()
+    service.gemini.generate_structured = AsyncMock(side_effect=fake_structured)
+
+    gen_payloads: list = []
+
+    async def fake_gen(payload, model_id=""):
+        gen_payloads.append(payload)
+        return _make_png_bytes(1080, 1350, color=(40 + len(gen_payloads) * 20, 60, 90))
+
+    service.image_gen = MagicMock()
+    service.image_gen.generate = AsyncMock(side_effect=fake_gen)
+
+    refs = [
+        (_make_png_bytes(120, 120, (10, 10, 10)), "person.png"),
+        (_make_png_bytes(120, 120, (20, 20, 20)), "cover_tpl.png"),
+        (_make_png_bytes(120, 120, (30, 30, 30)), "inner_tpl.png"),
+        (_make_png_bytes(120, 120, (40, 40, 40)), "style.png"),
+    ]
+    gen_id, _, _, has_ref = await service.create_autonomous_draft(
+        topic_or_goal="Data Analyst Roadmap 2027",
+        preferred_medium="carousel",
+        reference_mode="auto",
+        reference_images=refs,
+    )
+    assert has_ref is True
+
+    urls = await service.render_autonomous_post(gen_id)
+    assert len(urls) == 2
+
+    # Slide 1: person + cover_tpl + style (3 refs)
+    assert len(gen_payloads[0].reference_images_bytes) == 3
+    assert "Attached Reference Image 1 (PERSON / SUBJECT)" in gen_payloads[0].prompt
+    assert "Attached Reference Image 2 (TEMPLATE / LAYOUT)" in gen_payloads[0].prompt
+    assert "Attached Reference Image 3 (STYLE / MOOD)" in gen_payloads[0].prompt
+
+    # Slide 2: person + inner_tpl + style + slide_1_anchor (4 refs)
+    assert len(gen_payloads[1].reference_images_bytes) == 4
+    assert "Attached Reference Image 4 (SLIDE 1 CONTINUITY ANCHOR)" in gen_payloads[1].prompt
+    assert "ORIGINAL USER REFERENCE (PERSON role)" in qc_prompts[1]
+    assert "ORIGINAL USER REFERENCE (TEMPLATE role)" in qc_prompts[1]

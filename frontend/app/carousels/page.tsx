@@ -75,14 +75,14 @@ export default function CarouselsPage() {
   const [ideas, setIdeas] = useState<CreativeConceptProposal[]>([]);
   const [ideasLoading, setIdeasLoading] = useState(false);
 
-  // Section 2: Create Anything (Prompt + Medium + Optional Reference)
+  // Section 2: Create Anything (Prompt + Medium + Optional References up to 4)
   const [selectedMedium, setSelectedMedium] = useState<StudioMedium>("auto");
   const [topicInput, setTopicInput] = useState("");
-  const [referenceFile, setReferenceFile] = useState<File | null>(null);
-  const [referenceMode, setReferenceMode] = useState<ReferenceMode>("auto");
-  const [referencePreviewUrl, setReferencePreviewUrl] = useState<string | null>(
-    null
-  );
+  const [referenceItems, setReferenceItems] = useState<
+    Array<{ id: string; file: File; previewUrl: string; mode: ReferenceMode }>
+  >([]);
+  const referenceItemsRef = React.useRef(referenceItems);
+  referenceItemsRef.current = referenceItems;
 
   // Section 3: Active Plan / Draft Review
   const [activeDraft, setActiveDraft] = useState<ActiveDraft | null>(null);
@@ -93,33 +93,58 @@ export default function CarouselsPage() {
 
   useEffect(() => {
     return () => {
-      if (referencePreviewUrl) {
-        URL.revokeObjectURL(referencePreviewUrl);
+      for (const item of referenceItemsRef.current) {
+        URL.revokeObjectURL(item.previewUrl);
       }
     };
-  }, [referencePreviewUrl]);
+  }, []);
 
   function handleReferenceChange(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0] ?? null;
-    if (referencePreviewUrl) {
-      URL.revokeObjectURL(referencePreviewUrl);
+    const picked = Array.from(e.target.files ?? []);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = "";
     }
-    if (!file) {
-      setReferenceFile(null);
-      setReferencePreviewUrl(null);
+    if (picked.length === 0) return;
+
+    const remaining = 4 - referenceItems.length;
+    if (remaining <= 0) {
+      showToast("You can attach up to 4 reference images per post.", "error");
       return;
     }
-    setReferenceFile(file);
-    setReferencePreviewUrl(URL.createObjectURL(file));
+    if (picked.length > remaining) {
+      showToast(
+        `Only ${remaining} more reference image(s) added (max 4 total).`,
+        "error"
+      );
+    }
+    const accepted = picked.slice(0, remaining).map((file, idx) => ({
+      id: `${Date.now()}-${idx}-${file.name}`,
+      file,
+      previewUrl: URL.createObjectURL(file),
+      mode: "auto" as ReferenceMode,
+    }));
+    setReferenceItems((prev) => [...prev, ...accepted]);
   }
 
-  function clearReferenceImage() {
-    if (referencePreviewUrl) {
-      URL.revokeObjectURL(referencePreviewUrl);
+  function updateReferenceItemMode(id: string, mode: ReferenceMode) {
+    setReferenceItems((prev) =>
+      prev.map((item) => (item.id === id ? { ...item, mode } : item))
+    );
+  }
+
+  function removeReferenceItem(id: string) {
+    setReferenceItems((prev) => {
+      const target = prev.find((item) => item.id === id);
+      if (target) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((item) => item.id !== id);
+    });
+  }
+
+  function clearReferenceImages() {
+    for (const item of referenceItems) {
+      URL.revokeObjectURL(item.previewUrl);
     }
-    setReferenceFile(null);
-    setReferenceMode("auto");
-    setReferencePreviewUrl(null);
+    setReferenceItems([]);
     if (fileInputRef.current) {
       fileInputRef.current.value = "";
     }
@@ -150,8 +175,9 @@ export default function CarouselsPage() {
       const res = await createAutonomousDraft({
         topic,
         preferred_medium: medium,
-        reference_mode: referenceMode,
-        reference_image: referenceFile,
+        reference_mode: "auto",
+        reference_roles: referenceItems.map((item) => item.mode),
+        reference_images: referenceItems.map((item) => item.file),
       });
       setActiveDraft({
         kind: "autonomous",
@@ -444,17 +470,21 @@ export default function CarouselsPage() {
               <input
                 ref={fileInputRef}
                 type="file"
+                multiple
                 accept="image/png,image/jpeg,image/webp"
                 onChange={handleReferenceChange}
                 className="hidden"
               />
               <button
                 type="button"
+                disabled={referenceItems.length >= 4}
                 onClick={() => fileInputRef.current?.click()}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2.5 text-xs font-semibold text-slate-800 transition hover:bg-slate-100"
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2.5 text-xs font-semibold text-slate-800 transition hover:bg-slate-100 disabled:opacity-50"
               >
                 <ImagePlus className="h-4 w-4 text-indigo-600" />
-                {referenceFile ? "Change Reference" : "Reference Image"}
+                {referenceItems.length > 0
+                  ? `Add Reference (${referenceItems.length}/4)`
+                  : "Reference Images (up to 4)"}
               </button>
             </div>
           )}
@@ -477,50 +507,73 @@ export default function CarouselsPage() {
           </button>
         </div>
 
-        {referencePreviewUrl && selectedMedium !== "classic_comparison" && (
-          <div className="mt-3 flex flex-wrap items-center gap-3 rounded-xl border border-indigo-200 bg-indigo-50/40 p-2.5">
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              src={referencePreviewUrl}
-              alt="Reference preview"
-              className="h-12 w-12 rounded-lg object-cover border border-slate-200"
-            />
-            <div className="flex-1 min-w-[180px]">
-              <p className="truncate text-xs font-semibold text-slate-900">
-                {referenceFile?.name}
+        {referenceItems.length > 0 && selectedMedium !== "classic_comparison" && (
+          <div className="mt-3 space-y-2 rounded-xl border border-indigo-200 bg-indigo-50/40 p-3">
+            <div className="flex items-center justify-between">
+              <p className="text-[11px] font-semibold text-indigo-900">
+                Attached References ({referenceItems.length}/4) — AI auto-detects Person, Template &amp; Style when set to Auto
               </p>
-              <p className="text-[11px] text-slate-600">
-                {referenceMode === "person"
-                  ? "Features this person/subject in new scenes."
-                  : referenceMode === "template"
-                    ? "Matches this exact layout & format across slides."
-                    : "AI auto-detects person, template, or style."}
-              </p>
-            </div>
-            <div className="flex items-center gap-1.5">
-              {REFERENCE_MODE_OPTIONS.map((opt) => (
+              {referenceItems.length > 1 && (
                 <button
-                  key={opt.id}
                   type="button"
-                  onClick={() => setReferenceMode(opt.id)}
-                  className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
-                    referenceMode === opt.id
-                      ? "bg-indigo-600 text-white"
-                      : "border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
-                  }`}
+                  onClick={clearReferenceImages}
+                  className="text-[11px] font-semibold text-slate-600 hover:text-slate-900"
                 >
-                  {opt.label}
+                  Clear all
                 </button>
+              )}
+            </div>
+            <div className="grid gap-2 sm:grid-cols-2">
+              {referenceItems.map((item, idx) => (
+                <div
+                  key={item.id}
+                  className="flex flex-wrap items-center gap-2.5 rounded-lg border border-indigo-100 bg-white p-2"
+                >
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={item.previewUrl}
+                    alt={`Reference ${idx + 1}`}
+                    className="h-11 w-11 shrink-0 rounded-md border border-slate-200 object-cover"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-xs font-semibold text-slate-900">
+                      #{idx + 1} · {item.file.name}
+                    </p>
+                    <p className="text-[11px] text-slate-600">
+                      {item.mode === "person"
+                        ? "Keep this person's face & identity"
+                        : item.mode === "template"
+                          ? "Match this layout & format"
+                          : "AI auto-picks person / template / style"}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    {REFERENCE_MODE_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => updateReferenceItemMode(item.id, opt.id)}
+                        className={`rounded-md px-2 py-1 text-[10px] font-semibold transition ${
+                          item.mode === opt.id
+                            ? "bg-indigo-600 text-white"
+                            : "border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => removeReferenceItem(item.id)}
+                    className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                    aria-label={`Remove reference ${idx + 1}`}
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               ))}
             </div>
-            <button
-              type="button"
-              onClick={clearReferenceImage}
-              className="rounded-lg p-1.5 text-slate-500 hover:bg-white hover:text-slate-800"
-              aria-label="Remove reference image"
-            >
-              <X className="h-4 w-4" />
-            </button>
           </div>
         )}
       </form>

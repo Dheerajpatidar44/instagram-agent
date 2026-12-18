@@ -668,6 +668,7 @@ async def create_autonomous_draft(
     topic: Optional[str] = Form(default=None),
     preferred_medium: str = Form(default="auto"),
     reference_mode: str = Form(default="auto"),
+    reference_roles: Optional[str] = Form(default=None),
     reference_image: Optional[UploadFile] = File(default=None),
     reference_images: Optional[list[UploadFile]] = File(default=None),
 ) -> dict[str, Any]:
@@ -687,8 +688,26 @@ async def create_autonomous_draft(
         uploads.append(reference_image)
     if reference_images:
         uploads.extend(f for f in reference_images if f is not None and f.filename)
-    if len(uploads) > 2:
-        raise ValidationAppError("At most 2 reference images can be uploaded per draft.")
+    if len(uploads) > 4:
+        raise ValidationAppError("At most 4 reference images can be uploaded per draft.")
+
+    parsed_roles: list[str] | None = None
+    if reference_roles and reference_roles.strip():
+        try:
+            raw_roles = json.loads(reference_roles)
+        except Exception as exc:
+            raise ValidationAppError("reference_roles must be a valid JSON array.") from exc
+        if not isinstance(raw_roles, list) or any(
+            r not in ("auto", "person", "template") for r in raw_roles
+        ):
+            raise ValidationAppError(
+                "Each item in reference_roles must be 'auto', 'person', or 'template'."
+            )
+        if uploads and len(raw_roles) != len(uploads):
+            raise ValidationAppError(
+                "reference_roles count must match uploaded reference images."
+            )
+        parsed_roles = raw_roles
 
     ref_items: list[tuple[bytes, str]] = []
     for up in uploads:
@@ -703,6 +722,7 @@ async def create_autonomous_draft(
         topic_or_goal=topic,
         preferred_medium=medium_val,  # type: ignore[arg-type]
         reference_mode=reference_mode,  # type: ignore[arg-type]
+        reference_roles=parsed_roles,  # type: ignore[arg-type]
         reference_images=ref_items or None,
     )
     return {

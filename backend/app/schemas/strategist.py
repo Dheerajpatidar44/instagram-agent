@@ -65,6 +65,7 @@ class AutonomousPostPlan(BaseModel):
 
 ReferenceMode = Literal["auto", "person", "template"]
 ResolvedReferenceRole = Literal["person", "template", "style"]
+ReferenceSlideScope = Literal["all", "cover", "inner"]
 
 
 class ReferenceImageAnalysis(BaseModel):
@@ -72,6 +73,20 @@ class ReferenceImageAnalysis(BaseModel):
     confidence: float = Field(..., ge=0.0, le=1.0)
     subject_or_layout_blueprint: str = Field(..., min_length=10)
     how_to_use: str = Field(..., min_length=5)
+
+
+class SingleReferenceItemAnalysis(BaseModel):
+    image_index: int = Field(..., ge=1, le=4)
+    detected_mode: ResolvedReferenceRole
+    confidence: float = Field(..., ge=0.0, le=1.0)
+    slide_scope: ReferenceSlideScope = "all"
+    subject_or_layout_blueprint: str = Field(..., min_length=10)
+    how_to_use: str = Field(..., min_length=5)
+
+
+class MultiReferenceImageAnalysis(BaseModel):
+    items: list[SingleReferenceItemAnalysis] = Field(..., min_length=1, max_length=4)
+    combined_direction: str = Field(..., min_length=10)
 
 
 class CreativePostQCResult(BaseModel):
