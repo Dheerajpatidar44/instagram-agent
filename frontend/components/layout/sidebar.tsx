@@ -11,6 +11,7 @@ import {
   Layers,
   Lightbulb,
   LogOut,
+  MessageSquare,
   Sparkles,
   X,
 } from "lucide-react";
@@ -24,6 +25,7 @@ export const NAV_ITEMS = [
   { href: "/scheduled", label: "Scheduled", icon: CalendarClock },
   { href: "/projects", label: "Library", icon: FolderKanban },
   { href: "/insights", label: "Insights", icon: BarChart3 },
+  { href: "/comments", label: "Comments", icon: MessageSquare },
 ];
 
 interface SidebarProps {
