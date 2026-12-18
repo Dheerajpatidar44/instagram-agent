@@ -12,12 +12,18 @@ from app.api.auth import require_admin_auth
 from app.config import get_settings
 from app.database.repository import GenerationRepository
 from app.database.session import get_db_session
+from app.schemas.auto_dm import (
+    AutoDmActivityResponse,
+    AutoDmSettingsResponse,
+    UpdateAutoDmSettingsRequest,
+)
 from app.schemas.poll import GeneratePollsRequest, TogglePollPostedRequest
 from app.schemas.strategist import (
     AutonomousIdeasRequest,
     RefineAutonomousDraftRequest,
     RepurposeGenerationRequest,
 )
+from app.services.auto_dm_service import AutoDmService
 from app.services.carousel_research_service import CarouselResearchService
 from app.services.idea_review_service import IdeaReviewService
 from app.services.instagram_insights_service import InstagramInsightsService
@@ -773,4 +779,40 @@ async def repurpose_generation(
     return await service.repurpose_generation(
         generation_id,
         instruction=req.instruction,
+    )
+
+
+# ------------------------------------------------------------------
+# Instagram Auto DM & Reminder Automation
+# ------------------------------------------------------------------
+
+
+@router.get("/dm-automation/settings", response_model=AutoDmSettingsResponse)
+async def get_dm_automation_settings() -> AutoDmSettingsResponse:
+    """Return persistent Auto DM settings for the configured Instagram account."""
+    service = AutoDmService(settings=get_settings())
+    return await service.get_settings_for_account()
+
+
+@router.put("/dm-automation/settings", response_model=AutoDmSettingsResponse)
+async def update_dm_automation_settings(
+    body: UpdateAutoDmSettingsRequest,
+) -> AutoDmSettingsResponse:
+    """Save persistent Auto DM & Reminder configuration in PostgreSQL."""
+    service = AutoDmService(settings=get_settings())
+    return await service.update_settings_for_account(body)
+
+
+@router.get("/dm-automation/activity", response_model=AutoDmActivityResponse)
+async def get_dm_automation_activity(
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    status: Optional[str] = Query(default=None),
+) -> AutoDmActivityResponse:
+    """Return Auto DM summary counts and paginated/filtered activity logs."""
+    service = AutoDmService(settings=get_settings())
+    return await service.get_activity(
+        limit=limit,
+        offset=offset,
+        status_filter=status,
     )

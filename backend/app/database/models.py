@@ -2,7 +2,7 @@
 
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -312,3 +312,136 @@ class PollBatchRecord(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, nullable=False
     )
+
+
+class AutoDmSettingsRecord(Base):
+    """Stores persistent per-account configuration for Instagram Auto DM & Reminder automation."""
+
+    __tablename__ = "auto_dm_settings"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    instagram_account_id: Mapped[str] = mapped_column(
+        String(64), unique=True, index=True, nullable=False
+    )
+    is_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    welcome_message: Mapped[str] = mapped_column(Text, nullable=False)
+    welcome_buttons_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    reminder_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    reminder_delay_minutes: Mapped[int] = mapped_column(
+        Integer, default=1380, nullable=False
+    )
+    reminder_message: Mapped[str] = mapped_column(Text, nullable=False)
+    reminder_buttons_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+
+
+class AutoDmUserStateRecord(Base):
+    """Tracks one-time welcome & reminder lifecycle per Instagram-scoped user ID."""
+
+    __tablename__ = "auto_dm_user_states"
+    __table_args__ = (
+        UniqueConstraint(
+            "instagram_account_id",
+            "instagram_scoped_user_id",
+            name="uq_auto_dm_account_user",
+        ),
+        Index("ix_auto_dm_reminder_due", "reminder_status", "reminder_scheduled_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    instagram_account_id: Mapped[str] = mapped_column(
+        String(64), index=True, nullable=False
+    )
+    instagram_scoped_user_id: Mapped[str] = mapped_column(
+        String(128), index=True, nullable=False
+    )
+    sender_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    welcome_message_sent_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    welcome_message_status: Mapped[str] = mapped_column(
+        String(32), default="pending", nullable=False
+    )
+    reminder_status: Mapped[str] = mapped_column(
+        String(32), default="none", nullable=False
+    )
+    reminder_scheduled_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    reminder_sent_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_inbound_message_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+    onboarding_completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+
+    logs: Mapped[list["AutoDmActivityLogRecord"]] = relationship(
+        back_populates="user_state",
+        cascade="all, delete-orphan",
+    )
+
+
+class AutoDmWebhookEventRecord(Base):
+    """Deduplicates retried Meta Instagram Messaging webhook deliveries by mid."""
+
+    __tablename__ = "auto_dm_webhook_events"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    instagram_account_id: Mapped[str] = mapped_column(
+        String(64), index=True, nullable=False
+    )
+    message_id: Mapped[str] = mapped_column(
+        String(256), unique=True, index=True, nullable=False
+    )
+    instagram_scoped_user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    received_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+
+
+class AutoDmActivityLogRecord(Base):
+    """Audit log for Auto DM welcome sends, reminder schedules, cancellations, skips, and errors."""
+
+    __tablename__ = "auto_dm_activity_logs"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_state_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("auto_dm_user_states.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    instagram_account_id: Mapped[str] = mapped_column(
+        String(64), index=True, nullable=False
+    )
+    instagram_scoped_user_id: Mapped[str] = mapped_column(
+        String(128), index=True, nullable=False
+    )
+    sender_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    message_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    message_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    sent_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, index=True, nullable=False
+    )
+
+    user_state: Mapped[AutoDmUserStateRecord] = relationship(back_populates="logs")

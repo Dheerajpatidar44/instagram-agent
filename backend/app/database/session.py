@@ -201,6 +201,28 @@ async def init_db() -> None:
                     text(f"ALTER TABLE ig_insight_sync_state ADD COLUMN {col_name} {col_ddl}")
                 )
 
+        auto_dm_cols = await conn.run_sync(
+            lambda sync_conn: {
+                col["name"] for col in inspect(sync_conn).get_columns("auto_dm_settings")
+            }
+        )
+        for col_name in ("welcome_buttons_json", "reminder_buttons_json"):
+            if auto_dm_cols and col_name not in auto_dm_cols:
+                await conn.execute(
+                    text(f"ALTER TABLE auto_dm_settings ADD COLUMN {col_name} TEXT NOT NULL DEFAULT '[]'")
+                )
+
+        for tbl_name in ("auto_dm_user_states", "auto_dm_activity_logs"):
+            tbl_cols = await conn.run_sync(
+                lambda sync_conn, t=tbl_name: {
+                    col["name"] for col in inspect(sync_conn).get_columns(t)
+                }
+            )
+            if tbl_cols and "sender_name" not in tbl_cols:
+                await conn.execute(
+                    text(f"ALTER TABLE {tbl_name} ADD COLUMN sender_name VARCHAR(128)")
+                )
+
 
 async def get_db_session() -> AsyncGenerator[AsyncSession, None]:
     """FastAPI dependency yielding an async database session."""

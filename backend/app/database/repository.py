@@ -5,10 +5,15 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from sqlalchemy import and_, case, delete, func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.database.models import (
+    AutoDmActivityLogRecord,
+    AutoDmSettingsRecord,
+    AutoDmUserStateRecord,
+    AutoDmWebhookEventRecord,
     GenerationImageRecord,
     GenerationRecord,
     InstagramInsightHistory,
@@ -1318,3 +1323,306 @@ class GenerationRepository:
                     if len(questions) >= limit:
                         return questions
         return questions
+
+    # ------------------------------------------------------------------
+    # Instagram Auto DM & Reminder Repository
+    # ------------------------------------------------------------------
+
+    async def get_or_create_auto_dm_settings(
+        self,
+        *,
+        instagram_account_id: str,
+        default_welcome_message: str,
+        default_reminder_message: str,
+        default_welcome_buttons_json: str = "[]",
+        default_reminder_buttons_json: str = "[]",
+    ) -> AutoDmSettingsRecord:
+        stmt = select(AutoDmSettingsRecord).where(
+            AutoDmSettingsRecord.instagram_account_id == instagram_account_id
+        )
+        existing = (await self.session.execute(stmt)).scalar_one_or_none()
+        if existing:
+            return existing
+
+        record = AutoDmSettingsRecord(
+            id=generate_prefixed_id("adms"),
+            instagram_account_id=instagram_account_id,
+            is_enabled=False,
+            welcome_message=default_welcome_message,
+            welcome_buttons_json=default_welcome_buttons_json,
+            reminder_enabled=True,
+            reminder_delay_minutes=1380,
+            reminder_message=default_reminder_message,
+            reminder_buttons_json=default_reminder_buttons_json,
+        )
+        try:
+            async with self.session.begin_nested():
+                self.session.add(record)
+                await self.session.flush()
+            await self.session.commit()
+            await self.session.refresh(record)
+            return record
+        except IntegrityError:
+            existing = (await self.session.execute(stmt)).scalar_one()
+            return existing
+
+    async def update_auto_dm_settings(
+        self,
+        *,
+        instagram_account_id: str,
+        is_enabled: bool,
+        welcome_message: str,
+        welcome_buttons_json: str,
+        reminder_enabled: bool,
+        reminder_delay_minutes: int,
+        reminder_message: str,
+        reminder_buttons_json: str,
+    ) -> AutoDmSettingsRecord:
+        record = await self.get_or_create_auto_dm_settings(
+            instagram_account_id=instagram_account_id,
+            default_welcome_message=welcome_message,
+            default_reminder_message=reminder_message,
+            default_welcome_buttons_json=welcome_buttons_json,
+            default_reminder_buttons_json=reminder_buttons_json,
+        )
+        record.is_enabled = is_enabled
+        record.welcome_message = welcome_message
+        record.welcome_buttons_json = welcome_buttons_json
+        record.reminder_enabled = reminder_enabled
+        record.reminder_delay_minutes = reminder_delay_minutes
+        record.reminder_message = reminder_message
+        record.reminder_buttons_json = reminder_buttons_json
+        record.updated_at = datetime.now(timezone.utc)
+        await self.session.commit()
+        await self.session.refresh(record)
+        return record
+
+    async def record_webhook_event_if_new(
+        self,
+        *,
+        instagram_account_id: str,
+        message_id: str,
+        instagram_scoped_user_id: str,
+    ) -> bool:
+        """Persist Meta message_id atomically; return False if already processed."""
+        event = AutoDmWebhookEventRecord(
+            id=generate_prefixed_id("admw"),
+            instagram_account_id=instagram_account_id,
+            message_id=message_id,
+            instagram_scoped_user_id=instagram_scoped_user_id,
+            received_at=datetime.now(timezone.utc),
+        )
+        try:
+            async with self.session.begin_nested():
+                self.session.add(event)
+                await self.session.flush()
+            return True
+        except IntegrityError:
+            return False
+
+    async def get_or_create_user_state_locked(
+        self,
+        *,
+        instagram_account_id: str,
+        instagram_scoped_user_id: str,
+        inbound_at: datetime,
+    ) -> AutoDmUserStateRecord:
+        """Fetch and lock user state row, safely handling concurrent first-time inserts."""
+        stmt = (
+            select(AutoDmUserStateRecord)
+            .where(
+                and_(
+                    AutoDmUserStateRecord.instagram_account_id == instagram_account_id,
+                    AutoDmUserStateRecord.instagram_scoped_user_id
+                    == instagram_scoped_user_id,
+                )
+            )
+            .with_for_update()
+        )
+        existing = (await self.session.execute(stmt)).scalar_one_or_none()
+        if existing:
+            return existing
+
+        record = AutoDmUserStateRecord(
+            id=generate_prefixed_id("admu"),
+            instagram_account_id=instagram_account_id,
+            instagram_scoped_user_id=instagram_scoped_user_id,
+            welcome_message_status="pending",
+            reminder_status="none",
+            last_inbound_message_at=inbound_at,
+        )
+        try:
+            async with self.session.begin_nested():
+                self.session.add(record)
+                await self.session.flush()
+            return record
+        except IntegrityError:
+            return (await self.session.execute(stmt)).scalar_one()
+
+    async def create_auto_dm_activity_log(
+        self,
+        *,
+        user_state_id: str,
+        instagram_account_id: str,
+        instagram_scoped_user_id: str,
+        sender_name: str | None = None,
+        event_type: str,
+        status: str,
+        message_type: str | None = None,
+        message_id: str | None = None,
+        error_message: str | None = None,
+        sent_at: datetime | None = None,
+    ) -> AutoDmActivityLogRecord:
+        log = AutoDmActivityLogRecord(
+            id=generate_prefixed_id("adml"),
+            user_state_id=user_state_id,
+            instagram_account_id=instagram_account_id,
+            instagram_scoped_user_id=instagram_scoped_user_id,
+            sender_name=sender_name,
+            event_type=event_type,
+            message_type=message_type,
+            message_id=message_id,
+            status=status,
+            error_message=error_message,
+            sent_at=sent_at,
+        )
+        self.session.add(log)
+        return log
+
+    async def claim_due_auto_dm_reminders(
+        self, *, now_utc: datetime, limit: int = 25
+    ) -> list[AutoDmUserStateRecord]:
+        """Atomically claim due reminders ('scheduled' -> 'processing') across workers."""
+        due_ids_stmt = (
+            select(AutoDmUserStateRecord.id)
+            .where(
+                and_(
+                    AutoDmUserStateRecord.reminder_status == "scheduled",
+                    AutoDmUserStateRecord.reminder_scheduled_at.is_not(None),
+                    AutoDmUserStateRecord.reminder_scheduled_at <= now_utc,
+                )
+            )
+            .order_by(AutoDmUserStateRecord.reminder_scheduled_at.asc())
+            .limit(limit)
+        )
+        candidate_ids = list((await self.session.execute(due_ids_stmt)).scalars().all())
+        if not candidate_ids:
+            return []
+
+        claim_stmt = (
+            update(AutoDmUserStateRecord)
+            .where(
+                and_(
+                    AutoDmUserStateRecord.id.in_(candidate_ids),
+                    AutoDmUserStateRecord.reminder_status == "scheduled",
+                )
+            )
+            .values(reminder_status="processing", updated_at=now_utc)
+            .returning(AutoDmUserStateRecord.id)
+        )
+        claimed_ids = list((await self.session.execute(claim_stmt)).scalars().all())
+        await self.session.commit()
+        if not claimed_ids:
+            return []
+
+        rows_stmt = select(AutoDmUserStateRecord).where(
+            AutoDmUserStateRecord.id.in_(claimed_ids)
+        )
+        return list((await self.session.execute(rows_stmt)).scalars().all())
+
+    async def list_auto_dm_activity_logs(
+        self,
+        *,
+        instagram_account_id: str,
+        limit: int = 20,
+        offset: int = 0,
+        status_filter: str | None = None,
+    ) -> tuple[list[AutoDmActivityLogRecord], int]:
+        conditions = [AutoDmActivityLogRecord.instagram_account_id == instagram_account_id]
+        if status_filter and status_filter != "all":
+            conditions.append(AutoDmActivityLogRecord.status == status_filter)
+        where_clause = and_(*conditions)
+
+        total_items = (
+            await self.session.execute(
+                select(func.count(AutoDmActivityLogRecord.id)).where(where_clause)
+            )
+        ).scalar_one()
+
+        stmt = (
+            select(AutoDmActivityLogRecord)
+            .where(where_clause)
+            .order_by(AutoDmActivityLogRecord.created_at.desc())
+            .offset(offset)
+            .limit(limit)
+        )
+        rows = list((await self.session.execute(stmt)).scalars().all())
+        return rows, int(total_items or 0)
+
+    async def purge_old_auto_dm_logs(
+        self, *, retention_days: int = 30, now_utc: datetime | None = None
+    ) -> tuple[int, int]:
+        """Safely delete audit logs & webhook dedup events older than retention_days.
+
+        NEVER deletes AutoDmUserStateRecord so one-time welcome enforcement remains permanent.
+        """
+        cutoff = (now_utc or datetime.now(timezone.utc)) - timedelta(days=retention_days)
+        del_logs = await self.session.execute(
+            delete(AutoDmActivityLogRecord).where(
+                AutoDmActivityLogRecord.created_at < cutoff
+            )
+        )
+        del_webhooks = await self.session.execute(
+            delete(AutoDmWebhookEventRecord).where(
+                AutoDmWebhookEventRecord.received_at < cutoff
+            )
+        )
+        await self.session.commit()
+        return int(del_logs.rowcount or 0), int(del_webhooks.rowcount or 0)
+
+    async def get_auto_dm_summary_counts(
+        self, *, instagram_account_id: str
+    ) -> dict[str, int]:
+        total_users = (
+            await self.session.execute(
+                select(func.count(AutoDmUserStateRecord.id)).where(
+                    AutoDmUserStateRecord.instagram_account_id == instagram_account_id
+                )
+            )
+        ).scalar_one()
+        welcomes_sent = (
+            await self.session.execute(
+                select(func.count(AutoDmUserStateRecord.id)).where(
+                    and_(
+                        AutoDmUserStateRecord.instagram_account_id == instagram_account_id,
+                        AutoDmUserStateRecord.welcome_message_status == "sent",
+                    )
+                )
+            )
+        ).scalar_one()
+        reminders_pending = (
+            await self.session.execute(
+                select(func.count(AutoDmUserStateRecord.id)).where(
+                    and_(
+                        AutoDmUserStateRecord.instagram_account_id == instagram_account_id,
+                        AutoDmUserStateRecord.reminder_status == "scheduled",
+                    )
+                )
+            )
+        ).scalar_one()
+        reminders_sent = (
+            await self.session.execute(
+                select(func.count(AutoDmUserStateRecord.id)).where(
+                    and_(
+                        AutoDmUserStateRecord.instagram_account_id == instagram_account_id,
+                        AutoDmUserStateRecord.reminder_status == "sent",
+                    )
+                )
+            )
+        ).scalar_one()
+        return {
+            "total_users": int(total_users or 0),
+            "welcomes_sent": int(welcomes_sent or 0),
+            "reminders_pending": int(reminders_pending or 0),
+            "reminders_sent": int(reminders_sent or 0),
+        }
