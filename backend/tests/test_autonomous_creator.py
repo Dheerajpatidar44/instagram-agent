@@ -266,7 +266,7 @@ async def test_multi_reference_persistence_and_carousel_continuity(initialized_d
     # Slide 1 gets 2 original refs; Slide 2 gets 2 original refs + Slide 1 anchor
     assert len(recorded_payloads[0].reference_images_bytes) == 2
     assert len(recorded_payloads[1].reference_images_bytes) == 3
-    assert "TEMPLATE / LAYOUT" in recorded_payloads[1].prompt
+    assert "TEMPLATE / DESIGN" in recorded_payloads[1].prompt
     assert "SLIDE 1 CONTINUITY ANCHOR" in recorded_payloads[1].prompt
 
 
@@ -311,7 +311,7 @@ async def test_qc_retries_and_no_silent_success_on_failure(initialized_db):
                 text_fidelity_ok=False,
                 visual_richness_ok=False,
                 reference_fidelity_ok=True,
-                readability_score=5.0,
+                readability_score=3.5,
                 issues=["Rendered as plain text box; missing expected copy"],
                 fix_instruction="Use 3D visual hero and exact 'Use XLOOKUP' text.",
             )
@@ -566,11 +566,169 @@ async def test_mixed_4_references_auto_pick_and_slide_scope(initialized_db):
     # Slide 1: person + cover_tpl + style (3 refs)
     assert len(gen_payloads[0].reference_images_bytes) == 3
     assert "Attached Reference Image 1 (PERSON / SUBJECT)" in gen_payloads[0].prompt
-    assert "Attached Reference Image 2 (TEMPLATE / LAYOUT)" in gen_payloads[0].prompt
+    assert "Attached Reference Image 2 (TEMPLATE / DESIGN)" in gen_payloads[0].prompt
     assert "Attached Reference Image 3 (STYLE / MOOD)" in gen_payloads[0].prompt
+    assert len(gen_payloads[0].reference_labels) == 3
 
     # Slide 2: person + inner_tpl + style + slide_1_anchor (4 refs)
     assert len(gen_payloads[1].reference_images_bytes) == 4
+    assert len(gen_payloads[1].reference_labels) == 4
     assert "Attached Reference Image 4 (SLIDE 1 CONTINUITY ANCHOR)" in gen_payloads[1].prompt
     assert "ORIGINAL USER REFERENCE (PERSON role)" in qc_prompts[1]
     assert "ORIGINAL USER REFERENCE (TEMPLATE role)" in qc_prompts[1]
+
+
+@pytest.mark.asyncio
+async def test_template_mode_vs_original_mode_and_ui_chrome_rules():
+    plan = AutonomousPostPlan(
+        domain="General",
+        title="Clean Guide",
+        medium="single_post",
+        overall_aesthetic="Minimalist editorial",
+        slides=[
+            AutonomousSlidePlan(
+                slide_number=1,
+                purpose="Key takeaway",
+                visual_direction="Clean card",
+                on_image_copy=["Keep It Simple"],
+                image_generation_prompt="Clean editorial graphic with clear hierarchy.",
+            )
+        ],
+        instagram_caption="Simple is better.",
+        hashtags=["#Design"],
+        self_critique_note="Universal clean layout.",
+    )
+    tpl_prompt, _ = build_autonomous_slide_image_prompt(
+        plan, plan.slides[0], reference_mode="template", has_reference_image=True
+    )
+    assert "TEMPLATE FIDELITY PRIORITY" in tpl_prompt
+    assert "65–75%" not in tpl_prompt
+    assert "pagination dots" in tpl_prompt.lower()
+
+    orig_prompt, _ = build_autonomous_slide_image_prompt(
+        plan, plan.slides[0], reference_mode=None, has_reference_image=False
+    )
+    assert "VISUAL-FIRST COMPOSITION PRIORITY" in orig_prompt
+    assert "pagination dots" in orig_prompt.lower()
+
+
+@pytest.mark.asyncio
+async def test_retry_keeps_ref_indices_aligned_and_saves_needs_review(initialized_db):
+    settings = get_settings().model_copy(
+        update={"dev_mock_mode": False, "max_regeneration_attempts": 1}
+    )
+    service = StrategistService(settings=settings)
+    _attach_inmemory_storage(service)
+
+    seen_payloads: list = []
+
+    async def fake_gen(payload, model_id=""):
+        seen_payloads.append(payload)
+        return _make_png_bytes(1080, 1350, color=(20, 40, 80))
+
+    service.image_gen = MagicMock()
+    service.image_gen.generate = AsyncMock(side_effect=fake_gen)
+
+    # Both attempts fail slightly with readability_score=7.5 (minor typo)
+    service.gemini = MagicMock()
+    service.gemini.generate_structured = AsyncMock(
+        return_value=CreativePostQCResult(
+            passed=False,
+            spelling_ok=False,
+            text_fidelity_ok=False,
+            visual_richness_ok=True,
+            reference_fidelity_ok=True,
+            ui_artifacts_clean=True,
+            no_extra_text_ok=True,
+            readability_score=7.5,
+            issues=["Minor 1-letter plural mismatch"],
+            fix_instruction="Check exact spelling.",
+        )
+    )
+
+    ref_bytes = _make_png_bytes(100, 100, (12, 34, 56))
+    _, qc_dict = await service._generate_ai_image_with_qc(
+        generation_id="acre_retry_test",
+        slide_number=1,
+        prompt="Test prompt",
+        expected_texts=["Freshers Make"],
+        width=1080,
+        height=1350,
+        reference_mode="person",
+        reference_roles=["person"],
+        original_ref_bytes=[ref_bytes],
+    )
+
+    assert len(seen_payloads) == 2
+    # Crucial: Retry MUST keep exact same reference count (NO broken raw_bytes prepended!)
+    assert len(seen_payloads[0].reference_images_bytes) == 1
+    assert len(seen_payloads[1].reference_images_bytes) == 1
+    assert seen_payloads[1].reference_images_bytes[0] == ref_bytes
+    assert len(seen_payloads[1].reference_labels) == 1
+    # Best attempt saved gracefully with needs_review instead of discarding
+    assert qc_dict["qc_status"] == "needs_review"
+
+
+@pytest.mark.asyncio
+async def test_qc_error_returns_qc_skipped_not_silent_pass():
+    settings = get_settings().model_copy(update={"dev_mock_mode": False})
+    service = StrategistService(settings=settings)
+    service.gemini = MagicMock()
+    service.gemini.generate_structured = AsyncMock(side_effect=RuntimeError("API timeout"))
+
+    qc = await service._run_creative_vision_qc(
+        image_bytes=_make_png_bytes(100, 100, (0, 0, 0)),
+        expected_text_blocks=["Hello"],
+    )
+    assert qc.qc_status == "qc_skipped"
+    assert len(qc.issues) >= 1
+
+
+@pytest.mark.asyncio
+async def test_exact_recreate_skips_planner_and_slide_edit_updates_only_target(initialized_db):
+    settings = get_settings().model_copy(update={"dev_mock_mode": False})
+    service = StrategistService(settings=settings)
+    _attach_inmemory_storage(service)
+
+    service.gemini = MagicMock()
+    service.gemini.generate_structured = AsyncMock(
+        return_value=CreativePostQCResult(
+            passed=True,
+            spelling_ok=True,
+            text_fidelity_ok=True,
+            visual_richness_ok=True,
+            reference_fidelity_ok=True,
+            ui_artifacts_clean=True,
+            no_extra_text_ok=True,
+            readability_score=9.5,
+            issues=[],
+            fix_instruction="",
+        )
+    )
+    call_counter = {"n": 0}
+
+    async def fake_gen(payload, model_id=""):
+        call_counter["n"] += 1
+        return _make_png_bytes(1080, 1350, color=(50 + call_counter["n"] * 10, 70, 90))
+
+    service.image_gen = MagicMock()
+    service.image_gen.generate = AsyncMock(side_effect=fake_gen)
+
+    res = await service.create_exact_recreate_post(
+        reference_image_bytes=_make_png_bytes(200, 250, (10, 20, 30)),
+        reference_filename="ref.png",
+        instruction="Replace headline with Learn SQL",
+    )
+    assert res["generation_id"].startswith("acre_")
+    assert res["image_uri"].startswith("memory://")
+    # Planner LLM (AutonomousPostPlan) must NEVER be called during exact_recreate
+    assert service.gemini.generate_structured.await_count == 0
+
+    # Now edit slide 1 of that exact_recreate project
+    edited = await service.edit_or_regenerate_slide(
+        res["generation_id"], 1, instruction="Make background slightly warmer"
+    )
+    assert edited["generation_id"] == res["generation_id"]
+    assert edited["slide_number"] == 1
+    assert edited["image_uri"].startswith("memory://")
+    assert call_counter["n"] == 2

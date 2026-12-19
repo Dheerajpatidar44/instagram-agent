@@ -439,6 +439,53 @@ export function renderAutonomousPost(generationId: string) {
   });
 }
 
+export function exactRecreateSingleImage(params: {
+  reference_image: File;
+  instruction?: string;
+  caption?: string;
+}) {
+  const formData = new FormData();
+  formData.append("reference_image", params.reference_image);
+  if (params.instruction?.trim()) {
+    formData.append("instruction", params.instruction.trim());
+  }
+  if (params.caption?.trim()) {
+    formData.append("caption", params.caption.trim());
+  }
+  return apiRequest<{
+    generation_id: string;
+    image_uri: string;
+    qc_status: "passed" | "needs_review" | "qc_skipped";
+    qc_issues: string[];
+  }>("/api/dashboard/creator/exact-recreate", {
+    method: "POST",
+    body: formData,
+  });
+}
+
+export function editOrRegenerateSlide(
+  generationId: string,
+  slideNumber: number,
+  instruction?: string
+) {
+  return apiRequest<{
+    generation_id: string;
+    slide_number: number;
+    image_uri: string;
+    qc_status: "passed" | "needs_review" | "qc_skipped";
+    qc_issues: string[];
+  }>(
+    `/api/dashboard/creator/${encodeURIComponent(generationId)}/slides/${slideNumber}/edit`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        instruction: instruction?.trim() || undefined,
+      }),
+    }
+  );
+}
+
 export function repurposeGeneration(generationId: string, instruction?: string) {
   return apiRequest<{
     generation_id: string;

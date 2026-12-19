@@ -27,6 +27,7 @@ from app.schemas.comment_dm import (
 from app.schemas.poll import GeneratePollsRequest, TogglePollPostedRequest
 from app.schemas.strategist import (
     AutonomousIdeasRequest,
+    EditSlideImageRequest,
     RefineAutonomousDraftRequest,
     RepurposeGenerationRequest,
 )
@@ -780,6 +781,42 @@ async def render_autonomous_post(generation_id: str) -> dict[str, Any]:
         "rendered_count": len(urls),
         "image_uris": urls,
     }
+
+
+@router.post("/creator/exact-recreate")
+async def exact_recreate_single_image(
+    reference_image: UploadFile = File(...),
+    instruction: Optional[str] = Form(default=None),
+    caption: Optional[str] = Form(default=None),
+) -> dict[str, Any]:
+    """Directly recreate a single image from a reference image, skipping the separate planner LLM step."""
+    raw_ref = await reference_image.read()
+    if not raw_ref:
+        raise ValidationAppError("Please upload a reference image.")
+    if len(raw_ref) > 10 * 1024 * 1024:
+        raise ValidationAppError("Reference image must be under 10 MB.")
+    service = StrategistService(settings=get_settings())
+    return await service.create_exact_recreate_post(
+        reference_image_bytes=raw_ref,
+        reference_filename=reference_image.filename or "reference.png",
+        instruction=instruction,
+        caption=caption,
+    )
+
+
+@router.post("/creator/{generation_id}/slides/{slide_number}/edit")
+async def edit_or_regenerate_creator_slide(
+    generation_id: str,
+    slide_number: int,
+    body: Optional[EditSlideImageRequest] = None,
+) -> dict[str, Any]:
+    """Edit (with instruction) or cleanly regenerate a single slide without touching other slides."""
+    service = StrategistService(settings=get_settings())
+    return await service.edit_or_regenerate_slide(
+        generation_id=generation_id,
+        slide_number=slide_number,
+        instruction=body.instruction if body else None,
+    )
 
 
 @router.post("/generations/{generation_id}/repurpose")

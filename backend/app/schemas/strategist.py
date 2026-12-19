@@ -95,6 +95,9 @@ class CreativePostQCResult(BaseModel):
     text_fidelity_ok: bool
     visual_richness_ok: bool
     reference_fidelity_ok: bool
+    ui_artifacts_clean: bool = True
+    no_extra_text_ok: bool = True
+    qc_status: Literal["passed", "needs_review", "qc_skipped"] = "passed"
     readability_score: float = Field(..., ge=0.0, le=10.0)
     issues: list[str] = Field(default_factory=list)
     fix_instruction: str = Field(default="")
@@ -117,3 +120,22 @@ class RefineAutonomousDraftRequest(BaseModel):
 
 class RepurposeGenerationRequest(BaseModel):
     instruction: Optional[str] = Field(default=None, max_length=600)
+
+
+class EditSlideImageRequest(BaseModel):
+    instruction: Optional[str] = Field(default=None, max_length=1000)
+
+
+class ExactRecreateResponse(BaseModel):
+    generation_id: str
+    image_uri: str
+    qc_status: Literal["passed", "needs_review", "qc_skipped"] = "passed"
+    qc_issues: list[str] = Field(default_factory=list)
+
+
+class SlideEditResponse(BaseModel):
+    generation_id: str
+    slide_number: int
+    image_uri: str
+    qc_status: Literal["passed", "needs_review", "qc_skipped"] = "passed"
+    qc_issues: list[str] = Field(default_factory=list)
