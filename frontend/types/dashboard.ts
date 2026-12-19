@@ -155,6 +155,11 @@ export interface InsightsResponse {
     saves: number;
     shares: number;
   }>;
+  key_insights?: Array<{
+    icon: string;
+    headline: string;
+    detail: string;
+  }>;
   sync_warning?: string | null;
   last_synced_at?: string | null;
   domain_rankings: Array<{

@@ -6,11 +6,15 @@ import {
   Bookmark,
   ChevronLeft,
   ChevronRight,
+  Clock,
   ExternalLink,
   Eye,
+  Lightbulb,
   RefreshCw,
   RotateCcw,
   Share2,
+  Target,
+  TrendingUp,
   Users,
 } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
@@ -374,6 +378,51 @@ export default function InsightsPage() {
               <DeltaPill value={data.period_deltas?.shares_delta_pct} />
             </div>
           </div>
+
+          {/* Key Insights Card (100% Real Data-Backed, Zero Hardcoding) */}
+          {data.key_insights && data.key_insights.length > 0 && (
+            <div className="rounded-2xl border border-indigo-100 bg-indigo-50/40 p-5">
+              <div className="mb-3.5 flex items-center gap-2">
+                <Lightbulb className="h-4 w-4 text-indigo-600" />
+                <h2 className="text-sm font-bold text-slate-900">
+                  Key Insights{" "}
+                  <span className="font-normal text-slate-500">
+                    ({daysFilter > 0 ? `Last ${daysFilter} Days` : "All Time"})
+                  </span>
+                </h2>
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                {data.key_insights.map((ins, idx) => {
+                  const IconComp =
+                    ins.icon === "reach"
+                      ? TrendingUp
+                      : ins.icon === "saves"
+                        ? Bookmark
+                        : ins.icon === "topic"
+                          ? Target
+                          : ins.icon === "source"
+                            ? Users
+                            : Clock;
+                  const iconColor =
+                    ins.icon === "reach" ? "text-emerald-600" : "text-indigo-600";
+                  return (
+                    <div
+                      key={idx}
+                      className="flex items-start gap-2.5 rounded-xl border border-slate-200/80 bg-white p-3.5 shadow-2xs"
+                    >
+                      <IconComp className={`mt-0.5 h-4 w-4 shrink-0 ${iconColor}`} />
+                      <p className="text-xs leading-relaxed text-slate-700">
+                        <strong className="font-semibold text-slate-900">
+                          {ins.headline}
+                        </strong>{" "}
+                        {ins.detail}
+                      </p>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* 4 View Tabs */}
           <div className="flex flex-wrap items-center gap-2">

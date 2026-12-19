@@ -1277,6 +1277,185 @@ Return structured JSON matching _TopicTagBatch with exact `ig_media_id` and `top
             for v in sorted(trend_buckets.values(), key=lambda x: x["sort_key"])[-12:]
         ]
 
+        fmt_comp = {
+            fmt: _summarize_group(g_rows)
+            for fmt, g_rows in sorted(format_buckets.items())
+        }
+        src_comp = {
+            src: _summarize_group(g_rows)
+            for src, g_rows in sorted(source_buckets.items())
+        }
+
+        # Pure data-backed Key Insights (zero hardcoding, minimum sample guard >= 3)
+        key_insights: list[dict[str, str]] = []
+        fmt_labels = {
+            "reel": "Reels",
+            "carousel": "Carousels",
+            "image": "Single Images",
+            "video": "Videos",
+        }
+        eligible_fmts = [
+            (fmt, st)
+            for fmt, st in fmt_comp.items()
+            if fmt in ("reel", "carousel", "image") and int(st.get("count") or 0) >= 3
+        ]
+        if len(eligible_fmts) >= 2:
+            # 1. Reach winner
+            by_reach = sorted(
+                eligible_fmts, key=lambda x: float(x[1].get("avg_reach") or 0.0), reverse=True
+            )
+            top_r_fmt, top_r_st = by_reach[0]
+            sec_r_fmt, sec_r_st = by_reach[1]
+            top_r = float(top_r_st.get("avg_reach") or 0.0)
+            sec_r = float(sec_r_st.get("avg_reach") or 0.0)
+            if top_r > 0 and sec_r > 0:
+                pct_diff = round(((top_r - sec_r) / sec_r) * 100)
+                if pct_diff >= 5:
+                    key_insights.append(
+                        {
+                            "icon": "reach",
+                            "headline": f"{fmt_labels[top_r_fmt]} give {pct_diff}% higher reach",
+                            "detail": f"than {fmt_labels[sec_r_fmt].lower()} on average ({int(top_r):,} vs {int(sec_r):,}).",
+                        }
+                    )
+
+            # 2. Save rate winner
+            by_saves = sorted(
+                eligible_fmts,
+                key=lambda x: float(x[1].get("avg_save_rate_pct") or 0.0),
+                reverse=True,
+            )
+            top_s_fmt, top_s_st = by_saves[0]
+            sec_s_fmt, sec_s_st = by_saves[1]
+            top_s = float(top_s_st.get("avg_save_rate_pct") or 0.0)
+            sec_s = float(sec_s_st.get("avg_save_rate_pct") or 0.0)
+            if top_s > 0 and sec_s > 0:
+                mult = round(top_s / sec_s, 1)
+                if mult >= 1.1:
+                    key_insights.append(
+                        {
+                            "icon": "saves",
+                            "headline": f"{fmt_labels[top_s_fmt]} drive {mult}× higher saves",
+                            "detail": f"rate than {fmt_labels[sec_s_fmt].lower()} ({top_s}% vs {sec_s}%).",
+                        }
+                    )
+
+        # 3. Top topics by save rate (min 3 posts each)
+        eligible_topics = sorted(
+            [
+                t
+                for t in topic_breakdown
+                if int(t.get("post_count") or 0) >= 3
+                and float(t.get("save_rate_pct") or 0.0) > 0
+            ],
+            key=lambda x: float(x.get("save_rate_pct") or 0.0),
+            reverse=True,
+        )
+        if len(eligible_topics) >= 2:
+            t1, t2 = eligible_topics[0], eligible_topics[1]
+            key_insights.append(
+                {
+                    "icon": "topic",
+                    "headline": f"{t1['domain']} and {t2['domain']} topics",
+                    "detail": f"have the best save rate ({t1['save_rate_pct']}% & {t2['save_rate_pct']}%).",
+                }
+            )
+        elif len(eligible_topics) == 1:
+            t1 = eligible_topics[0]
+            key_insights.append(
+                {
+                    "icon": "topic",
+                    "headline": f"{t1['domain']} leads in save rate",
+                    "detail": f"at {t1['save_rate_pct']}% across {t1['post_count']} posts.",
+                }
+            )
+
+        # 4. AI Agent vs Manual comparison
+        ai_st = src_comp.get("ai_agent")
+        man_st = src_comp.get("manual")
+        if (
+            ai_st
+            and man_st
+            and int(ai_st.get("count") or 0) >= 3
+            and int(man_st.get("count") or 0) >= 3
+        ):
+            ai_sr = float(ai_st.get("avg_save_rate_pct") or 0.0)
+            man_sr = float(man_st.get("avg_save_rate_pct") or 0.0)
+            if man_sr > 0 and ai_sr != man_sr:
+                diff = round(((ai_sr - man_sr) / man_sr) * 100)
+                if diff >= 0:
+                    key_insights.append(
+                        {
+                            "icon": "source",
+                            "headline": f"AI Agent posts perform {diff}% better",
+                            "detail": f"in save rate compared to manual posts ({ai_sr}% vs {man_sr}%).",
+                        }
+                    )
+                else:
+                    key_insights.append(
+                        {
+                            "icon": "source",
+                            "headline": f"Manual posts lead by {abs(diff)}%",
+                            "detail": f"in save rate vs AI Agent posts ({man_sr}% vs {ai_sr}%).",
+                        }
+                    )
+        else:
+            ai_cnt = int((ai_st or {}).get("count") or 0)
+            key_insights.append(
+                {
+                    "icon": "source",
+                    "headline": "AI Agent vs Manual comparison building",
+                    "detail": f"Currently {ai_cnt} AI Agent post(s) tracked — need 3+ to compare fairly.",
+                }
+            )
+
+        # 5. Best posting window (IST 3-hour slots, min 3 posts)
+        ist_tz = timezone(timedelta(hours=5, minutes=30))
+        slot_reaches: dict[int, list[int]] = {}
+        all_reaches: list[int] = []
+        for r in metric_rows:
+            pub_dt = _pub_utc(r.published_at)
+            if pub_dt is None:
+                continue
+            r_reach = int(r.reach or 0)
+            if r_reach <= 0:
+                continue
+            ist_hour = pub_dt.astimezone(ist_tz).hour
+            slot_start = (ist_hour // 3) * 3
+            slot_reaches.setdefault(slot_start, []).append(r_reach)
+            all_reaches.append(r_reach)
+
+        eligible_slots = [
+            (slot, vals) for slot, vals in slot_reaches.items() if len(vals) >= 3
+        ]
+        if eligible_slots and all_reaches:
+            overall_avg = sum(all_reaches) / len(all_reaches)
+            best_slot, best_vals = max(
+                eligible_slots, key=lambda kv: sum(kv[1]) / len(kv[1])
+            )
+            best_avg = sum(best_vals) / len(best_vals)
+            if overall_avg > 0:
+                lift = round(((best_avg - overall_avg) / overall_avg) * 100)
+
+                def _fmt_hr(h: int) -> str:
+                    h24 = h % 24
+                    suffix = "AM" if h24 < 12 else "PM"
+                    h12 = h24 % 12 or 12
+                    return f"{h12} {suffix}"
+
+                slot_label = f"{_fmt_hr(best_slot)} – {_fmt_hr(best_slot + 3)} IST"
+                key_insights.append(
+                    {
+                        "icon": "time",
+                        "headline": f"Best posting window: {slot_label}",
+                        "detail": (
+                            f"({lift}% higher average reach across {len(best_vals)} posts)."
+                            if lift > 0
+                            else f"(consistent reach across {len(best_vals)} posts)."
+                        ),
+                    }
+                )
+
         return {
             "total_tracked": len(filtered),
             "total_synced_metrics": len(synced_rows),
@@ -1310,14 +1489,9 @@ Return structured JSON matching _TopicTagBatch with exact `ig_media_id` and `top
                 ),
                 "last_error": sync_state.last_error,
             },
-            "format_comparison": {
-                fmt: _summarize_group(g_rows)
-                for fmt, g_rows in sorted(format_buckets.items())
-            },
-            "source_comparison": {
-                src: _summarize_group(g_rows)
-                for src, g_rows in sorted(source_buckets.items())
-            },
+            "format_comparison": fmt_comp,
+            "source_comparison": src_comp,
+            "key_insights": key_insights,
             "domain_rankings": topic_breakdown,
             "top_posts_total": len(ranked_posts),
             "top_posts": [

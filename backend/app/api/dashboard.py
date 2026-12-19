@@ -555,6 +555,7 @@ async def get_insights(
         "sync_state": sync_state,
         "format_comparison": growth.get("format_comparison", {}),
         "source_comparison": growth.get("source_comparison", {}),
+        "key_insights": growth.get("key_insights", []),
         "domain_rankings": growth.get("domain_rankings", []),
         "top_posts_total": growth.get("top_posts_total", 0),
         "top_posts": [
