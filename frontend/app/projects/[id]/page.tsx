@@ -23,6 +23,7 @@ import { resolveApiUrl } from "@/lib/api/client";
 import {
   deleteGeneration,
   editLearningStory,
+  editOrRegenerateSlide,
   getCarouselDraft,
   getDownloadZipUrl,
   getGenerationResults,
@@ -247,6 +248,25 @@ function ProjectDetailContent() {
           return;
         }
         setMessage("Learning Story updated.");
+        await load();
+      } else if (generationId.startsWith("acre_")) {
+        const res = await editOrRegenerateSlide(
+          generationId,
+          activeSlide.slide_number,
+          slideInstruction
+        );
+        setSlideInstruction("");
+        if (res.qc_status === "needs_review" && res.qc_issues.length > 0) {
+          setMessage(
+            `Slide ${activeSlide.slide_number} updated (Needs Review: ${res.qc_issues.join("; ")})`
+          );
+        } else if (res.qc_status === "qc_skipped") {
+          setMessage(
+            `Slide ${activeSlide.slide_number} updated (Quality check skipped — please review visually).`
+          );
+        } else {
+          setMessage(`Slide ${activeSlide.slide_number} updated successfully!`);
+        }
         await load();
       } else {
         await regenerateSlide(

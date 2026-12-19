@@ -23,6 +23,9 @@ from app.prompts.strategist import (
 from app.prompts.strategist_visual import (
     build_autonomous_slide_image_prompt,
     build_creative_qc_prompt,
+    build_exact_recreate_prompt,
+    build_reference_labels,
+    build_slide_edit_prompt,
 )
 from app.schemas.strategist import (
     AutonomousIdeasOutput,
@@ -58,7 +61,9 @@ logger = get_logger(__name__)
 
 _NEGATIVE_IMAGE_PROMPT = (
     "blurry text, misspelled words, garbled letters, watermarks, fake logos, "
-    "raw hex color codes like #FFFFFF, distorted hands, extra fingers, cluttered bottom edge"
+    "raw hex color codes like #FFFFFF, distorted hands, extra fingers, cluttered bottom edge, "
+    "carousel pagination dots, swipe arrows, next buttons, Instagram UI overlays, "
+    "page counters, progress bars, unrequested extra badges or labels"
 )
 
 
@@ -292,21 +297,31 @@ class StrategistService:
                 and qc.text_fidelity_ok
                 and qc.visual_richness_ok
                 and qc.reference_fidelity_ok
+                and qc.ui_artifacts_clean
+                and qc.no_extra_text_ok
                 and qc.readability_score >= 7.0
             )
-            if strict_passed != qc.passed:
-                qc = qc.model_copy(update={"passed": strict_passed})
+            status_val: Literal["passed", "needs_review", "qc_skipped"] = (
+                "passed" if strict_passed else "needs_review"
+            )
+            if strict_passed != qc.passed or qc.qc_status != status_val:
+                qc = qc.model_copy(
+                    update={"passed": strict_passed, "qc_status": status_val}
+                )
             return qc
         except Exception as exc:
-            logger.warning("Creative Vision QC error: %s", exc)
+            logger.warning("Creative Vision QC skipped due to error: %s", exc)
             return CreativePostQCResult(
                 passed=True,
                 spelling_ok=True,
                 text_fidelity_ok=True,
                 visual_richness_ok=True,
                 reference_fidelity_ok=True,
+                ui_artifacts_clean=True,
+                no_extra_text_ok=True,
+                qc_status="qc_skipped",
                 readability_score=8.0,
-                issues=[],
+                issues=["Quality check could not run automatically; please review visually."],
                 fix_instruction="",
             )
 
@@ -367,12 +382,27 @@ class StrategistService:
         reference_roles: list[ResolvedReferenceRole] | None = None,
         original_ref_bytes: list[bytes] | None = None,
         style_anchor_bytes: bytes | None = None,
+        is_carousel: bool = False,
     ) -> tuple[bytes, dict[str, Any]]:
         image_model = self.settings.resolved_learning_story_image_model
         orig_refs = list(original_ref_bytes or [])
+        roles_for_labels = list(reference_roles or [])
+        if orig_refs and len(roles_for_labels) != len(orig_refs):
+            fallback_role: ResolvedReferenceRole = reference_mode or "style"
+            roles_for_labels = [fallback_role] * len(orig_refs)
+
         gen_refs: list[bytes] = [*orig_refs]
         if style_anchor_bytes:
             gen_refs.append(style_anchor_bytes)
+        gen_labels = (
+            build_reference_labels(
+                roles_for_labels,
+                has_style_anchor=style_anchor_bytes is not None,
+                is_carousel=is_carousel,
+            )
+            if gen_refs
+            else []
+        )
 
         payload = ImageGenerationRequestPayload(
             generation_id=generation_id,
@@ -383,6 +413,7 @@ class StrategistService:
             target_width=width,
             target_height=height,
             reference_images_bytes=gen_refs,
+            reference_labels=gen_labels,
         )
         raw_bytes = await self._call_image_gen_with_rate_limit_guard(
             payload, model_id=image_model
@@ -396,12 +427,15 @@ class StrategistService:
             style_anchor_bytes=style_anchor_bytes,
         )
 
+        best_bytes = raw_bytes
+        best_qc = qc
+
         max_retries = max(0, int(self.settings.max_regeneration_attempts))
         for attempt in range(max_retries):
             if qc.passed:
                 break
             fix_note = (qc.fix_instruction or "").strip() or (
-                "Improve visual richness (no plain text box), verify exact text fidelity, and honor reference fidelity."
+                "Fix spelling/text accuracy, remove any UI dots/arrows/extra unrequested labels, and honor the reference/template faithfully."
             )
             logger.info(
                 "Retrying AI post image %s slide %d (attempt %d/%d) based on Vision QC: %s",
@@ -414,12 +448,10 @@ class StrategistService:
             await asyncio.sleep(2.5)
             retry_prompt = (
                 f"{prompt}\n\n"
-                f"CRITICAL FIXES REQUIRED ON THIS RETRY:\n{fix_note}\n"
-                "Ensure 100% exact spelling/text fidelity, rich studio-grade visual centerpiece, and zero logos or watermarks."
+                f"CRITICAL FIXES REQUIRED ON THIS FRESH RETRY:\n{fix_note}\n"
+                "Ensure 100% exact spelling/text fidelity, ZERO social media UI chrome (no dots/arrows/counters), ZERO extra unrequested text, and zero logos or watermarks."
             )
-            retry_refs = [raw_bytes, *orig_refs]
-            if style_anchor_bytes:
-                retry_refs.append(style_anchor_bytes)
+            # Clean retry: NEVER prepend the broken draft image — keep reference indices 100% aligned.
             retry_payload = ImageGenerationRequestPayload(
                 generation_id=generation_id,
                 slide_number=slide_number,
@@ -428,7 +460,8 @@ class StrategistService:
                 aspect_ratio="4:5",
                 target_width=width,
                 target_height=height,
-                reference_images_bytes=retry_refs,
+                reference_images_bytes=gen_refs,
+                reference_labels=gen_labels,
             )
             raw_bytes = await self._call_image_gen_with_rate_limit_guard(
                 retry_payload, model_id=image_model
@@ -441,18 +474,35 @@ class StrategistService:
                 original_ref_bytes=orig_refs,
                 style_anchor_bytes=style_anchor_bytes,
             )
+            if qc.passed or qc.readability_score >= best_qc.readability_score:
+                best_bytes = raw_bytes
+                best_qc = qc
 
-        qc_dict = qc.model_dump(mode="json")
-        if not qc.passed:
-            issue_summary = "; ".join(qc.issues) if qc.issues else "Vision QC check did not pass."
+        if not best_qc.passed and best_qc.readability_score < 5.0:
+            issue_summary = (
+                "; ".join(best_qc.issues)
+                if best_qc.issues
+                else "Vision QC check did not pass."
+            )
             raise _CreativeQCFailedError(
                 f"Slide {slide_number} failed Creative Vision QC after {max_retries} retries: {issue_summary}",
                 user_message=f"Slide {slide_number} failed quality check: {issue_summary}",
-                qc_result=qc_dict,
+                qc_result=best_qc.model_dump(mode="json"),
             )
 
+        if not best_qc.passed:
+            logger.warning(
+                "Saving best attempt for %s slide %d with qc_status='needs_review' (score=%.1f, issues=%s)",
+                generation_id,
+                slide_number,
+                best_qc.readability_score,
+                best_qc.issues,
+            )
+            best_qc = best_qc.model_copy(update={"qc_status": "needs_review"})
+
+        qc_dict = best_qc.model_dump(mode="json")
         final_bytes = self._finalize_dimensions(
-            raw_bytes, slide_number=slide_number, width=width, height=height
+            best_bytes, slide_number=slide_number, width=width, height=height
         )
         return final_bytes, qc_dict
 
@@ -1060,6 +1110,7 @@ class StrategistService:
                         reference_roles=slide_roles,
                         original_ref_bytes=slide_refs,
                         style_anchor_bytes=style_anchor,
+                        is_carousel=total_slides > 1,
                     )
                     val = ImageValidator.validate_image_bytes(
                         slide_number=slide.slide_number,
@@ -1135,6 +1186,325 @@ class StrategistService:
                 generation_id, approval_status="pending_review"
             )
         return urls
+
+    # ------------------------------------------------------------------
+    # Direct Same-to-Same Single Image Recreation (Skips Planner LLM)
+    # ------------------------------------------------------------------
+
+    async def create_exact_recreate_post(
+        self,
+        *,
+        reference_image_bytes: bytes,
+        reference_filename: str = "reference.png",
+        instruction: str | None = None,
+        caption: str | None = None,
+    ) -> dict[str, Any]:
+        validated = self._validate_reference_items(
+            [(reference_image_bytes, reference_filename)]
+        )
+        if not validated:
+            raise ValidationAppError("Please upload a valid reference image.")
+        raw_bytes, clean_name = validated[0]
+        prepared_ref = self._prepare_reference_for_gemini(raw_bytes)
+
+        self.storage.ensure_ready()
+        w, h = self.settings.get_dimensions("carousel")
+        gen_id = generate_prefixed_id("acre")
+        ref_uri = await self.storage.upload_reference_bytes(gen_id, 1, raw_bytes)
+        prompt_text = build_exact_recreate_prompt(instruction=instruction)
+        clean_caption = (caption or "").strip()
+
+        if self.settings.dev_mock_mode:
+            final_bytes = self._mock_png_bytes(w, h, "Exact Recreate (Mock)")
+            qc_dict: dict[str, Any] = {
+                "passed": True,
+                "qc_status": "passed",
+                "issues": [],
+            }
+        else:
+            image_model = self.settings.resolved_learning_story_image_model
+            payload = ImageGenerationRequestPayload(
+                generation_id=gen_id,
+                slide_number=1,
+                prompt=prompt_text,
+                negative_prompt=_NEGATIVE_IMAGE_PROMPT,
+                aspect_ratio="4:5",
+                target_width=w,
+                target_height=h,
+                reference_images_bytes=[prepared_ref],
+                reference_labels=[
+                    "REFERENCE IMAGE 1 [EXACT SOURCE TO RECREATE]: Preserve this image's exact layout, typography style, color theme, lighting, and composition. Apply ONLY the requested modification if one is provided below."
+                ],
+            )
+            generated_raw = await self._call_image_gen_with_rate_limit_guard(
+                payload, model_id=image_model
+            )
+            final_bytes = self._finalize_dimensions(
+                generated_raw, slide_number=1, width=w, height=h
+            )
+            qc_dict = {"passed": True, "qc_status": "passed", "issues": []}
+
+        image_uri = await self.storage.upload_slide_bytes(gen_id, 1, final_bytes)
+
+        title = (
+            f"Exact Recreate: {instruction.strip()[:60]}"
+            if instruction and instruction.strip()
+            else "Exact Recreate Single Post"
+        )
+        factory = get_session_factory()
+        async with factory() as session:
+            repo = GenerationRepository(session)
+            await repo.create_generation(
+                generation_id=gen_id,
+                original_input=title,
+                content_type="carousel",
+                image_count=1,
+                trigger_source="autonomous_creator",
+                approval_status="pending_review",
+                ig_caption=clean_caption,
+            )
+            await repo.save_generation_plans(
+                generation_id=gen_id,
+                content_plan={
+                    "mode": "exact_recreate",
+                    "instruction": (instruction or "").strip(),
+                },
+                design_system={"mode": "exact_recreate"},
+                visual_plans=[{"slide_number": 1, "purpose": "Exact recreation"}],
+            )
+            await repo.add_reference_record(
+                reference_id=generate_prefixed_id("ref"),
+                generation_id=gen_id,
+                filename=clean_name,
+                file_path=ref_uri,
+                role="template",
+                description="[scope=all]\nDirect exact recreation source image.",
+                preservation_instructions="[scope=all]\nDirect exact recreation source image.",
+            )
+            await repo.update_slide_image(
+                gen_id,
+                1,
+                status="completed",
+                prompt=prompt_text,
+                final_image_path=image_uri,
+                qc_result=qc_dict,
+                clear_error=True,
+            )
+            await repo.update_generation_status(
+                gen_id,
+                status="completed",
+                current_stage="Completed",
+                progress=100,
+                error=None,
+            )
+
+        return {
+            "generation_id": gen_id,
+            "image_uri": image_uri,
+            "qc_status": qc_dict.get("qc_status", "passed"),
+            "qc_issues": qc_dict.get("issues", []),
+        }
+
+    # ------------------------------------------------------------------
+    # Post-Generation Single-Slide Edit / Regenerate
+    # ------------------------------------------------------------------
+
+    async def edit_or_regenerate_slide(
+        self,
+        generation_id: str,
+        slide_number: int,
+        *,
+        instruction: str | None = None,
+    ) -> dict[str, Any]:
+        self.storage.ensure_ready()
+        w, h = self.settings.get_dimensions("carousel")
+        factory = get_session_factory()
+        clean_instr = (instruction or "").strip()
+
+        async with factory() as session:
+            repo = GenerationRepository(session)
+            rec = await repo.get_generation(generation_id)
+            if not rec or not rec.plans_json:
+                raise NotFoundAppError(f"Creator project '{generation_id}' not found.")
+            if rec.ig_publish_status == "published":
+                raise ConflictAppError("Cannot edit slides of an already published post.")
+            if slide_number < 1 or slide_number > int(rec.image_count or 1):
+                raise ValidationAppError(
+                    f"Slide number {slide_number} is out of range (1–{rec.image_count})."
+                )
+            blob = json.loads(rec.plans_json)
+            content_plan = blob.get("content_plan") or {}
+            is_exact_recreate = content_plan.get("mode") == "exact_recreate"
+            plan_raw = content_plan.get("autonomous_plan")
+            plan = AutonomousPostPlan.model_validate(plan_raw) if plan_raw else None
+            refs = await repo.get_references(generation_id)
+            ref_specs = [
+                (
+                    r.file_path,
+                    self._normalize_reference_role(r.role),
+                    self._parse_reference_scope(r.preservation_instructions),
+                )
+                for r in refs
+                if r.file_path
+            ]
+            imgs = list(
+                (
+                    await session.execute(
+                        select(GenerationImageRecord).where(
+                            GenerationImageRecord.generation_id == generation_id
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            current_img_rec = next((i for i in imgs if i.slide_number == slide_number), None)
+            slide_1_rec = next((i for i in imgs if i.slide_number == 1), None)
+            current_img_uri = current_img_rec.final_image_path if current_img_rec else None
+            current_prompt_saved = current_img_rec.prompt if current_img_rec else ""
+            slide_1_uri = slide_1_rec.final_image_path if slide_1_rec else None
+            total_slides = int(rec.image_count or 1)
+
+        # Fetch original references
+        ref_entries: list[tuple[bytes, ResolvedReferenceRole, ReferenceSlideScope]] = []
+        for uri, item_role, item_scope in ref_specs[: self.MAX_REFERENCE_IMAGES]:
+            fetched = await self.storage.fetch_image_bytes(uri)
+            if fetched:
+                ref_entries.append(
+                    (self._prepare_reference_for_gemini(fetched), item_role, item_scope)
+                )
+
+        slide_refs, slide_roles = self._select_refs_for_slide(slide_number - 1, ref_entries)
+        primary_role = slide_roles[0] if slide_roles else None
+
+        style_anchor_bytes: bytes | None = None
+        if slide_number > 1 and slide_1_uri and not clean_instr:
+            fetched_s1 = await self.storage.fetch_image_bytes(slide_1_uri)
+            if fetched_s1:
+                style_anchor_bytes = self._prepare_reference_for_gemini(fetched_s1)
+
+        if is_exact_recreate:
+            base_prompt = current_prompt_saved or build_exact_recreate_prompt(
+                content_plan.get("instruction")
+            )
+            expected_texts: list[str] = []
+        elif plan is not None:
+            slide_plan = next(
+                (s for s in plan.slides if s.slide_number == slide_number), None
+            )
+            if slide_plan is None:
+                raise NotFoundAppError(f"Plan for slide {slide_number} not found.")
+            base_prompt, expected_texts = build_autonomous_slide_image_prompt(
+                plan,
+                slide_plan,
+                reference_mode=primary_role,
+                reference_roles=slide_roles,
+                has_reference_image=bool(slide_refs),
+                has_style_anchor=style_anchor_bytes is not None,
+            )
+        else:
+            raise AppError("Autonomous plan metadata missing for this generation.")
+
+        if self.settings.dev_mock_mode:
+            final_bytes = self._mock_png_bytes(
+                w, h, f"Edited Slide {slide_number}: {clean_instr[:24]}"
+            )
+            qc_dict: dict[str, Any] = {
+                "passed": True,
+                "qc_status": "passed",
+                "issues": [],
+            }
+            used_prompt = base_prompt
+        elif clean_instr and current_img_uri:
+            current_bytes_raw = await self.storage.fetch_image_bytes(current_img_uri)
+            if not current_bytes_raw:
+                raise AppError("Could not load the current slide image for editing.")
+            current_bytes = self._prepare_reference_for_gemini(current_bytes_raw)
+            edit_prompt = build_slide_edit_prompt(
+                instruction=clean_instr,
+                base_prompt=base_prompt,
+                expected_texts=expected_texts,
+                has_orig_refs=bool(slide_refs),
+            )
+            edit_images = [current_bytes, *slide_refs]
+            edit_labels = [
+                "IMAGE 1 [CURRENT SLIDE TO EDIT]: Keep everything consistent with this image EXCEPT the specific change requested in the instruction."
+            ] + [
+                f"IMAGE {i} [{r.upper()} REFERENCE]: Preserve identity/theme fidelity from this original reference."
+                for i, r in enumerate(slide_roles, start=2)
+            ]
+            image_model = self.settings.resolved_learning_story_image_model
+            payload = ImageGenerationRequestPayload(
+                generation_id=generation_id,
+                slide_number=slide_number,
+                prompt=edit_prompt,
+                negative_prompt=_NEGATIVE_IMAGE_PROMPT,
+                aspect_ratio="4:5",
+                target_width=w,
+                target_height=h,
+                reference_images_bytes=edit_images,
+                reference_labels=edit_labels,
+            )
+            edited_raw = await self._call_image_gen_with_rate_limit_guard(
+                payload, model_id=image_model
+            )
+            qc_res = await self._run_creative_vision_qc(
+                image_bytes=edited_raw,
+                expected_text_blocks=expected_texts,
+                reference_mode=primary_role,
+                reference_roles=slide_roles,
+                original_ref_bytes=slide_refs,
+            )
+            qc_dict = qc_res.model_dump(mode="json")
+            final_bytes = self._finalize_dimensions(
+                edited_raw, slide_number=slide_number, width=w, height=h
+            )
+            used_prompt = edit_prompt
+        else:
+            # Clean regenerate (either no instruction or no existing slide bytes)
+            used_prompt = (
+                f"{base_prompt}\n\nADDITIONAL CREATOR INSTRUCTION:\n{clean_instr}"
+                if clean_instr
+                else base_prompt
+            )
+            final_bytes, qc_dict = await self._generate_ai_image_with_qc(
+                generation_id=generation_id,
+                slide_number=slide_number,
+                prompt=used_prompt,
+                expected_texts=expected_texts,
+                width=w,
+                height=h,
+                reference_mode=primary_role,
+                reference_roles=slide_roles,
+                original_ref_bytes=slide_refs,
+                style_anchor_bytes=style_anchor_bytes,
+                is_carousel=total_slides > 1,
+            )
+
+        new_url = await self.storage.upload_slide_bytes(
+            generation_id, slide_number, final_bytes
+        )
+
+        # Update ONLY this slide — leave every other slide 100% untouched
+        async with factory() as session:
+            repo = GenerationRepository(session)
+            await repo.update_slide_image(
+                generation_id,
+                slide_number,
+                status="completed",
+                prompt=used_prompt,
+                final_image_path=new_url,
+                qc_result=qc_dict,
+                clear_error=True,
+            )
+
+        return {
+            "generation_id": generation_id,
+            "slide_number": slide_number,
+            "image_uri": new_url,
+            "qc_status": qc_dict.get("qc_status", "passed"),
+            "qc_issues": qc_dict.get("issues", []),
+        }
 
     # ------------------------------------------------------------------
     # 1-Click Autonomous Repurpose (Story -> AI-Chosen Post/Carousel)

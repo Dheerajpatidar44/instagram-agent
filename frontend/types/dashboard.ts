@@ -490,3 +490,20 @@ export interface CommentDmActivityResponse {
   total_items: number;
   items: CommentDmDeliveryItem[];
 }
+
+export type CreativeQCStatus = "passed" | "needs_review" | "qc_skipped";
+
+export interface ExactRecreateResponse {
+  generation_id: string;
+  image_uri: string;
+  qc_status: CreativeQCStatus;
+  qc_issues: string[];
+}
+
+export interface SlideEditResponse {
+  generation_id: string;
+  slide_number: number;
+  image_uri: string;
+  qc_status: CreativeQCStatus;
+  qc_issues: string[];
+}

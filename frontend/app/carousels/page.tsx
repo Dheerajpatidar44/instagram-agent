@@ -19,6 +19,7 @@ import {
   createAutonomousDraft,
   createCarouselDraft,
   editCarouselScript,
+  exactRecreateSingleImage,
   proposeAutonomousIdeas,
   refineAutonomousDraft,
   regenerateCarouselDraft,
@@ -88,6 +89,7 @@ export default function CarouselsPage() {
   const [activeDraft, setActiveDraft] = useState<ActiveDraft | null>(null);
   const [refineInstruction, setRefineInstruction] = useState("");
   const [loading, setLoading] = useState(false);
+  const [recreating, setRecreating] = useState(false);
   const [refining, setRefining] = useState(false);
   const [rendering, setRendering] = useState(false);
 
@@ -279,6 +281,33 @@ export default function CarouselsPage() {
       );
     } finally {
       setRefining(false);
+    }
+  }
+
+  async function handleExactRecreate() {
+    if (referenceItems.length === 0) {
+      showToast("Please upload a reference image first.", "error");
+      return;
+    }
+    setRecreating(true);
+    try {
+      const res = await exactRecreateSingleImage({
+        reference_image: referenceItems[0].file,
+        instruction: topicInput.trim() || undefined,
+      });
+      showToast(
+        res.qc_status === "needs_review"
+          ? "Image recreated (please review visually)."
+          : "Same-to-same image created!",
+        "success"
+      );
+      router.push(`/projects/${res.generation_id}`);
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Exact recreation failed.",
+        "error"
+      );
+      setRecreating(false);
     }
   }
 
@@ -489,9 +518,25 @@ export default function CarouselsPage() {
             </div>
           )}
 
+          {selectedMedium === "single_post" && referenceItems.length === 1 && (
+            <button
+              type="button"
+              onClick={handleExactRecreate}
+              disabled={loading || rendering || recreating}
+              className="inline-flex items-center justify-center gap-2 rounded-xl border border-indigo-300 bg-indigo-50 px-4 py-2.5 text-sm font-semibold text-indigo-700 transition hover:bg-indigo-100 disabled:opacity-60"
+            >
+              {recreating ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Wand2 className="h-4 w-4" />
+              )}
+              {recreating ? "Recreating..." : "Same-to-Same Image"}
+            </button>
+          )}
+
           <button
             type="submit"
-            disabled={loading || rendering}
+            disabled={loading || rendering || recreating}
             className="inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-slate-800 disabled:opacity-60"
           >
             {loading ? (
