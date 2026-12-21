@@ -380,7 +380,6 @@ async def test_active_only_3_level_filter_and_period_override(initialized_db):
             {"ad_id": "a_win", "hook_rate_pct": 14.0, "hold_rate_pct": 40.0, "video_3s_views": 700},
         ],
         currency="INR",
-        target_cpl=100.0,
         min_sample_spend=500.0,
     )
     codes = {v["verdict"] for v in verdicts}
@@ -403,7 +402,6 @@ async def test_active_only_3_level_filter_and_period_override(initialized_db):
             {"ad_id": "a_awr", "hook_rate_pct": 28.0, "hold_rate_pct": 35.0, "video_3s_views": 140000}
         ],
         currency="INR",
-        target_cpl=100.0,
         min_sample_spend=500.0,
     )
     assert len(awr_verdicts) == 1
@@ -428,7 +426,6 @@ async def test_active_only_3_level_filter_and_period_override(initialized_db):
         ],
         active_videos=[],
         currency="INR",
-        target_cpl=100.0,
         min_sample_spend=500.0,
     )
     assert paused_verdicts == []

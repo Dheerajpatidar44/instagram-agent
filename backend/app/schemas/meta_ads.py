@@ -36,11 +36,6 @@ class TriggerMetaAdsSyncRequest(BaseModel):
     sync_type: Literal["incremental", "backfill"] = "incremental"
 
 
-class UpdateMetaAccountTargetsRequest(BaseModel):
-    target_cpl: float = Field(..., ge=0.0, le=1_000_000.0)
-    min_sample_spend: float = Field(..., ge=0.0, le=10_000_000.0)
-
-
 class MetaTrendPoint(BaseModel):
     date: str
     spend: float = 0.0
@@ -234,7 +229,6 @@ class MetaActiveDashboardResponse(BaseModel):
     since: str
     until: str
     configured: bool = False
-    target_cpl: float = 0.0
     min_sample_spend: float = 500.0
     total_spend: float = 0.0
     total_impressions: int = 0

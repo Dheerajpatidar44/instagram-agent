@@ -216,7 +216,6 @@ export interface MetaActiveDashboardResponse {
   since: string;
   until: string;
   configured: boolean;
-  target_cpl: number;
   min_sample_spend: number;
   total_spend: number;
   total_impressions: number;

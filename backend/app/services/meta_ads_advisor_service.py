@@ -14,13 +14,13 @@ def generate_active_ad_suggestions(
     active_ads: list[dict[str, Any]],
     active_videos: list[dict[str, Any]],
     currency: str = "INR",
-    target_cpl: float = 0.0,
     min_sample_spend: float = 500.0,
 ) -> list[dict[str, Any]]:
     """Produce exactly ONE actionable suggestion card per currently ACTIVE ad.
 
     - Skips already PAUSED ads.
     - Combines multiple signals (e.g. Scale Winner + Fix Hook) onto the same card.
+    - Derives benchmark CPL automatically from active lead-objective median CPL.
     - Evaluates Awareness/Reach campaigns on CPM/Reach/Hook/Hold instead of lead count.
     """
     sym = _sym(currency)
@@ -45,11 +45,7 @@ def generate_active_ad_suggestions(
         and float(a["cpl"]) > 0
         and int(a.get("leads") or 0) >= 1
     ]
-    benchmark_cpl = (
-        float(target_cpl)
-        if target_cpl and target_cpl > 0
-        else (statistics.median(positive_cpls) if positive_cpls else 0.0)
-    )
+    benchmark_cpl = statistics.median(positive_cpls) if positive_cpls else 0.0
 
     suggestions: list[dict[str, Any]] = []
     video_by_ad = {v["ad_id"]: v for v in active_videos}

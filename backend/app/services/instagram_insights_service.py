@@ -891,10 +891,31 @@ class InstagramInsightsService:
 
                 refreshed_rows: list[dict[str, Any]] = []
                 all_milestones: list[dict[str, Any]] = []
+                deleted_media_ids: list[str] = []
                 for row in due_rows:
                     u_row, m_list = await _refresh_one(row)
+                    err_txt = str(u_row.get("last_sync_error") or "").lower()
+                    if "does not exist" in err_txt:
+                        deleted_media_ids.append(row.ig_media_id)
+                        continue
                     refreshed_rows.append(u_row)
                     all_milestones.extend(m_list)
+
+                if deleted_media_ids:
+                    from sqlalchemy import delete as sa_delete
+
+                    async with factory() as session:
+                        await session.execute(
+                            sa_delete(InstagramInsightSnapshot).where(
+                                InstagramInsightSnapshot.ig_media_id.in_(deleted_media_ids)
+                            )
+                        )
+                        await session.commit()
+                    logger.info(
+                        "Pruned %d deleted/archived Instagram insight row(s): %s",
+                        len(deleted_media_ids),
+                        deleted_media_ids,
+                    )
 
                 if refreshed_rows:
                     async with factory() as session:

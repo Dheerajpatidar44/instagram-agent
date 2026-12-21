@@ -16,7 +16,6 @@ from app.schemas.meta_ads import (
     MetaSyncRunRow,
     MetaSyncStatusResponse,
     TriggerMetaAdsSyncRequest,
-    UpdateMetaAccountTargetsRequest,
 )
 from app.services.meta_ads_advisor_service import generate_active_ad_suggestions
 from app.services.meta_ads_client import MetaAdsClient
@@ -196,10 +195,16 @@ async def get_active_meta_ads_dashboard(
     total_impressions = sum(int(c.get("impressions") or 0) for c in active_campaigns)
     total_reach = sum(int(c.get("reach") or 0) for c in active_campaigns)
     total_leads = sum(int(c.get("leads") or 0) for c in active_campaigns)
-    avg_cpl = round(total_spend / total_leads, 2) if total_leads > 0 else None
+    # Compute Avg. CPL accurately using ONLY lead-objective campaigns (exclude Awareness spend!)
+    lead_camp_spend = sum(
+        float(c.get("spend") or 0.0)
+        for c in active_campaigns
+        if str(c.get("objective") or "").upper()
+        not in ("OUTCOME_AWARENESS", "OUTCOME_REACH", "BRAND_AWARENESS")
+    )
+    avg_cpl = round(lead_camp_spend / total_leads, 2) if total_leads > 0 else None
 
     currency = selected_acct.currency if selected_acct else "INR"
-    target_cpl = float(selected_acct.target_cpl or 0.0) if selected_acct else float(settings.meta_ads_target_cpl or 0.0)
     min_sample_spend = float(selected_acct.min_sample_spend or 500.0) if selected_acct else float(settings.meta_ads_min_sample_spend or 500.0)
 
     suggestions = generate_active_ad_suggestions(
@@ -207,7 +212,6 @@ async def get_active_meta_ads_dashboard(
         active_ads=active_ads,
         active_videos=active_videos,
         currency=currency,
-        target_cpl=target_cpl,
         min_sample_spend=min_sample_spend,
     )
 
@@ -218,7 +222,6 @@ async def get_active_meta_ads_dashboard(
         since=start_str,
         until=end_str,
         configured=settings.has_meta_ads_config,
-        target_cpl=target_cpl,
         min_sample_spend=min_sample_spend,
         total_spend=total_spend,
         total_impressions=total_impressions,
@@ -356,24 +359,6 @@ async def get_meta_video_analytics(
         offset=offset,
     )
     return {"total": total, "items": items}
-
-
-@router.patch("/accounts/{account_id}/targets", response_model=MetaAccountSummary)
-async def update_meta_account_targets(
-    account_id: str,
-    body: UpdateMetaAccountTargetsRequest,
-    session: AsyncSession = Depends(get_db_session),
-) -> MetaAccountSummary:
-    """Update configurable business targets (target CPL and minimum sample spend)."""
-    repo = MetaAdsRepository(session)
-    updated = await repo.update_account_targets(
-        account_id,
-        target_cpl=body.target_cpl,
-        min_sample_spend=body.min_sample_spend,
-    )
-    if not updated:
-        raise NotFoundAppError(f"Meta Ad Account '{account_id}' not found.")
-    return _serialize_account(updated)
 
 
 @router.get("/sync-runs")
