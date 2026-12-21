@@ -570,3 +570,267 @@ class CommentDmDeliveryRecord(Base):
     )
 
     rule: Mapped[CommentDmRuleRecord] = relationship(back_populates="deliveries")
+
+
+# ---------------------------------------------------------------------------
+# Meta Marketing API (Ads Analyzer — V1 Read-Only Analytics Tables)
+# ---------------------------------------------------------------------------
+
+
+class MetaAdAccountRecord(Base):
+    """Stores connected Meta Ad Account metadata, business targets, and sync state."""
+
+    __tablename__ = "meta_ad_accounts"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)  # e.g. act_1234567890
+    name: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    currency: Mapped[str] = mapped_column(String(16), default="INR", nullable=False)
+    timezone_name: Mapped[str] = mapped_column(
+        String(64), default="Asia/Kolkata", nullable=False
+    )
+    account_status: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    target_cpl: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    min_sample_spend: Mapped[float] = mapped_column(Float, default=500.0, nullable=False)
+    automation_level: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    sync_status: Mapped[str] = mapped_column(String(24), default="idle", nullable=False)
+    backfill_completed: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False
+    )
+    last_api_usage_pct: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    rate_limit_reset_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_synced_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+
+
+class MetaCampaignRecord(Base):
+    """Stores cached Meta Ads Campaign metadata."""
+
+    __tablename__ = "meta_campaigns"
+    __table_args__ = (
+        Index("ix_meta_campaigns_acct_status", "account_id", "effective_status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    account_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("meta_ad_accounts.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    objective: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="", nullable=False)
+    effective_status: Mapped[str] = mapped_column(String(32), default="", nullable=False)
+    daily_budget: Mapped[float | None] = mapped_column(Float, nullable=True)
+    lifetime_budget: Mapped[float | None] = mapped_column(Float, nullable=True)
+    start_time: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    stop_time: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+
+
+class MetaAdSetRecord(Base):
+    """Stores cached Meta Ads Ad Set metadata."""
+
+    __tablename__ = "meta_ad_sets"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    account_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("meta_ad_accounts.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    campaign_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("meta_campaigns.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="", nullable=False)
+    effective_status: Mapped[str] = mapped_column(String(32), default="", nullable=False)
+    optimization_goal: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    bid_strategy: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    daily_budget: Mapped[float | None] = mapped_column(Float, nullable=True)
+    lifetime_budget: Mapped[float | None] = mapped_column(Float, nullable=True)
+    attribution_spec_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    targeting_summary_json: Mapped[str] = mapped_column(
+        Text, default="{}", nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+
+
+class MetaAdRecord(Base):
+    """Stores cached Meta individual Ad & creative metadata."""
+
+    __tablename__ = "meta_ads"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    account_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("meta_ad_accounts.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    campaign_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("meta_campaigns.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    adset_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("meta_ad_sets.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="", nullable=False)
+    effective_status: Mapped[str] = mapped_column(String(32), default="", nullable=False)
+    creative_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    video_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    creative_format: Mapped[str] = mapped_column(
+        String(24), default="unknown", nullable=False
+    )
+    thumbnail_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ad_copy_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cta_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
+    )
+
+
+class MetaAdInsightsDailyRecord(Base):
+    """Stores daily performance insights across campaign, adset, and ad levels."""
+
+    __tablename__ = "meta_ad_insights_daily"
+    __table_args__ = (
+        UniqueConstraint(
+            "account_id",
+            "entity_level",
+            "entity_id",
+            "date_start",
+            name="uq_meta_ad_insights_daily",
+        ),
+        Index(
+            "ix_meta_ad_insights_acct_level_date",
+            "account_id",
+            "entity_level",
+            "date_start",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    account_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("meta_ad_accounts.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    entity_level: Mapped[str] = mapped_column(String(16), nullable=False)
+    entity_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    date_start: Mapped[str] = mapped_column(String(10), index=True, nullable=False)
+    spend: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    impressions: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    reach: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    frequency: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    cpm: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    cpc: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    ctr: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    clicks: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    link_clicks: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    landing_page_views: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    leads: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    messaging_conversations: Mapped[int] = mapped_column(
+        Integer, default=0, nullable=False
+    )
+    actions_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    fetched_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+
+
+class MetaVideoInsightsDailyRecord(Base):
+    """Stores daily video performance metrics & retention play curve per ad."""
+
+    __tablename__ = "meta_video_insights_daily"
+    __table_args__ = (
+        UniqueConstraint("ad_id", "date_start", name="uq_meta_video_insights_daily"),
+    )
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    account_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("meta_ad_accounts.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    ad_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("meta_ads.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    date_start: Mapped[str] = mapped_column(String(10), index=True, nullable=False)
+    video_plays: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    video_3s_views: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    thruplays: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    p25: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    p50: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    p75: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    p95: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    p100: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    avg_watch_time_sec: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    hook_rate_pct: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    hold_rate_pct: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    completion_rate_pct: Mapped[float] = mapped_column(
+        Float, default=0.0, nullable=False
+    )
+    play_curve_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    fetched_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+
+
+class MetaSyncRunRecord(Base):
+    """Audit log for Meta Ads background and manual sync jobs."""
+
+    __tablename__ = "meta_sync_runs"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    account_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("meta_ad_accounts.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    sync_type: Mapped[str] = mapped_column(String(24), default="incremental", nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="running", nullable=False)
+    records_upserted: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    api_usage_pct: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )

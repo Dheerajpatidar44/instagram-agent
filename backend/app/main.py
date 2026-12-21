@@ -11,6 +11,7 @@ from app.api.automation import router as automation_router
 from app.api.dashboard import router as dashboard_router
 from app.api.generations import router as generations_router
 from app.api.images import router as images_router
+from app.api.meta_ads import router as meta_ads_router
 from app.api.webhooks import router as webhooks_router
 from app.config import get_settings
 from app.database.session import init_db
@@ -24,8 +25,9 @@ from app.workers.dm_reminder_worker import get_dm_reminder_worker
 from app.workers.insights_sync_worker import get_insights_sync_worker
 from app.workers.job_manager import get_job_manager
 from app.workers.learning_story_scheduler import get_learning_story_scheduler
+from app.workers.meta_ads_sync_worker import get_meta_ads_sync_worker
 from app.workers.scheduled_publish_worker import get_scheduled_publish_worker
- 
+  
 setup_logging()
 logger = get_logger(__name__)
 
@@ -41,6 +43,7 @@ async def lifespan(_app: FastAPI):
     insights_worker = get_insights_sync_worker(settings)
     dm_reminder_worker = get_dm_reminder_worker(settings)
     comment_dm_worker = get_comment_dm_worker(settings)
+    meta_ads_worker = get_meta_ads_sync_worker(settings)
     telegram_bot.start_polling()
     scheduler.start()
     learning_scheduler.start()
@@ -48,6 +51,7 @@ async def lifespan(_app: FastAPI):
     insights_worker.start()
     dm_reminder_worker.start()
     comment_dm_worker.start()
+    meta_ads_worker.start()
     logger.info(
         "Instagram AI Image Generation Agent started (dev_mock_mode=%s, auth_mode=%s, cloudinary=%s, telegram=%s, instagram=%s, scheduler=%s, text_model=%s, image_model=%s)",
         settings.dev_mock_mode,
@@ -60,6 +64,7 @@ async def lifespan(_app: FastAPI):
         settings.image_model,
     )
     yield
+    await meta_ads_worker.shutdown()
     await comment_dm_worker.shutdown()
     await dm_reminder_worker.shutdown()
     await insights_worker.shutdown()
@@ -138,6 +143,7 @@ def create_app() -> FastAPI:
     app.include_router(generations_router)
     app.include_router(images_router)
     app.include_router(automation_router)
+    app.include_router(meta_ads_router)
     app.include_router(webhooks_router)
     return app
 

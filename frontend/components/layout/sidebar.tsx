@@ -11,6 +11,7 @@ import {
   Layers,
   Lightbulb,
   LogOut,
+  Megaphone,
   MessageSquare,
   Send,
   Sparkles,
@@ -28,6 +29,7 @@ export const NAV_ITEMS = [
   { href: "/insights", label: "Insights", icon: BarChart3 },
   { href: "/dm-automation", label: "DM Automation", icon: Send },
   { href: "/comments", label: "Comment-to-DM", icon: MessageSquare },
+  { href: "/meta-ads", label: "Meta Ads", icon: Megaphone },
 ];
 
 interface SidebarProps {
