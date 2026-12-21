@@ -254,6 +254,25 @@ class Settings(BaseSettings):
         default=10, ge=3, le=300, alias="COMMENT_DM_POLL_INTERVAL_SECONDS"
     )
 
+    # Meta Marketing API (Ads Analyzer — separate from Instagram Login IGAA token)
+    meta_ads_enabled: bool = Field(default=False, alias="META_ADS_ENABLED")
+    meta_ads_access_token: str = Field(default="", alias="META_ADS_ACCESS_TOKEN")
+    meta_ads_ad_account_ids: str = Field(default="", alias="META_ADS_AD_ACCOUNT_IDS")
+    meta_ads_api_version: str = Field(default="v22.0", alias="META_ADS_API_VERSION")
+    meta_ads_sync_interval_minutes: int = Field(
+        default=60, ge=10, le=1440, alias="META_ADS_SYNC_INTERVAL_MINUTES"
+    )
+    meta_ads_backfill_days: int = Field(
+        default=90, ge=7, le=365, alias="META_ADS_BACKFILL_DAYS"
+    )
+    meta_ads_target_cpl: float = Field(default=0.0, ge=0.0, alias="META_ADS_TARGET_CPL")
+    meta_ads_min_sample_spend: float = Field(
+        default=500.0, ge=0.0, alias="META_ADS_MIN_SAMPLE_SPEND"
+    )
+    meta_ads_automation_level: int = Field(
+        default=1, ge=1, le=3, alias="META_ADS_AUTOMATION_LEVEL"
+    )
+
     # Admin Dashboard Login-Only Auth Settings (optional; Telegram bot unaffected)
     admin_username: str = Field(default="", alias="ADMIN_USERNAME")
     admin_password: str = Field(default="", alias="ADMIN_PASSWORD")
@@ -347,6 +366,32 @@ class Settings(BaseSettings):
             if part.strip()
         ]
         return ids[0] if ids else ""
+
+    @property
+    def parsed_meta_ad_account_ids(self) -> list[str]:
+        """Normalize comma-separated Meta Ad Account IDs to 'act_<id>' format."""
+        result: list[str] = []
+        for raw in (self.meta_ads_ad_account_ids or "").split(","):
+            cleaned = raw.strip()
+            if not cleaned:
+                continue
+            if cleaned.startswith("act_"):
+                result.append(cleaned)
+            elif cleaned.isdigit():
+                result.append(f"act_{cleaned}")
+            else:
+                result.append(f"act_{cleaned}")
+        return result
+
+    @property
+    def has_meta_ads_config(self) -> bool:
+        """True when a non-IGAA Meta Marketing API token and >=1 Ad Account ID are set."""
+        token = normalize_instagram_access_token(self.meta_ads_access_token)
+        if not token or token == "YOUR_META_ADS_ACCESS_TOKEN":
+            return False
+        if is_instagram_login_token(token):
+            return False
+        return bool(self.parsed_meta_ad_account_ids)
 
     @property
     def has_instagram_config(self) -> bool:
