@@ -161,6 +161,100 @@ async def init_db() -> None:
                 text("ALTER TABLE news_items ADD COLUMN image_url TEXT")
             )
 
+        ts_type = (
+            "TIMESTAMP WITH TIME ZONE"
+            if conn.dialect.name == "postgresql"
+            else "TIMESTAMP"
+        )
+        ig_cols = await conn.run_sync(
+            lambda sync_conn: {
+                col["name"] for col in inspect(sync_conn).get_columns("ig_post_metrics")
+            }
+        )
+        ig_migrations = {
+            "normalized_format": "VARCHAR(24) NOT NULL DEFAULT 'carousel'",
+            "source_origin": "VARCHAR(24) NOT NULL DEFAULT 'unknown'",
+            "domain_override": "VARCHAR(64)",
+            "topic_classified_by": "VARCHAR(24) NOT NULL DEFAULT 'keyword'",
+            "thumbnail_url": "TEXT",
+            "next_refresh_at": ts_type,
+            "last_sync_error": "TEXT",
+        }
+        for col_name, col_ddl in ig_migrations.items():
+            if ig_cols and col_name not in ig_cols:
+                await conn.execute(
+                    text(f"ALTER TABLE ig_post_metrics ADD COLUMN {col_name} {col_ddl}")
+                )
+
+        sync_cols = await conn.run_sync(
+            lambda sync_conn: {
+                col["name"] for col in inspect(sync_conn).get_columns("ig_insight_sync_state")
+            }
+        )
+        sync_migrations = {
+            "followers_count": "INTEGER NOT NULL DEFAULT 0",
+            "ig_media_count": "INTEGER NOT NULL DEFAULT 0",
+        }
+        for col_name, col_ddl in sync_migrations.items():
+            if sync_cols and col_name not in sync_cols:
+                await conn.execute(
+                    text(f"ALTER TABLE ig_insight_sync_state ADD COLUMN {col_name} {col_ddl}")
+                )
+
+        auto_dm_cols = await conn.run_sync(
+            lambda sync_conn: {
+                col["name"] for col in inspect(sync_conn).get_columns("auto_dm_settings")
+            }
+        )
+        for col_name in ("welcome_buttons_json", "reminder_buttons_json"):
+            if auto_dm_cols and col_name not in auto_dm_cols:
+                await conn.execute(
+                    text(f"ALTER TABLE auto_dm_settings ADD COLUMN {col_name} TEXT NOT NULL DEFAULT '[]'")
+                )
+
+        for tbl_name in ("auto_dm_user_states", "auto_dm_activity_logs"):
+            tbl_cols = await conn.run_sync(
+                lambda sync_conn, t=tbl_name: {
+                    col["name"] for col in inspect(sync_conn).get_columns(t)
+                }
+            )
+            if tbl_cols and "sender_name" not in tbl_cols:
+                await conn.execute(
+                    text(f"ALTER TABLE {tbl_name} ADD COLUMN sender_name VARCHAR(128)")
+                )
+
+        cdm_rule_cols = await conn.run_sync(
+            lambda sync_conn: {
+                col["name"] for col in inspect(sync_conn).get_columns("comment_dm_rules")
+            }
+        )
+        if cdm_rule_cols:
+            if "public_reply_enabled" not in cdm_rule_cols:
+                await conn.execute(
+                    text("ALTER TABLE comment_dm_rules ADD COLUMN public_reply_enabled BOOLEAN NOT NULL DEFAULT FALSE")
+                )
+            if "public_reply_messages_json" not in cdm_rule_cols:
+                await conn.execute(
+                    text("ALTER TABLE comment_dm_rules ADD COLUMN public_reply_messages_json TEXT NOT NULL DEFAULT '[]'")
+                )
+
+        cdm_del_cols = await conn.run_sync(
+            lambda sync_conn: {
+                col["name"] for col in inspect(sync_conn).get_columns("comment_dm_deliveries")
+            }
+        )
+        cdm_del_migrations = {
+            "public_reply_snapshot": "TEXT",
+            "public_reply_status": "VARCHAR(32) NOT NULL DEFAULT 'none'",
+            "public_reply_id": "VARCHAR(256)",
+            "public_reply_error": "TEXT",
+        }
+        for col_name, col_ddl in cdm_del_migrations.items():
+            if cdm_del_cols and col_name not in cdm_del_cols:
+                await conn.execute(
+                    text(f"ALTER TABLE comment_dm_deliveries ADD COLUMN {col_name} {col_ddl}")
+                )
+
 
 async def get_db_session() -> AsyncGenerator[AsyncSession, None]:
     """FastAPI dependency yielding an async database session."""

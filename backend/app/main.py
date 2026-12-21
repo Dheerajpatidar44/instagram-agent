@@ -6,16 +6,22 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.api.auth import router as auth_router
 from app.api.automation import router as automation_router
+from app.api.dashboard import router as dashboard_router
 from app.api.generations import router as generations_router
 from app.api.images import router as images_router
+from app.api.webhooks import router as webhooks_router
 from app.config import get_settings
 from app.database.session import init_db
 from app.schemas.generation import HealthResponse
 from app.services.telegram_bot_service import get_telegram_bot_service
 from app.utils.errors import AppError
 from app.utils.logging import get_logger, setup_logging
+from app.workers.comment_dm_worker import get_comment_dm_worker
 from app.workers.daily_news_scheduler import get_daily_news_scheduler
+from app.workers.dm_reminder_worker import get_dm_reminder_worker
+from app.workers.insights_sync_worker import get_insights_sync_worker
 from app.workers.job_manager import get_job_manager
 from app.workers.learning_story_scheduler import get_learning_story_scheduler
 from app.workers.scheduled_publish_worker import get_scheduled_publish_worker
@@ -32,10 +38,16 @@ async def lifespan(_app: FastAPI):
     scheduler = get_daily_news_scheduler(settings)
     learning_scheduler = get_learning_story_scheduler(settings)
     publish_worker = get_scheduled_publish_worker(settings)
+    insights_worker = get_insights_sync_worker(settings)
+    dm_reminder_worker = get_dm_reminder_worker(settings)
+    comment_dm_worker = get_comment_dm_worker(settings)
     telegram_bot.start_polling()
     scheduler.start()
     learning_scheduler.start()
     publish_worker.start()
+    insights_worker.start()
+    dm_reminder_worker.start()
+    comment_dm_worker.start()
     logger.info(
         "Instagram AI Image Generation Agent started (dev_mock_mode=%s, auth_mode=%s, cloudinary=%s, telegram=%s, instagram=%s, scheduler=%s, text_model=%s, image_model=%s)",
         settings.dev_mock_mode,
@@ -48,6 +60,9 @@ async def lifespan(_app: FastAPI):
         settings.image_model,
     )
     yield
+    await comment_dm_worker.shutdown()
+    await dm_reminder_worker.shutdown()
+    await insights_worker.shutdown()
     await publish_worker.shutdown()
     await learning_scheduler.shutdown()
     await scheduler.shutdown()
@@ -74,7 +89,7 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=allowed_origins,
         allow_credentials=True,
-        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["*"],
     )
 
@@ -118,9 +133,12 @@ def create_app() -> FastAPI:
             quality_review_model=cfg.quality_review_model,
         )
 
+    app.include_router(auth_router)
+    app.include_router(dashboard_router)
     app.include_router(generations_router)
     app.include_router(images_router)
     app.include_router(automation_router)
+    app.include_router(webhooks_router)
     return app
 
 

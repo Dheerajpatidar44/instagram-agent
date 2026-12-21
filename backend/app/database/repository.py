@@ -4,17 +4,27 @@ import json
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy import and_, case, delete, func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.database.models import (
+    AutoDmActivityLogRecord,
+    AutoDmSettingsRecord,
+    AutoDmUserStateRecord,
+    AutoDmWebhookEventRecord,
+    CommentDmDeliveryRecord,
+    CommentDmRuleRecord,
     GenerationImageRecord,
     GenerationRecord,
+    InstagramInsightHistory,
     InstagramInsightSnapshot,
+    InstagramInsightSyncState,
     LearningDigestRecord,
     NewsDigestRecord,
     NewsItemRecord,
+    PollBatchRecord,
     ReferenceRecord,
     TelegramChatStateRecord,
 )
@@ -786,9 +796,22 @@ class GenerationRepository:
             rec.generation_id = item.get("generation_id")
             rec.media_type = str(item.get("media_type") or "CAROUSEL_ALBUM")
             rec.media_product_type = str(item.get("media_product_type") or "FEED")
-            rec.domain = item.get("domain")
+            rec.normalized_format = str(item.get("normalized_format") or rec.normalized_format or "carousel")
+            raw_src = item.get("source_origin") or rec.source_origin or "manual"
+            rec.source_origin = "manual" if raw_src == "unknown" and not rec.generation_id else str(raw_src)
+            # Preserve user-set domain_override and already-AI-classified topics across syncs
+            if rec.domain_override:
+                rec.domain = rec.domain_override
+            elif rec.topic_classified_by == "ai" and rec.domain:
+                pass
+            else:
+                rec.domain = item.get("domain")
+                if item.get("topic_classified_by"):
+                    rec.topic_classified_by = str(item["topic_classified_by"])
             rec.topic_title = item.get("topic_title")
             rec.caption_excerpt = item.get("caption_excerpt")
+            if item.get("thumbnail_url"):
+                rec.thumbnail_url = item.get("thumbnail_url")
             rec.permalink = item.get("permalink")
             rec.published_at = item.get("published_at")
             rec.views = int(item.get("views") or 0)
@@ -800,8 +823,210 @@ class GenerationRepository:
             rec.total_interactions = int(item.get("total_interactions") or 0)
             rec.engagement_score = float(item.get("engagement_score") or 0.0)
             rec.insights_source = str(item.get("insights_source") or "basic_media")
+            if "next_refresh_at" in item:
+                rec.next_refresh_at = item.get("next_refresh_at")
+            if "last_sync_error" in item:
+                rec.last_sync_error = item.get("last_sync_error")
             rec.fetched_at = item.get("fetched_at") or now
         await self.session.commit()
+
+    async def insert_milestone_snapshots_if_missing(
+        self, milestones: list[dict[str, Any]]
+    ) -> int:
+        """Insert immutable 24h/72h/7d/30d snapshots only if that window is not yet recorded."""
+        inserted = 0
+        for item in milestones:
+            media_id = str(item.get("ig_media_id") or "").strip()
+            window = str(item.get("snapshot_window") or "").strip()
+            if not media_id or window not in ("24h", "72h", "7d", "30d"):
+                continue
+            existing = (
+                await self.session.execute(
+                    select(InstagramInsightHistory.id).where(
+                        InstagramInsightHistory.ig_media_id == media_id,
+                        InstagramInsightHistory.snapshot_window == window,
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing is not None:
+                continue
+            rec = InstagramInsightHistory(
+                id=generate_prefixed_id("mhist"),
+                ig_media_id=media_id,
+                snapshot_window=window,
+                views=int(item.get("views") or 0),
+                reach=int(item.get("reach") or 0),
+                likes=int(item.get("likes") or 0),
+                comments=int(item.get("comments") or 0),
+                saved=int(item.get("saved") or 0),
+                shares=int(item.get("shares") or 0),
+                total_interactions=int(item.get("total_interactions") or 0),
+                save_rate_pct=float(item.get("save_rate_pct") or 0.0),
+                share_rate_pct=float(item.get("share_rate_pct") or 0.0),
+                post_age_hours=float(item.get("post_age_hours") or 0.0),
+                captured_at=item.get("captured_at") or datetime.now(timezone.utc),
+            )
+            self.session.add(rec)
+            inserted += 1
+        if inserted:
+            await self.session.commit()
+        return inserted
+
+    async def get_milestone_snapshots(
+        self, *, ig_media_id: str | None = None, limit: int = 200
+    ) -> list[InstagramInsightHistory]:
+        stmt = select(InstagramInsightHistory)
+        if ig_media_id:
+            stmt = stmt.where(InstagramInsightHistory.ig_media_id == ig_media_id)
+        stmt = stmt.order_by(InstagramInsightHistory.captured_at.desc()).limit(max(1, limit))
+        return list((await self.session.execute(stmt)).scalars().all())
+
+    async def get_or_create_insight_sync_state(self) -> InstagramInsightSyncState:
+        rec = await self.session.get(InstagramInsightSyncState, "default")
+        if not rec:
+            rec = InstagramInsightSyncState(id="default", sync_status="idle")
+            self.session.add(rec)
+            await self.session.commit()
+            await self.session.refresh(rec)
+        return rec
+
+    async def update_insight_sync_state(self, **fields: Any) -> InstagramInsightSyncState:
+        rec = await self.get_or_create_insight_sync_state()
+        for key, value in fields.items():
+            if hasattr(rec, key):
+                setattr(rec, key, value)
+        await self.session.commit()
+        await self.session.refresh(rec)
+        return rec
+
+    async def update_insight_domain_override(
+        self, ig_media_id: str, domain: str
+    ) -> Optional[InstagramInsightSnapshot]:
+        rec = await self.session.get(InstagramInsightSnapshot, ig_media_id)
+        if not rec:
+            return None
+        clean = domain.strip()[:64]
+        rec.domain_override = clean or None
+        if clean:
+            rec.domain = clean
+        await self.session.commit()
+        await self.session.refresh(rec)
+        return rec
+
+    async def get_due_refresh_ig_snapshots(
+        self, *, now: datetime, limit: int = 100
+    ) -> list[InstagramInsightSnapshot]:
+        unfetched_first = case(
+            (InstagramInsightSnapshot.insights_source == "basic_media", 0),
+            else_=1,
+        )
+        stmt = (
+            select(InstagramInsightSnapshot)
+            .where(
+                or_(
+                    InstagramInsightSnapshot.insights_source == "basic_media",
+                    InstagramInsightSnapshot.next_refresh_at.is_(None),
+                    InstagramInsightSnapshot.next_refresh_at <= now,
+                )
+            )
+            .order_by(
+                unfetched_first.asc(),
+                InstagramInsightSnapshot.published_at.desc(),
+                InstagramInsightSnapshot.fetched_at.asc(),
+            )
+            .limit(max(1, limit))
+        )
+        return list((await self.session.execute(stmt)).scalars().all())
+
+    async def get_unclassified_ai_topic_snapshots(
+        self, *, limit: int = 100
+    ) -> list[InstagramInsightSnapshot]:
+        stmt = (
+            select(InstagramInsightSnapshot)
+            .where(
+                InstagramInsightSnapshot.domain_override.is_(None),
+                InstagramInsightSnapshot.topic_classified_by != "ai",
+                InstagramInsightSnapshot.topic_classified_by != "generation",
+            )
+            .order_by(InstagramInsightSnapshot.published_at.desc())
+            .limit(max(1, limit))
+        )
+        return list((await self.session.execute(stmt)).scalars().all())
+
+    async def update_ai_classified_topics(
+        self, updates: list[tuple[str, str]]
+    ) -> int:
+        count = 0
+        for media_id, topic in updates:
+            rec = await self.session.get(InstagramInsightSnapshot, media_id)
+            if not rec or rec.domain_override:
+                continue
+            rec.domain = topic.strip()[:64] or "General"
+            rec.topic_classified_by = "ai"
+            count += 1
+        if count:
+            await self.session.commit()
+        return count
+
+    async def get_published_media_metadata_map(
+        self, *, limit: int = 1000
+    ) -> dict[str, dict[str, str]]:
+        """Map ALL published ig_media_id -> local GenerationRecord domain, topic, and origin."""
+        stmt = (
+            select(
+                GenerationRecord.id,
+                GenerationRecord.ig_media_id,
+                GenerationRecord.plans_json,
+                GenerationRecord.original_input,
+                GenerationRecord.content_type,
+            )
+            .where(
+                GenerationRecord.ig_publish_status == "published",
+                GenerationRecord.ig_media_id.is_not(None),
+            )
+            .order_by(GenerationRecord.ig_published_at.desc())
+            .limit(max(1, limit))
+        )
+        rows = (await self.session.execute(stmt)).all()
+        mapping: dict[str, dict[str, str]] = {}
+        for gen_id, media_id, raw_plans, raw_input, content_type in rows:
+            mid = str(media_id or "").strip()
+            if not mid:
+                continue
+            domain = ""
+            topic_title = ""
+            hook_summary = ""
+            audience = ""
+            if raw_plans:
+                try:
+                    blob = json.loads(raw_plans)
+                    comp = blob.get("carousel_comparison") or (
+                        (blob.get("content_plan") or {}).get("carousel_comparison")
+                    )
+                    aplan = (blob.get("content_plan") or {}).get("autonomous_plan")
+                    if isinstance(comp, dict):
+                        domain = str(comp.get("domain") or "").strip()
+                        topic_title = str(comp.get("topic_title") or "").strip()
+                        hook_summary = str(comp.get("hook_summary") or "").strip()
+                        audience = str(comp.get("target_audience_segment") or "").strip()
+                    elif isinstance(aplan, dict):
+                        domain = str(aplan.get("domain") or "").strip()
+                        topic_title = str(aplan.get("title") or "").strip()
+                    elif isinstance(blob.get("content_plan"), dict):
+                        topic_title = str(blob["content_plan"].get("title") or "").strip()
+                except Exception:
+                    pass
+            if not topic_title and raw_input:
+                topic_title = str(raw_input).strip()[:200]
+            mapping[mid] = {
+                "generation_id": gen_id,
+                "domain": domain,
+                "topic_title": topic_title,
+                "hook_summary": hook_summary,
+                "target_audience_segment": audience,
+                "content_type": str(content_type or ""),
+            }
+        return mapping
 
     async def get_ig_insight_snapshots(
         self, *, limit: int = 30
@@ -920,6 +1145,14 @@ class GenerationRepository:
         )
         return (await self.session.execute(stmt)).scalar_one_or_none()
 
+    async def get_latest_learning_digest(self) -> Optional[LearningDigestRecord]:
+        stmt = (
+            select(LearningDigestRecord)
+            .order_by(LearningDigestRecord.created_at.desc())
+            .limit(1)
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
     async def has_learning_scheduler_digest_for_date(self, digest_date: str) -> bool:
         stmt = (
             select(LearningDigestRecord.id)
@@ -1023,3 +1256,729 @@ class GenerationRepository:
                     continue
 
         return topics[:limit]
+
+    # ------------------------------------------------------------------
+    # Story Poll Batches & Anti-Repetition History
+    # ------------------------------------------------------------------
+
+    async def create_poll_batch(
+        self,
+        *,
+        batch_id: str,
+        batch_date: str,
+        topic_hint: str | None,
+        option_mode: str,
+        polls: list[dict[str, Any]],
+    ) -> PollBatchRecord:
+        record = PollBatchRecord(
+            id=batch_id,
+            batch_date=batch_date,
+            topic_hint=topic_hint,
+            option_mode=option_mode,
+            polls_json=json.dumps(polls, ensure_ascii=False),
+        )
+        self.session.add(record)
+        await self.session.commit()
+        await self.session.refresh(record)
+        return record
+
+    async def get_poll_batch(self, batch_id: str) -> Optional[PollBatchRecord]:
+        stmt = select(PollBatchRecord).where(PollBatchRecord.id == batch_id)
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
+    async def get_latest_poll_batch(self) -> Optional[PollBatchRecord]:
+        stmt = (
+            select(PollBatchRecord)
+            .order_by(PollBatchRecord.created_at.desc())
+            .limit(1)
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
+    async def update_poll_batch_json(
+        self, batch_id: str, polls: list[dict[str, Any]]
+    ) -> Optional[PollBatchRecord]:
+        record = await self.get_poll_batch(batch_id)
+        if not record:
+            return None
+        record.polls_json = json.dumps(polls, ensure_ascii=False)
+        await self.session.commit()
+        await self.session.refresh(record)
+        return record
+
+    async def get_recent_poll_questions(self, *, limit: int = 100) -> list[str]:
+        stmt = (
+            select(PollBatchRecord.polls_json)
+            .order_by(PollBatchRecord.created_at.desc())
+            .limit(20)
+        )
+        raw_list = (await self.session.execute(stmt)).scalars().all()
+        questions: list[str] = []
+        for raw in raw_list:
+            try:
+                items = json.loads(raw or "[]")
+            except Exception:
+                continue
+            for item in items:
+                q = (item.get("question") or "").strip()
+                if q:
+                    questions.append(q)
+                    if len(questions) >= limit:
+                        return questions
+        return questions
+
+    # ------------------------------------------------------------------
+    # Instagram Auto DM & Reminder Repository
+    # ------------------------------------------------------------------
+
+    async def get_or_create_auto_dm_settings(
+        self,
+        *,
+        instagram_account_id: str,
+        default_welcome_message: str,
+        default_reminder_message: str,
+        default_welcome_buttons_json: str = "[]",
+        default_reminder_buttons_json: str = "[]",
+    ) -> AutoDmSettingsRecord:
+        stmt = select(AutoDmSettingsRecord).where(
+            AutoDmSettingsRecord.instagram_account_id == instagram_account_id
+        )
+        existing = (await self.session.execute(stmt)).scalar_one_or_none()
+        if existing:
+            return existing
+
+        record = AutoDmSettingsRecord(
+            id=generate_prefixed_id("adms"),
+            instagram_account_id=instagram_account_id,
+            is_enabled=False,
+            welcome_message=default_welcome_message,
+            welcome_buttons_json=default_welcome_buttons_json,
+            reminder_enabled=True,
+            reminder_delay_minutes=1380,
+            reminder_message=default_reminder_message,
+            reminder_buttons_json=default_reminder_buttons_json,
+        )
+        try:
+            async with self.session.begin_nested():
+                self.session.add(record)
+                await self.session.flush()
+            await self.session.commit()
+            await self.session.refresh(record)
+            return record
+        except IntegrityError:
+            existing = (await self.session.execute(stmt)).scalar_one()
+            return existing
+
+    async def update_auto_dm_settings(
+        self,
+        *,
+        instagram_account_id: str,
+        is_enabled: bool,
+        welcome_message: str,
+        welcome_buttons_json: str,
+        reminder_enabled: bool,
+        reminder_delay_minutes: int,
+        reminder_message: str,
+        reminder_buttons_json: str,
+    ) -> AutoDmSettingsRecord:
+        record = await self.get_or_create_auto_dm_settings(
+            instagram_account_id=instagram_account_id,
+            default_welcome_message=welcome_message,
+            default_reminder_message=reminder_message,
+            default_welcome_buttons_json=welcome_buttons_json,
+            default_reminder_buttons_json=reminder_buttons_json,
+        )
+        record.is_enabled = is_enabled
+        record.welcome_message = welcome_message
+        record.welcome_buttons_json = welcome_buttons_json
+        record.reminder_enabled = reminder_enabled
+        record.reminder_delay_minutes = reminder_delay_minutes
+        record.reminder_message = reminder_message
+        record.reminder_buttons_json = reminder_buttons_json
+        record.updated_at = datetime.now(timezone.utc)
+        await self.session.commit()
+        await self.session.refresh(record)
+        return record
+
+    async def record_webhook_event_if_new(
+        self,
+        *,
+        instagram_account_id: str,
+        message_id: str,
+        instagram_scoped_user_id: str,
+    ) -> bool:
+        """Persist Meta message_id atomically; return False if already processed."""
+        event = AutoDmWebhookEventRecord(
+            id=generate_prefixed_id("admw"),
+            instagram_account_id=instagram_account_id,
+            message_id=message_id,
+            instagram_scoped_user_id=instagram_scoped_user_id,
+            received_at=datetime.now(timezone.utc),
+        )
+        try:
+            async with self.session.begin_nested():
+                self.session.add(event)
+                await self.session.flush()
+            return True
+        except IntegrityError:
+            return False
+
+    async def get_or_create_user_state_locked(
+        self,
+        *,
+        instagram_account_id: str,
+        instagram_scoped_user_id: str,
+        inbound_at: datetime,
+    ) -> AutoDmUserStateRecord:
+        """Fetch and lock user state row, safely handling concurrent first-time inserts."""
+        stmt = (
+            select(AutoDmUserStateRecord)
+            .where(
+                and_(
+                    AutoDmUserStateRecord.instagram_account_id == instagram_account_id,
+                    AutoDmUserStateRecord.instagram_scoped_user_id
+                    == instagram_scoped_user_id,
+                )
+            )
+            .with_for_update()
+        )
+        existing = (await self.session.execute(stmt)).scalar_one_or_none()
+        if existing:
+            return existing
+
+        record = AutoDmUserStateRecord(
+            id=generate_prefixed_id("admu"),
+            instagram_account_id=instagram_account_id,
+            instagram_scoped_user_id=instagram_scoped_user_id,
+            welcome_message_status="pending",
+            reminder_status="none",
+            last_inbound_message_at=inbound_at,
+        )
+        try:
+            async with self.session.begin_nested():
+                self.session.add(record)
+                await self.session.flush()
+            return record
+        except IntegrityError:
+            return (await self.session.execute(stmt)).scalar_one()
+
+    async def create_auto_dm_activity_log(
+        self,
+        *,
+        user_state_id: str,
+        instagram_account_id: str,
+        instagram_scoped_user_id: str,
+        sender_name: str | None = None,
+        event_type: str,
+        status: str,
+        message_type: str | None = None,
+        message_id: str | None = None,
+        error_message: str | None = None,
+        sent_at: datetime | None = None,
+    ) -> AutoDmActivityLogRecord:
+        log = AutoDmActivityLogRecord(
+            id=generate_prefixed_id("adml"),
+            user_state_id=user_state_id,
+            instagram_account_id=instagram_account_id,
+            instagram_scoped_user_id=instagram_scoped_user_id,
+            sender_name=sender_name,
+            event_type=event_type,
+            message_type=message_type,
+            message_id=message_id,
+            status=status,
+            error_message=error_message,
+            sent_at=sent_at,
+        )
+        self.session.add(log)
+        return log
+
+    async def claim_due_auto_dm_reminders(
+        self, *, now_utc: datetime, limit: int = 25
+    ) -> list[AutoDmUserStateRecord]:
+        """Atomically claim due reminders ('scheduled' -> 'processing') across workers."""
+        due_ids_stmt = (
+            select(AutoDmUserStateRecord.id)
+            .where(
+                and_(
+                    AutoDmUserStateRecord.reminder_status == "scheduled",
+                    AutoDmUserStateRecord.reminder_scheduled_at.is_not(None),
+                    AutoDmUserStateRecord.reminder_scheduled_at <= now_utc,
+                )
+            )
+            .order_by(AutoDmUserStateRecord.reminder_scheduled_at.asc())
+            .limit(limit)
+        )
+        candidate_ids = list((await self.session.execute(due_ids_stmt)).scalars().all())
+        if not candidate_ids:
+            return []
+
+        claim_stmt = (
+            update(AutoDmUserStateRecord)
+            .where(
+                and_(
+                    AutoDmUserStateRecord.id.in_(candidate_ids),
+                    AutoDmUserStateRecord.reminder_status == "scheduled",
+                )
+            )
+            .values(reminder_status="processing", updated_at=now_utc)
+            .returning(AutoDmUserStateRecord.id)
+        )
+        claimed_ids = list((await self.session.execute(claim_stmt)).scalars().all())
+        await self.session.commit()
+        if not claimed_ids:
+            return []
+
+        rows_stmt = select(AutoDmUserStateRecord).where(
+            AutoDmUserStateRecord.id.in_(claimed_ids)
+        )
+        return list((await self.session.execute(rows_stmt)).scalars().all())
+
+    async def list_auto_dm_activity_logs(
+        self,
+        *,
+        instagram_account_id: str,
+        limit: int = 20,
+        offset: int = 0,
+        status_filter: str | None = None,
+    ) -> tuple[list[AutoDmActivityLogRecord], int]:
+        conditions = [AutoDmActivityLogRecord.instagram_account_id == instagram_account_id]
+        if status_filter and status_filter != "all":
+            conditions.append(AutoDmActivityLogRecord.status == status_filter)
+        where_clause = and_(*conditions)
+
+        total_items = (
+            await self.session.execute(
+                select(func.count(AutoDmActivityLogRecord.id)).where(where_clause)
+            )
+        ).scalar_one()
+
+        stmt = (
+            select(AutoDmActivityLogRecord)
+            .where(where_clause)
+            .order_by(AutoDmActivityLogRecord.created_at.desc())
+            .offset(offset)
+            .limit(limit)
+        )
+        rows = list((await self.session.execute(stmt)).scalars().all())
+        return rows, int(total_items or 0)
+
+    async def purge_old_auto_dm_logs(
+        self, *, retention_days: int = 30, now_utc: datetime | None = None
+    ) -> tuple[int, int]:
+        """Safely delete audit logs & webhook dedup events older than retention_days.
+
+        NEVER deletes AutoDmUserStateRecord so one-time welcome enforcement remains permanent.
+        """
+        cutoff = (now_utc or datetime.now(timezone.utc)) - timedelta(days=retention_days)
+        del_logs = await self.session.execute(
+            delete(AutoDmActivityLogRecord).where(
+                AutoDmActivityLogRecord.created_at < cutoff
+            )
+        )
+        del_webhooks = await self.session.execute(
+            delete(AutoDmWebhookEventRecord).where(
+                AutoDmWebhookEventRecord.received_at < cutoff
+            )
+        )
+        await self.session.commit()
+        return int(del_logs.rowcount or 0), int(del_webhooks.rowcount or 0)
+
+    # ------------------------------------------------------------------
+    # Instagram Comment-to-DM Repository
+    # ------------------------------------------------------------------
+
+    async def get_comment_dm_rule(
+        self, *, instagram_account_id: str, media_id: str
+    ) -> Optional[CommentDmRuleRecord]:
+        stmt = select(CommentDmRuleRecord).where(
+            and_(
+                CommentDmRuleRecord.instagram_account_id == instagram_account_id,
+                CommentDmRuleRecord.media_id == media_id,
+            )
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
+    async def list_comment_dm_rules(
+        self, *, instagram_account_id: str
+    ) -> list[CommentDmRuleRecord]:
+        stmt = (
+            select(CommentDmRuleRecord)
+            .where(CommentDmRuleRecord.instagram_account_id == instagram_account_id)
+            .order_by(CommentDmRuleRecord.updated_at.desc())
+        )
+        return list((await self.session.execute(stmt)).scalars().all())
+
+    async def upsert_comment_dm_rule(
+        self,
+        *,
+        instagram_account_id: str,
+        media_id: str,
+        is_enabled: bool,
+        trigger_mode: str,
+        match_type: str,
+        keywords_json: str,
+        include_replies: bool,
+        dm_message: str,
+        resources_json: str,
+        public_reply_enabled: bool = False,
+        public_reply_messages_json: str = "[]",
+        media_caption_preview: str | None = None,
+        media_thumbnail_url: str | None = None,
+        media_permalink: str | None = None,
+        media_published_at: datetime | None = None,
+    ) -> CommentDmRuleRecord:
+        existing = await self.get_comment_dm_rule(
+            instagram_account_id=instagram_account_id, media_id=media_id
+        )
+        if existing:
+            existing.is_enabled = is_enabled
+            existing.trigger_mode = trigger_mode
+            existing.match_type = match_type
+            existing.keywords_json = keywords_json
+            existing.include_replies = include_replies
+            existing.dm_message = dm_message
+            existing.resources_json = resources_json
+            existing.public_reply_enabled = public_reply_enabled
+            existing.public_reply_messages_json = public_reply_messages_json
+            if media_caption_preview is not None:
+                existing.media_caption_preview = media_caption_preview
+            if media_thumbnail_url is not None:
+                existing.media_thumbnail_url = media_thumbnail_url
+            if media_permalink is not None:
+                existing.media_permalink = media_permalink
+            if media_published_at is not None:
+                existing.media_published_at = media_published_at
+            existing.updated_at = datetime.now(timezone.utc)
+            await self.session.commit()
+            await self.session.refresh(existing)
+            return existing
+
+        record = CommentDmRuleRecord(
+            id=generate_prefixed_id("cdmr"),
+            instagram_account_id=instagram_account_id,
+            media_id=media_id,
+            media_caption_preview=media_caption_preview,
+            media_thumbnail_url=media_thumbnail_url,
+            media_permalink=media_permalink,
+            media_published_at=media_published_at,
+            is_enabled=is_enabled,
+            trigger_mode=trigger_mode,
+            match_type=match_type,
+            keywords_json=keywords_json,
+            include_replies=include_replies,
+            dm_message=dm_message,
+            resources_json=resources_json,
+            public_reply_enabled=public_reply_enabled,
+            public_reply_messages_json=public_reply_messages_json,
+        )
+        self.session.add(record)
+        await self.session.commit()
+        await self.session.refresh(record)
+        return record
+
+    async def set_comment_dm_rule_enabled(
+        self, *, instagram_account_id: str, media_id: str, is_enabled: bool
+    ) -> Optional[CommentDmRuleRecord]:
+        existing = await self.get_comment_dm_rule(
+            instagram_account_id=instagram_account_id, media_id=media_id
+        )
+        if not existing:
+            return None
+        existing.is_enabled = is_enabled
+        existing.updated_at = datetime.now(timezone.utc)
+        await self.session.commit()
+        await self.session.refresh(existing)
+        return existing
+
+    async def enqueue_comment_dm_delivery(
+        self,
+        *,
+        rule_id: str,
+        instagram_account_id: str,
+        media_id: str,
+        comment_id: str,
+        commenter_igsid: str,
+        commenter_username: str | None,
+        comment_text: str,
+        parent_comment_id: str | None,
+        comment_timestamp: datetime,
+        matched_keyword: str | None,
+        message_snapshot: str,
+        resources_snapshot_json: str,
+        public_reply_snapshot: str | None = None,
+    ) -> Optional[CommentDmDeliveryRecord]:
+        """Insert queued delivery atomically; return None if comment_id already exists."""
+        record = CommentDmDeliveryRecord(
+            id=generate_prefixed_id("cdmd"),
+            rule_id=rule_id,
+            instagram_account_id=instagram_account_id,
+            media_id=media_id,
+            comment_id=comment_id,
+            commenter_igsid=commenter_igsid,
+            commenter_username=commenter_username,
+            comment_text=comment_text,
+            parent_comment_id=parent_comment_id,
+            comment_timestamp=comment_timestamp,
+            matched_keyword=matched_keyword,
+            message_snapshot=message_snapshot,
+            resources_snapshot_json=resources_snapshot_json,
+            public_reply_snapshot=public_reply_snapshot,
+            public_reply_status="pending" if public_reply_snapshot else "none",
+            status="queued",
+            received_at=datetime.now(timezone.utc),
+        )
+        try:
+            async with self.session.begin_nested():
+                self.session.add(record)
+                await self.session.flush()
+            await self.session.commit()
+            await self.session.refresh(record)
+            return record
+        except IntegrityError:
+            return None
+
+    async def claim_due_comment_dm_deliveries(
+        self, *, now_utc: datetime, limit: int = 20
+    ) -> list[CommentDmDeliveryRecord]:
+        """Recover stale processing records and atomically claim due queued deliveries."""
+        stale_cutoff = now_utc - timedelta(minutes=5)
+        # If worker crashed mid-send (attempt_count >= 1), mark 'uncertain' to prevent duplicate DM!
+        await self.session.execute(
+            update(CommentDmDeliveryRecord)
+            .where(
+                and_(
+                    CommentDmDeliveryRecord.status == "processing",
+                    CommentDmDeliveryRecord.processing_started_at.is_not(None),
+                    CommentDmDeliveryRecord.processing_started_at < stale_cutoff,
+                    CommentDmDeliveryRecord.attempt_count >= 1,
+                )
+            )
+            .values(
+                status="uncertain",
+                error_message="Worker restarted during send; marked uncertain to prevent duplicate DM.",
+            )
+        )
+        await self.session.commit()
+
+        due_stmt = (
+            select(CommentDmDeliveryRecord.id)
+            .where(
+                and_(
+                    CommentDmDeliveryRecord.status == "queued",
+                    or_(
+                        CommentDmDeliveryRecord.next_retry_at.is_(None),
+                        CommentDmDeliveryRecord.next_retry_at <= now_utc,
+                    ),
+                )
+            )
+            .order_by(CommentDmDeliveryRecord.received_at.asc())
+            .limit(limit)
+        )
+        candidate_ids = list((await self.session.execute(due_stmt)).scalars().all())
+        if not candidate_ids:
+            return []
+
+        claim_stmt = (
+            update(CommentDmDeliveryRecord)
+            .where(
+                and_(
+                    CommentDmDeliveryRecord.id.in_(candidate_ids),
+                    CommentDmDeliveryRecord.status == "queued",
+                )
+            )
+            .values(
+                status="processing",
+                processing_started_at=now_utc,
+                attempt_count=CommentDmDeliveryRecord.attempt_count + 1,
+            )
+            .returning(CommentDmDeliveryRecord.id)
+        )
+        claimed_ids = list((await self.session.execute(claim_stmt)).scalars().all())
+        await self.session.commit()
+        if not claimed_ids:
+            return []
+
+        rows_stmt = select(CommentDmDeliveryRecord).where(
+            CommentDmDeliveryRecord.id.in_(claimed_ids)
+        )
+        return list((await self.session.execute(rows_stmt)).scalars().all())
+
+    async def has_sent_comment_dm_for_user(
+        self, *, instagram_account_id: str, commenter_igsid: str
+    ) -> bool:
+        """True if this commenter already received a Comment-to-DM private reply."""
+        stmt = (
+            select(CommentDmDeliveryRecord.id)
+            .where(
+                and_(
+                    CommentDmDeliveryRecord.instagram_account_id == instagram_account_id,
+                    CommentDmDeliveryRecord.commenter_igsid == commenter_igsid,
+                    CommentDmDeliveryRecord.status == "sent",
+                )
+            )
+            .limit(1)
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none() is not None
+
+    async def get_comment_dm_sent_counts_by_rule(
+        self, *, instagram_account_id: str
+    ) -> dict[str, int]:
+        stmt = (
+            select(
+                CommentDmDeliveryRecord.rule_id,
+                func.count(CommentDmDeliveryRecord.id),
+            )
+            .where(
+                and_(
+                    CommentDmDeliveryRecord.instagram_account_id == instagram_account_id,
+                    CommentDmDeliveryRecord.status == "sent",
+                )
+            )
+            .group_by(CommentDmDeliveryRecord.rule_id)
+        )
+        rows = (await self.session.execute(stmt)).all()
+        return {str(rule_id): int(cnt or 0) for rule_id, cnt in rows}
+
+    async def list_comment_dm_deliveries(
+        self,
+        *,
+        instagram_account_id: str,
+        limit: int = 20,
+        offset: int = 0,
+        status_filter: str | None = None,
+    ) -> tuple[list[tuple[CommentDmDeliveryRecord, str | None]], int]:
+        conditions = [
+            CommentDmDeliveryRecord.instagram_account_id == instagram_account_id
+        ]
+        if status_filter and status_filter != "all":
+            conditions.append(CommentDmDeliveryRecord.status == status_filter)
+        where_clause = and_(*conditions)
+
+        total_items = (
+            await self.session.execute(
+                select(func.count(CommentDmDeliveryRecord.id)).where(where_clause)
+            )
+        ).scalar_one()
+
+        stmt = (
+            select(CommentDmDeliveryRecord, CommentDmRuleRecord.media_caption_preview)
+            .outerjoin(
+                CommentDmRuleRecord,
+                CommentDmDeliveryRecord.rule_id == CommentDmRuleRecord.id,
+            )
+            .where(where_clause)
+            .order_by(CommentDmDeliveryRecord.received_at.desc())
+            .offset(offset)
+            .limit(limit)
+        )
+        rows = list((await self.session.execute(stmt)).all())
+        return [(d, cap) for d, cap in rows], int(total_items or 0)
+
+    async def get_comment_dm_summary_counts(
+        self, *, instagram_account_id: str
+    ) -> dict[str, int]:
+        active_rules = (
+            await self.session.execute(
+                select(func.count(CommentDmRuleRecord.id)).where(
+                    and_(
+                        CommentDmRuleRecord.instagram_account_id == instagram_account_id,
+                        CommentDmRuleRecord.is_enabled.is_(True),
+                    )
+                )
+            )
+        ).scalar_one()
+        total_deliveries = (
+            await self.session.execute(
+                select(func.count(CommentDmDeliveryRecord.id)).where(
+                    CommentDmDeliveryRecord.instagram_account_id == instagram_account_id
+                )
+            )
+        ).scalar_one()
+        dms_sent = (
+            await self.session.execute(
+                select(func.count(CommentDmDeliveryRecord.id)).where(
+                    and_(
+                        CommentDmDeliveryRecord.instagram_account_id == instagram_account_id,
+                        CommentDmDeliveryRecord.status == "sent",
+                    )
+                )
+            )
+        ).scalar_one()
+        failed_or_uncertain = (
+            await self.session.execute(
+                select(func.count(CommentDmDeliveryRecord.id)).where(
+                    and_(
+                        CommentDmDeliveryRecord.instagram_account_id == instagram_account_id,
+                        CommentDmDeliveryRecord.status.in_(["failed", "uncertain"]),
+                    )
+                )
+            )
+        ).scalar_one()
+        return {
+            "active_rules": int(active_rules or 0),
+            "total_deliveries": int(total_deliveries or 0),
+            "dms_sent": int(dms_sent or 0),
+            "failed_or_uncertain": int(failed_or_uncertain or 0),
+        }
+
+    async def purge_old_comment_dm_deliveries(
+        self, *, retention_days: int = 30, now_utc: datetime | None = None
+    ) -> int:
+        """Delete Comment-to-DM delivery logs older than retention_days (rules are preserved)."""
+        cutoff = (now_utc or datetime.now(timezone.utc)) - timedelta(days=retention_days)
+        res = await self.session.execute(
+            delete(CommentDmDeliveryRecord).where(
+                and_(
+                    CommentDmDeliveryRecord.received_at < cutoff,
+                    CommentDmDeliveryRecord.status.notin_(["queued", "processing"]),
+                )
+            )
+        )
+        await self.session.commit()
+        return int(res.rowcount or 0)
+
+    async def get_auto_dm_summary_counts(
+        self, *, instagram_account_id: str
+    ) -> dict[str, int]:
+        total_users = (
+            await self.session.execute(
+                select(func.count(AutoDmUserStateRecord.id)).where(
+                    AutoDmUserStateRecord.instagram_account_id == instagram_account_id
+                )
+            )
+        ).scalar_one()
+        welcomes_sent = (
+            await self.session.execute(
+                select(func.count(AutoDmUserStateRecord.id)).where(
+                    and_(
+                        AutoDmUserStateRecord.instagram_account_id == instagram_account_id,
+                        AutoDmUserStateRecord.welcome_message_status == "sent",
+                    )
+                )
+            )
+        ).scalar_one()
+        reminders_pending = (
+            await self.session.execute(
+                select(func.count(AutoDmUserStateRecord.id)).where(
+                    and_(
+                        AutoDmUserStateRecord.instagram_account_id == instagram_account_id,
+                        AutoDmUserStateRecord.reminder_status == "scheduled",
+                    )
+                )
+            )
+        ).scalar_one()
+        reminders_sent = (
+            await self.session.execute(
+                select(func.count(AutoDmUserStateRecord.id)).where(
+                    and_(
+                        AutoDmUserStateRecord.instagram_account_id == instagram_account_id,
+                        AutoDmUserStateRecord.reminder_status == "sent",
+                    )
+                )
+            )
+        ).scalar_one()
+        return {
+            "total_users": int(total_users or 0),
+            "welcomes_sent": int(welcomes_sent or 0),
+            "reminders_pending": int(reminders_pending or 0),
+            "reminders_sent": int(reminders_sent or 0),
+        }

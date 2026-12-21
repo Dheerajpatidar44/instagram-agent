@@ -234,6 +234,34 @@ class Settings(BaseSettings):
         default=48, ge=0, le=168, alias="INSTAGRAM_INSIGHTS_MIN_POST_AGE_HOURS"
     )
 
+    # Instagram Auto DM & Reminder Automation Settings
+    instagram_webhook_verify_token: str = Field(
+        default="", alias="INSTAGRAM_WEBHOOK_VERIFY_TOKEN"
+    )
+    instagram_app_secret: str = Field(
+        default="", alias="INSTAGRAM_APP_SECRET"
+    )
+    dm_automation_worker_enabled: bool = Field(
+        default=True, alias="DM_AUTOMATION_WORKER_ENABLED"
+    )
+    dm_reminder_poll_interval_seconds: int = Field(
+        default=30, ge=5, le=300, alias="DM_REMINDER_POLL_INTERVAL_SECONDS"
+    )
+    comment_dm_worker_enabled: bool = Field(
+        default=True, alias="COMMENT_DM_WORKER_ENABLED"
+    )
+    comment_dm_poll_interval_seconds: int = Field(
+        default=10, ge=3, le=300, alias="COMMENT_DM_POLL_INTERVAL_SECONDS"
+    )
+
+    # Admin Dashboard Login-Only Auth Settings (optional; Telegram bot unaffected)
+    admin_username: str = Field(default="", alias="ADMIN_USERNAME")
+    admin_password: str = Field(default="", alias="ADMIN_PASSWORD")
+    admin_session_secret: str = Field(default="", alias="ADMIN_SESSION_SECRET")
+    admin_session_ttl_hours: int = Field(
+        default=24, ge=1, le=720, alias="ADMIN_SESSION_TTL_HOURS"
+    )
+
     @property
     def resolved_learning_story_image_model(self) -> str:
         """Return dedicated learning story image model if set, otherwise fallback to image_model."""

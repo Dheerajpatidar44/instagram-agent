@@ -231,12 +231,24 @@ class GenerationService:
         design_system = plans_blob.get("design_system")
         visual_plans = plans_blob.get("visual_plans") or []
         qc_raw = json.loads(record.qc_json) if record.qc_json else None
-        quality_results = QualityReview.model_validate(qc_raw) if qc_raw else None
+        quality_results: QualityReview | None = None
+        if qc_raw:
+            try:
+                quality_results = QualityReview.model_validate(qc_raw)
+            except Exception:
+                # Alternate QC schemas (e.g. Learning Stories) omit overall_status/overall_score/summary.
+                quality_results = None
 
         slides_by_num = {
-            s["slide_number"]: s for s in (content_plan or {}).get("slides", [])
+            s["slide_number"]: s
+            for s in (content_plan or {}).get("slides", [])
+            if isinstance(s, dict) and "slide_number" in s
         }
-        visual_by_num = {v["slide_number"]: v for v in visual_plans}
+        visual_by_num = {
+            v["slide_number"]: v
+            for v in visual_plans
+            if isinstance(v, dict) and "slide_number" in v
+        }
 
         items: list[SlideResultItem] = []
         image_statuses: dict[int, str] = {}
@@ -441,7 +453,7 @@ class GenerationService:
         record = await self.repo.get_generation(generation_id)
         if not record:
             raise NotFoundAppError(f"Generation '{generation_id}' was not found.")
-        if record.status in ("queued", "processing") or self.job_manager.is_running(generation_id):
+        if self.job_manager.is_running(generation_id):
             raise ConflictAppError("Cannot delete a project while generation is still active.")
 
         await self.storage.delete_generation_assets(generation_id)

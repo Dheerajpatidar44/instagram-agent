@@ -46,6 +46,7 @@ class ImageGenerationRequestPayload:
     target_width: int
     target_height: int
     reference_images_bytes: list[bytes] = field(default_factory=list)
+    reference_labels: list[str] = field(default_factory=list)
     reference_paths: list[Path] = field(default_factory=list)
 
     @property
@@ -84,10 +85,15 @@ class GeminiFlashImageAdapter(BaseImageModelAdapter):
         contents: list[Any] = []
         opened_refs: list[Image.Image] = []
         try:
-            for raw in payload.reference_images_bytes:
+            use_labels = len(payload.reference_labels) == len(
+                payload.reference_images_bytes
+            ) and bool(payload.reference_labels)
+            for idx, raw in enumerate(payload.reference_images_bytes):
                 img = Image.open(io.BytesIO(raw))
                 img.load()
                 opened_refs.append(img)
+                if use_labels:
+                    contents.append(payload.reference_labels[idx])
                 contents.append(img)
 
             for ref_path in payload.reference_paths:
@@ -328,6 +334,7 @@ class ImageGenerationService:
         target_width: int,
         target_height: int,
         reference_images_bytes: list[bytes] | None = None,
+        reference_labels: list[str] | None = None,
         reference_paths: list[Path] | None = None,
     ) -> ImageGenerationRequestPayload:
         """Construct normalized image generation payload."""
@@ -341,6 +348,7 @@ class ImageGenerationService:
             target_width=target_width,
             target_height=target_height,
             reference_images_bytes=list(reference_images_bytes or []),
+            reference_labels=list(reference_labels or []),
             reference_paths=refs_paths,
         )
 
