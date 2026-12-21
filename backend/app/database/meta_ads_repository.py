@@ -29,6 +29,37 @@ def _safe_cpl(spend: float, leads: int) -> Optional[float]:
     return None
 
 
+def _effective_results(form_leads: int, wa_msgs: int) -> tuple[int, str]:
+    """Combine Instant Form/Pixel leads and WhatsApp/Messaging conversations accurately."""
+    fl = int(form_leads or 0)
+    wa = int(wa_msgs or 0)
+    total = fl + wa
+    if fl > 0 and wa > 0:
+        return total, "mixed"
+    if wa > 0:
+        return wa, "wa"
+    if fl > 0:
+        return fl, "form"
+    return 0, "none"
+
+
+def _compute_cpr(
+    spend: float,
+    leads: int,
+    reach: int,
+    objective: str = "",
+) -> tuple[Optional[float], str]:
+    """Compute Cost Per Result: per lead for lead/WA objectives, per 1k reach for awareness."""
+    obj = (objective or "").upper()
+    if obj in ("OUTCOME_AWARENESS", "OUTCOME_REACH", "BRAND_AWARENESS"):
+        if reach > 0:
+            return round((spend / reach) * 1000.0, 2), "1k_reach"
+        return None, "1k_reach"
+    if leads > 0:
+        return round(spend / leads, 2), "lead"
+    return None, ""
+
+
 class MetaAdsRepository:
     """Async CRUD & aggregation queries strictly scoped to meta_* tables."""
 
@@ -585,28 +616,53 @@ class MetaAdsRepository:
         since: str,
         until: str,
         status: str | None = None,
+        active_only: bool = False,
         search: str | None = None,
+        period_override: dict[str, dict[str, Any]] | None = None,
         limit: int = 25,
         offset: int = 0,
     ) -> tuple[int, list[dict[str, Any]]]:
         stmt = select(MetaCampaignRecord)
         if account_id:
             stmt = stmt.where(MetaCampaignRecord.account_id == account_id)
-        if status and status != "all":
+        if active_only:
+            stmt = stmt.where(MetaCampaignRecord.effective_status == "ACTIVE")
+        elif status and status != "all":
             stmt = stmt.where(MetaCampaignRecord.effective_status == status.upper())
         if search and search.strip():
             stmt = stmt.where(MetaCampaignRecord.name.ilike(f"%{search.strip()}%"))
         recs = list((await self.session.execute(stmt)).scalars().all())
-        agg = await self._aggregate_insights_by_entity(
-            account_id=account_id, entity_level="campaign", since=since, until=until
+        agg = (
+            period_override
+            if period_override is not None
+            else await self._aggregate_insights_by_entity(
+                account_id=account_id, entity_level="campaign", since=since, until=until
+            )
         )
         items = []
+        total_spend = 0.0
+        total_leads = 0
         for c in recs:
             m = agg.get(c.id, {})
             spend = float(m.get("spend") or 0.0)
             imp = int(m.get("impressions") or 0)
             clicks = int(m.get("clicks") or 0)
-            leads = int(m.get("leads") or 0)
+            form_leads = int(m.get("leads") or 0)
+            msgs = int(m.get("messaging_conversations") or 0)
+            eff_results = form_leads + msgs
+            result_type = (
+                "mixed" if (form_leads > 0 and msgs > 0)
+                else ("wa" if msgs > 0 else ("form" if form_leads > 0 else "none"))
+            )
+            reach_val = int(m.get("reach") or 0)
+            cpr_val, cpr_label = _compute_cpr(spend, eff_results, reach_val, c.objective)
+            total_spend += spend
+            total_leads += eff_results
+            ctr_val = (
+                round(float(m.get("ctr")), 2)
+                if period_override is not None and m.get("ctr") is not None
+                else (round((clicks / imp) * 100.0, 2) if imp > 0 else 0.0)
+            )
             items.append(
                 {
                     "id": c.id,
@@ -615,17 +671,32 @@ class MetaAdsRepository:
                     "objective": c.objective,
                     "status": c.status,
                     "effective_status": c.effective_status,
+                    "start_time": c.start_time.isoformat() if c.start_time else None,
                     "daily_budget": c.daily_budget,
                     "lifetime_budget": c.lifetime_budget,
                     "spend": round(spend, 2),
+                    "spend_share_pct": 0.0,
                     "impressions": imp,
-                    "reach": int(m.get("reach") or 0),
+                    "reach": reach_val,
+                    "frequency": round(float(m.get("frequency") or 0.0), 2),
                     "clicks": clicks,
-                    "ctr": round((clicks / imp) * 100.0, 2) if imp > 0 else 0.0,
+                    "ctr": ctr_val,
                     "cpc": round(spend / clicks, 2) if clicks > 0 else 0.0,
-                    "leads": leads,
-                    "cpl": _safe_cpl(spend, leads),
+                    "leads": eff_results,
+                    "lead_share_pct": 0.0,
+                    "messaging_conversations": msgs,
+                    "result_type": result_type,
+                    "cpl": _safe_cpl(spend, eff_results),
+                    "cpr": cpr_val,
+                    "cpr_label": cpr_label,
                 }
+            )
+        for item in items:
+            item["spend_share_pct"] = (
+                round((item["spend"] / total_spend) * 100.0, 1) if total_spend > 0 else 0.0
+            )
+            item["lead_share_pct"] = (
+                round((item["leads"] / total_leads) * 100.0, 1) if total_leads > 0 else 0.0
             )
         items.sort(key=lambda x: -x["spend"])
         return len(items), items[offset : offset + limit]
@@ -692,29 +763,64 @@ class MetaAdsRepository:
         since: str,
         until: str,
         status: str | None = None,
+        active_only: bool = False,
+        active_campaigns_only: bool = False,
+        period_override: dict[str, dict[str, Any]] | None = None,
         limit: int = 25,
         offset: int = 0,
     ) -> tuple[int, list[dict[str, Any]]]:
         stmt = select(MetaAdRecord)
+        if active_only:
+            stmt = (
+                stmt.join(MetaCampaignRecord, MetaAdRecord.campaign_id == MetaCampaignRecord.id)
+                .join(MetaAdSetRecord, MetaAdRecord.adset_id == MetaAdSetRecord.id)
+                .where(
+                    MetaCampaignRecord.effective_status == "ACTIVE",
+                    MetaAdSetRecord.effective_status == "ACTIVE",
+                    MetaAdRecord.effective_status == "ACTIVE",
+                )
+            )
+        elif active_campaigns_only:
+            stmt = stmt.join(
+                MetaCampaignRecord, MetaAdRecord.campaign_id == MetaCampaignRecord.id
+            ).where(MetaCampaignRecord.effective_status == "ACTIVE")
+        elif status and status != "all":
+            stmt = stmt.where(MetaAdRecord.effective_status == status.upper())
         if account_id:
             stmt = stmt.where(MetaAdRecord.account_id == account_id)
         if campaign_id:
             stmt = stmt.where(MetaAdRecord.campaign_id == campaign_id)
         if adset_id:
             stmt = stmt.where(MetaAdRecord.adset_id == adset_id)
-        if status and status != "all":
-            stmt = stmt.where(MetaAdRecord.effective_status == status.upper())
         recs = list((await self.session.execute(stmt)).scalars().all())
-        agg = await self._aggregate_insights_by_entity(
-            account_id=account_id, entity_level="ad", since=since, until=until
+        cmp_obj_map = {
+            c.id: c.objective
+            for c in (await self.session.execute(select(MetaCampaignRecord))).scalars().all()
+        }
+        agg = (
+            period_override
+            if period_override is not None
+            else await self._aggregate_insights_by_entity(
+                account_id=account_id, entity_level="ad", since=since, until=until
+            )
         )
         items = []
         for a in recs:
             m = agg.get(a.id, {})
             spend = float(m.get("spend") or 0.0)
             imp = int(m.get("impressions") or 0)
+            reach_val = int(m.get("reach") or 0)
             clicks = int(m.get("clicks") or 0)
-            leads = int(m.get("leads") or 0)
+            form_leads = int(m.get("leads") or 0)
+            msgs = int(m.get("messaging_conversations") or 0)
+            eff_results = form_leads + msgs
+            result_type = (
+                "mixed" if (form_leads > 0 and msgs > 0)
+                else ("wa" if msgs > 0 else ("form" if form_leads > 0 else "none"))
+            )
+            cpr_val, cpr_label = _compute_cpr(
+                spend, eff_results, reach_val, cmp_obj_map.get(a.campaign_id, "")
+            )
             items.append(
                 {
                     "id": a.id,
@@ -730,12 +836,16 @@ class MetaAdsRepository:
                     "cta_type": a.cta_type,
                     "spend": round(spend, 2),
                     "impressions": imp,
-                    "reach": int(m.get("reach") or 0),
+                    "reach": reach_val,
                     "clicks": clicks,
                     "ctr": round((clicks / imp) * 100.0, 2) if imp > 0 else 0.0,
                     "cpc": round(spend / clicks, 2) if clicks > 0 else 0.0,
-                    "leads": leads,
-                    "cpl": _safe_cpl(spend, leads),
+                    "leads": eff_results,
+                    "messaging_conversations": msgs,
+                    "result_type": result_type,
+                    "cpl": _safe_cpl(spend, eff_results),
+                    "cpr": cpr_val,
+                    "cpr_label": cpr_label,
                 }
             )
         items.sort(key=lambda x: -x["spend"])
@@ -747,10 +857,38 @@ class MetaAdsRepository:
         account_id: str | None,
         since: str,
         until: str,
+        active_only: bool = False,
+        active_campaigns_only: bool = False,
         sort_by: str = "hook_rate_pct",
+        period_ad_override: dict[str, dict[str, Any]] | None = None,
         limit: int = 25,
         offset: int = 0,
     ) -> tuple[int, list[dict[str, Any]]]:
+        ad_stmt = select(MetaAdRecord)
+        if active_only:
+            ad_stmt = (
+                ad_stmt.join(MetaCampaignRecord, MetaAdRecord.campaign_id == MetaCampaignRecord.id)
+                .join(MetaAdSetRecord, MetaAdRecord.adset_id == MetaAdSetRecord.id)
+                .where(
+                    MetaCampaignRecord.effective_status == "ACTIVE",
+                    MetaAdSetRecord.effective_status == "ACTIVE",
+                    MetaAdRecord.effective_status == "ACTIVE",
+                )
+            )
+        elif active_campaigns_only:
+            ad_stmt = ad_stmt.join(
+                MetaCampaignRecord, MetaAdRecord.campaign_id == MetaCampaignRecord.id
+            ).where(MetaCampaignRecord.effective_status == "ACTIVE")
+        if account_id:
+            ad_stmt = ad_stmt.where(MetaAdRecord.account_id == account_id)
+        ad_map = {a.id: a for a in (await self.session.execute(ad_stmt)).scalars().all()}
+        if not ad_map:
+            return 0, []
+        cmp_name_map = {
+            c.id: c.name
+            for c in (await self.session.execute(select(MetaCampaignRecord))).scalars().all()
+        }
+
         v_stmt = select(MetaVideoInsightsDailyRecord).where(
             MetaVideoInsightsDailyRecord.date_start >= since,
             MetaVideoInsightsDailyRecord.date_start <= until,
@@ -758,19 +896,19 @@ class MetaAdsRepository:
         if account_id:
             v_stmt = v_stmt.where(MetaVideoInsightsDailyRecord.account_id == account_id)
         v_rows = list((await self.session.execute(v_stmt)).scalars().all())
-        if not v_rows:
-            return 0, []
 
-        ad_stmt = select(MetaAdRecord)
-        if account_id:
-            ad_stmt = ad_stmt.where(MetaAdRecord.account_id == account_id)
-        ad_map = {a.id: a for a in (await self.session.execute(ad_stmt)).scalars().all()}
-        ad_agg = await self._aggregate_insights_by_entity(
-            account_id=account_id, entity_level="ad", since=since, until=until
+        ad_agg = (
+            period_ad_override
+            if period_ad_override is not None
+            else await self._aggregate_insights_by_entity(
+                account_id=account_id, entity_level="ad", since=since, until=until
+            )
         )
 
         grouped: dict[str, dict[str, Any]] = {}
         for v in v_rows:
+            if v.ad_id not in ad_map:
+                continue
             g = grouped.setdefault(
                 v.ad_id,
                 {
@@ -816,7 +954,9 @@ class MetaAdsRepository:
             m = ad_agg.get(aid, {})
             spend = float(m.get("spend") or 0.0)
             imp = int(m.get("impressions") or 0)
-            leads = int(m.get("leads") or 0)
+            form_leads = int(m.get("leads") or 0)
+            msgs = int(m.get("messaging_conversations") or 0)
+            eff_results = form_leads + msgs
             plays = g["video_plays"]
             v3s = g["video_3s_views"]
             thru = g["thruplays"]
@@ -831,13 +971,14 @@ class MetaAdsRepository:
                     "ad_id": aid,
                     "ad_name": ad.name,
                     "campaign_id": ad.campaign_id,
+                    "campaign_name": cmp_name_map.get(ad.campaign_id, ""),
                     "adset_id": ad.adset_id,
                     "effective_status": ad.effective_status,
                     "thumbnail_url": ad.thumbnail_url,
                     "spend": round(spend, 2),
                     "impressions": imp,
-                    "leads": leads,
-                    "cpl": _safe_cpl(spend, leads),
+                    "leads": eff_results,
+                    "cpl": _safe_cpl(spend, eff_results),
                     "video_plays": plays,
                     "video_3s_views": v3s,
                     "thruplays": thru,

@@ -74,16 +74,24 @@ export interface MetaCampaignRow {
   objective: string;
   status: string;
   effective_status: string;
+  start_time: string | null;
   daily_budget: number | null;
   lifetime_budget: number | null;
   spend: number;
+  spend_share_pct: number;
   impressions: number;
   reach: number;
+  frequency: number;
   clicks: number;
   ctr: number;
   cpc: number;
   leads: number;
+  lead_share_pct: number;
+  messaging_conversations: number;
+  result_type?: "wa" | "form" | "mixed" | "none" | string;
   cpl: number | null;
+  cpr?: number | null;
+  cpr_label?: string;
 }
 
 export interface MetaAdSetRow {
@@ -125,13 +133,18 @@ export interface MetaAdRow {
   ctr: number;
   cpc: number;
   leads: number;
+  messaging_conversations?: number;
+  result_type?: "wa" | "form" | "mixed" | "none" | string;
   cpl: number | null;
+  cpr?: number | null;
+  cpr_label?: string;
 }
 
 export interface MetaVideoAdRow {
   ad_id: string;
   ad_name: string;
   campaign_id: string;
+  campaign_name?: string;
   adset_id: string;
   effective_status: string;
   thumbnail_url: string | null;
@@ -164,4 +177,57 @@ export interface MetaSyncRunRow {
   error_message: string | null;
   started_at: string;
   completed_at: string | null;
+}
+
+export type MetaAdVerdict =
+  | "scale_winner"
+  | "pause_waste"
+  | "high_cpl"
+  | "fix_hook"
+  | "fix_hold"
+  | "good_views_no_leads"
+  | "learning_wait"
+  | "awareness_ok";
+
+export interface MetaAdSuggestion {
+  entity_level: "campaign" | "ad";
+  entity_id: string;
+  entity_name: string;
+  campaign_id?: string;
+  campaign_name?: string;
+  verdict: MetaAdVerdict;
+  secondary_verdicts?: MetaAdVerdict[];
+  confidence: "high" | "needs_more_data";
+  severity: "success" | "warning" | "danger" | "info";
+  spend: number;
+  leads: number;
+  cpl: number | null;
+  spend_share_pct: number;
+  lead_share_pct: number;
+  headline: string;
+  recommendation: string;
+  extra_notes?: string[];
+}
+
+export interface MetaActiveDashboardResponse {
+  account_id: string | null;
+  account_name: string;
+  currency: string;
+  since: string;
+  until: string;
+  configured: boolean;
+  target_cpl: number;
+  min_sample_spend: number;
+  total_spend: number;
+  total_impressions: number;
+  total_reach: number;
+  total_leads: number;
+  avg_cpl: number | null;
+  sync_status: string;
+  last_synced_at: string | null;
+  data_source: "meta_live_aggregate" | "db_cached";
+  active_campaigns: MetaCampaignRow[];
+  active_ads: MetaAdRow[];
+  active_videos: MetaVideoAdRow[];
+  suggestions: MetaAdSuggestion[];
 }

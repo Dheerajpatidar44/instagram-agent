@@ -93,16 +93,24 @@ class MetaCampaignRow(BaseModel):
     objective: str = ""
     status: str = ""
     effective_status: str = ""
+    start_time: Optional[str] = None
     daily_budget: Optional[float] = None
     lifetime_budget: Optional[float] = None
     spend: float = 0.0
+    spend_share_pct: float = 0.0
     impressions: int = 0
     reach: int = 0
+    frequency: float = 0.0
     clicks: int = 0
     ctr: float = 0.0
     cpc: float = 0.0
     leads: int = 0
+    lead_share_pct: float = 0.0
+    messaging_conversations: int = 0
+    result_type: str = "none"
     cpl: Optional[float] = None
+    cpr: Optional[float] = None
+    cpr_label: str = ""
 
 
 class MetaAdSetRow(BaseModel):
@@ -144,13 +152,18 @@ class MetaAdRow(BaseModel):
     ctr: float = 0.0
     cpc: float = 0.0
     leads: int = 0
+    messaging_conversations: int = 0
+    result_type: str = "none"
     cpl: Optional[float] = None
+    cpr: Optional[float] = None
+    cpr_label: str = ""
 
 
 class MetaVideoAdRow(BaseModel):
     ad_id: str
     ad_name: str
     campaign_id: str
+    campaign_name: str = ""
     adset_id: str
     effective_status: str = ""
     thumbnail_url: Optional[str] = None
@@ -183,3 +196,55 @@ class MetaSyncRunRow(BaseModel):
     error_message: Optional[str] = None
     started_at: str
     completed_at: Optional[str] = None
+
+
+class MetaAdSuggestion(BaseModel):
+    entity_level: Literal["campaign", "ad"]
+    entity_id: str
+    entity_name: str
+    campaign_id: str = ""
+    campaign_name: str = ""
+    verdict: Literal[
+        "scale_winner",
+        "pause_waste",
+        "high_cpl",
+        "fix_hook",
+        "fix_hold",
+        "good_views_no_leads",
+        "learning_wait",
+        "awareness_ok",
+    ]
+    secondary_verdicts: list[str] = Field(default_factory=list)
+    confidence: Literal["high", "needs_more_data"] = "high"
+    severity: Literal["success", "warning", "danger", "info"] = "info"
+    spend: float = 0.0
+    leads: int = 0
+    cpl: Optional[float] = None
+    spend_share_pct: float = 0.0
+    lead_share_pct: float = 0.0
+    headline: str
+    recommendation: str
+    extra_notes: list[str] = Field(default_factory=list)
+
+
+class MetaActiveDashboardResponse(BaseModel):
+    account_id: Optional[str] = None
+    account_name: str = ""
+    currency: str = "INR"
+    since: str
+    until: str
+    configured: bool = False
+    target_cpl: float = 0.0
+    min_sample_spend: float = 500.0
+    total_spend: float = 0.0
+    total_impressions: int = 0
+    total_reach: int = 0
+    total_leads: int = 0
+    avg_cpl: Optional[float] = None
+    sync_status: str = "idle"
+    last_synced_at: Optional[str] = None
+    data_source: Literal["meta_live_aggregate", "db_cached"] = "db_cached"
+    active_campaigns: list[MetaCampaignRow] = Field(default_factory=list)
+    active_ads: list[MetaAdRow] = Field(default_factory=list)
+    active_videos: list[MetaVideoAdRow] = Field(default_factory=list)
+    suggestions: list[MetaAdSuggestion] = Field(default_factory=list)

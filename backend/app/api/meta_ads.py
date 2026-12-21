@@ -12,13 +12,20 @@ from app.database.meta_ads_repository import MetaAdsRepository
 from app.database.session import get_db_session
 from app.schemas.meta_ads import (
     MetaAccountSummary,
+    MetaActiveDashboardResponse,
     MetaSyncRunRow,
     MetaSyncStatusResponse,
     TriggerMetaAdsSyncRequest,
     UpdateMetaAccountTargetsRequest,
 )
+from app.services.meta_ads_advisor_service import generate_active_ad_suggestions
+from app.services.meta_ads_client import MetaAdsClient
 from app.utils.errors import NotFoundAppError
 from app.workers.meta_ads_sync_worker import get_meta_ads_sync_worker
+
+# Short-lived in-memory TTL cache for exact aggregate period insights (deduplicated reach/frequency)
+_PERIOD_CACHE: dict[tuple[str, str, str], tuple[float, dict[str, dict[str, Any]], dict[str, dict[str, Any]]]] = {}
+_PERIOD_CACHE_TTL_SEC = 300.0
 
 router = APIRouter(
     prefix="/api/dashboard/meta-ads",
@@ -106,6 +113,130 @@ async def trigger_meta_ads_sync(
             else "A Meta Ads sync is already running."
         ),
     }
+
+
+@router.get("/active-dashboard", response_model=MetaActiveDashboardResponse)
+async def get_active_meta_ads_dashboard(
+    account_id: Optional[str] = Query(default=None),
+    since: Optional[str] = Query(default=None),
+    until: Optional[str] = Query(default=None),
+    session: AsyncSession = Depends(get_db_session),
+) -> MetaActiveDashboardResponse:
+    """Single clean payload returning ONLY ACTIVE campaigns, ACTIVE video ads, exact aggregate reach, and AI suggestions."""
+    import time
+
+    settings = get_settings()
+    start_str, end_str = _default_date_range(since, until)
+    repo = MetaAdsRepository(session)
+    accounts = await repo.list_accounts()
+    selected_acct = (
+        next((a for a in accounts if a.id == account_id), None)
+        if account_id
+        else (accounts[0] if accounts else None)
+    )
+    eff_acct_id = selected_acct.id if selected_acct else account_id
+
+    cmp_override: dict[str, dict[str, Any]] | None = None
+    ad_override: dict[str, dict[str, Any]] | None = None
+    data_source = "db_cached"
+
+    # Fetch exact deduplicated aggregate reach/frequency from Meta Insights API (5-min TTL cache)
+    if settings.has_meta_ads_config and eff_acct_id:
+        cache_key = (eff_acct_id, start_str, end_str)
+        cached = _PERIOD_CACHE.get(cache_key)
+        now_ts = time.monotonic()
+        if cached and (now_ts - cached[0]) < _PERIOD_CACHE_TTL_SEC:
+            cmp_override, ad_override = cached[1], cached[2]
+            data_source = "meta_live_aggregate"
+        else:
+            try:
+                client = MetaAdsClient(settings)
+                cmp_override = await client.fetch_period_insights(
+                    eff_acct_id, level="campaign", since=start_str, until=end_str
+                )
+                ad_override = await client.fetch_period_insights(
+                    eff_acct_id, level="ad", since=start_str, until=end_str
+                )
+                _PERIOD_CACHE[cache_key] = (now_ts, cmp_override, ad_override)
+                data_source = "meta_live_aggregate"
+            except Exception:
+                cmp_override = None
+                ad_override = None
+                data_source = "db_cached"
+
+    _, active_campaigns = await repo.list_campaigns_with_metrics(
+        account_id=eff_acct_id,
+        since=start_str,
+        until=end_str,
+        active_only=True,
+        period_override=cmp_override,
+        limit=100,
+    )
+    _, active_ads = await repo.list_ads_with_metrics(
+        account_id=eff_acct_id,
+        campaign_id=None,
+        adset_id=None,
+        since=start_str,
+        until=end_str,
+        active_campaigns_only=True,
+        period_override=ad_override,
+        limit=200,
+    )
+    _, active_videos = await repo.list_video_analytics(
+        account_id=eff_acct_id,
+        since=start_str,
+        until=end_str,
+        active_campaigns_only=True,
+        sort_by="hook_rate_pct",
+        period_ad_override=ad_override,
+        limit=100,
+    )
+
+    total_spend = round(sum(float(c.get("spend") or 0.0) for c in active_campaigns), 2)
+    total_impressions = sum(int(c.get("impressions") or 0) for c in active_campaigns)
+    total_reach = sum(int(c.get("reach") or 0) for c in active_campaigns)
+    total_leads = sum(int(c.get("leads") or 0) for c in active_campaigns)
+    avg_cpl = round(total_spend / total_leads, 2) if total_leads > 0 else None
+
+    currency = selected_acct.currency if selected_acct else "INR"
+    target_cpl = float(selected_acct.target_cpl or 0.0) if selected_acct else float(settings.meta_ads_target_cpl or 0.0)
+    min_sample_spend = float(selected_acct.min_sample_spend or 500.0) if selected_acct else float(settings.meta_ads_min_sample_spend or 500.0)
+
+    suggestions = generate_active_ad_suggestions(
+        active_campaigns=active_campaigns,
+        active_ads=active_ads,
+        active_videos=active_videos,
+        currency=currency,
+        target_cpl=target_cpl,
+        min_sample_spend=min_sample_spend,
+    )
+
+    return MetaActiveDashboardResponse(
+        account_id=eff_acct_id,
+        account_name=selected_acct.name if selected_acct else "",
+        currency=currency,
+        since=start_str,
+        until=end_str,
+        configured=settings.has_meta_ads_config,
+        target_cpl=target_cpl,
+        min_sample_spend=min_sample_spend,
+        total_spend=total_spend,
+        total_impressions=total_impressions,
+        total_reach=total_reach,
+        total_leads=total_leads,
+        avg_cpl=avg_cpl,
+        sync_status=selected_acct.sync_status if selected_acct else "idle",
+        last_synced_at=(
+            selected_acct.last_synced_at.isoformat()
+            if (selected_acct and selected_acct.last_synced_at)
+            else None
+        ),
+        data_source=data_source,  # type: ignore[arg-type]
+        active_campaigns=active_campaigns,
+        active_ads=active_ads,
+        active_videos=active_videos,
+        suggestions=suggestions,
+    )
 
 
 @router.get("/overview")

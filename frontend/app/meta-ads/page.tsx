@@ -1,98 +1,92 @@
 "use client";
 
 import React, { useCallback, useEffect, useState } from "react";
-import { RefreshCw } from "lucide-react";
+import { IndianRupee, RefreshCw } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
-import { CampaignsTab } from "@/components/meta-ads/campaigns-tab";
-import { OverviewTab } from "@/components/meta-ads/overview-tab";
-import { SettingsTab } from "@/components/meta-ads/settings-tab";
+import { ActiveCampaignsTable } from "@/components/meta-ads/active-campaigns-table";
+import { AiSuggestionsPanel } from "@/components/meta-ads/ai-suggestions-panel";
 import { VideoTab } from "@/components/meta-ads/video-tab";
 import {
-  getMetaAdsOverview,
-  getMetaAdsStatus,
+  getMetaActiveDashboard,
   triggerMetaAdsSync,
+  updateMetaAccountTargets,
 } from "@/lib/api/meta-ads";
-import type {
-  MetaInsightsOverview,
-  MetaSyncStatusResponse,
-} from "@/types/meta-ads";
-
-type MetaAdsTab = "overview" | "campaigns" | "video" | "settings";
+import type { MetaActiveDashboardResponse } from "@/types/meta-ads";
 
 const DATE_RANGES = [
-  { id: "today", label: "Today", days: 0 },
-  { id: "7d", label: "Last 7 Days", days: 6 },
-  { id: "30d", label: "Last 30 Days", days: 29 },
-  { id: "90d", label: "Last 90 Days", days: 89 },
+  { id: "today", label: "Today" },
+  { id: "yesterday", label: "Yesterday" },
+  { id: "7d", label: "Last 7 Days" },
+  { id: "30d", label: "Last 30 Days" },
+  { id: "custom", label: "Custom" },
 ] as const;
 
-function computeRange(days: number): { since: string; until: string } {
-  const now = new Date();
-  const until = now.toISOString().slice(0, 10);
-  const start = new Date(now.getTime() - days * 86_400_000);
-  return { since: start.toISOString().slice(0, 10), until };
+function istDateStr(offsetDays = 0): string {
+  const now = new Date(Date.now() + offsetDays * 86_400_000);
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(now);
 }
 
 export default function MetaAdsPage() {
-  const [activeTab, setActiveTab] = useState<MetaAdsTab>("overview");
   const [rangeId, setRangeId] = useState<(typeof DATE_RANGES)[number]["id"]>("30d");
-  const [selectedAccountId, setSelectedAccountId] = useState<string>("");
-  const [status, setStatus] = useState<MetaSyncStatusResponse | null>(null);
-  const [overview, setOverview] = useState<MetaInsightsOverview | null>(null);
+  const [since, setSince] = useState("");
+  const [until, setUntil] = useState("");
+  const [data, setData] = useState<MetaActiveDashboardResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
   const [bannerMsg, setBannerMsg] = useState<string | null>(null);
-
-  const [dateRange, setDateRange] = useState<{ since: string; until: string }>({
-    since: "",
-    until: "",
-  });
+  const [targetCplInput, setTargetCplInput] = useState("");
+  const [savingTarget, setSavingTarget] = useState(false);
 
   useEffect(() => {
-    const found = DATE_RANGES.find((r) => r.id === rangeId) || DATE_RANGES[2];
-    setDateRange(computeRange(found.days));
+    if (rangeId === "today") {
+      const t = istDateStr(0);
+      setSince(t);
+      setUntil(t);
+    } else if (rangeId === "yesterday") {
+      const y = istDateStr(-1);
+      setSince(y);
+      setUntil(y);
+    } else if (rangeId === "7d") {
+      setSince(istDateStr(-6));
+      setUntil(istDateStr(0));
+    } else if (rangeId === "30d") {
+      setSince(istDateStr(-29));
+      setUntil(istDateStr(0));
+    }
   }, [rangeId]);
 
-  const loadStatusAndOverview = useCallback(async () => {
-    if (!dateRange.since || !dateRange.until) return;
+  const load = useCallback(async () => {
+    if (!since || !until) return;
     setLoading(true);
     try {
-      const st = await getMetaAdsStatus();
-      setStatus(st);
-      const acctId = selectedAccountId || st.accounts[0]?.id || "";
-      if (!selectedAccountId && acctId) {
-        setSelectedAccountId(acctId);
-      }
-      const ov = await getMetaAdsOverview({
-        account_id: acctId || undefined,
-        since: dateRange.since,
-        until: dateRange.until,
-      });
-      setOverview(ov);
+      const res = await getMetaActiveDashboard({ since, until });
+      setData(res);
+      setTargetCplInput(String(res.target_cpl || 0));
     } catch {
-      setStatus(null);
-      setOverview(null);
+      setData(null);
     } finally {
       setLoading(false);
     }
-  }, [selectedAccountId, dateRange.since, dateRange.until]);
+  }, [since, until]);
 
   useEffect(() => {
-    loadStatusAndOverview();
-  }, [loadStatusAndOverview]);
+    load();
+  }, [load]);
 
   async function handleSync() {
     setSyncing(true);
     setBannerMsg(null);
     try {
-      const res = await triggerMetaAdsSync({
-        account_id: selectedAccountId || undefined,
-        sync_type: "incremental",
-      });
+      const res = await triggerMetaAdsSync({ sync_type: "incremental" });
       setBannerMsg(res.message);
       if (res.started) {
         setTimeout(() => {
-          loadStatusAndOverview();
+          load();
         }, 4000);
       }
     } catch (err) {
@@ -102,53 +96,48 @@ export default function MetaAdsPage() {
     }
   }
 
-  const selectedAccount =
-    status?.accounts.find((a) => a.id === selectedAccountId) ||
-    status?.accounts[0] ||
-    null;
+  async function handleSaveTargetCpl() {
+    if (!data?.account_id) return;
+    setSavingTarget(true);
+    try {
+      await updateMetaAccountTargets(data.account_id, {
+        target_cpl: Math.max(0, Number(targetCplInput) || 0),
+        min_sample_spend: data.min_sample_spend || 500,
+      });
+      await load();
+      setBannerMsg("Target CPL updated.");
+    } catch {
+      setBannerMsg("Could not save Target CPL.");
+    } finally {
+      setSavingTarget(false);
+    }
+  }
+
+  const currency = data?.currency || "INR";
+  const sym = currency === "INR" ? "₹" : `${currency} `;
 
   return (
     <AppShell
       title="Meta Ads"
-      subtitle="Campaign, Ad Set, Ad & Video Retention Analytics"
+      subtitle="Active campaigns, active video analytics & AI recommendations"
       actions={
-        <div className="flex flex-wrap items-center gap-2.5">
-          {status && status.accounts.length > 1 && (
-            <select
-              value={selectedAccountId}
-              onChange={(e) => setSelectedAccountId(e.target.value)}
-              className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 outline-none focus:border-indigo-500"
-            >
-              {status.accounts.map((a) => (
-                <option key={a.id} value={a.id}>
-                  {a.name}
-                </option>
-              ))}
-            </select>
+        <div className="flex flex-wrap items-center gap-2">
+          {data?.last_synced_at && (
+            <span className="rounded-full border border-slate-200 bg-white px-3 py-1.5 text-[11px] font-medium text-slate-600">
+              {data.data_source === "meta_live_aggregate" ? "Live · " : "Cached · "}
+              Synced{" "}
+              {new Intl.DateTimeFormat("en-IN", {
+                timeZone: "Asia/Kolkata",
+                hour: "2-digit",
+                minute: "2-digit",
+              }).format(new Date(data.last_synced_at))}
+            </span>
           )}
-          <select
-            value={rangeId}
-            onChange={(e) =>
-              setRangeId(e.target.value as (typeof DATE_RANGES)[number]["id"])
-            }
-            className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 outline-none focus:border-indigo-500"
-          >
-            {DATE_RANGES.map((r) => (
-              <option key={r.id} value={r.id}>
-                {r.label}
-              </option>
-            ))}
-          </select>
           <button
             type="button"
             onClick={handleSync}
-            disabled={syncing || !status?.configured}
+            disabled={syncing || !data?.configured}
             className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
-            title={
-              status?.configured
-                ? "Sync latest Meta Ads metrics"
-                : "Set META_ADS_ACCESS_TOKEN and META_ADS_AD_ACCOUNT_IDS in backend/.env"
-            }
           >
             <RefreshCw className={`h-3.5 w-3.5 ${syncing ? "animate-spin" : ""}`} />
             {syncing ? "Syncing..." : "Sync Ads"}
@@ -157,19 +146,14 @@ export default function MetaAdsPage() {
       }
     >
       <div className="space-y-5">
-        {status && !status.configured && (
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50/70 px-5 py-3.5">
-            <div className="flex items-center gap-2.5 text-xs text-amber-900">
-              <span className="h-2 w-2 rounded-full bg-amber-500" />
-              <span>
-                <strong className="font-semibold">Meta Ads credentials missing.</strong>{" "}
-                Add <code className="rounded bg-white px-1">META_ADS_ACCESS_TOKEN</code>{" "}
-                (Business System User <code className="rounded bg-white px-1">EAA...</code>{" "}
-                token) and{" "}
-                <code className="rounded bg-white px-1">META_ADS_AD_ACCOUNT_IDS</code> in{" "}
-                <code className="rounded bg-white px-1">backend/.env</code> to start syncing.
-              </span>
-            </div>
+        {data && !data.configured && (
+          <div className="rounded-2xl border border-amber-200 bg-amber-50/70 px-5 py-3 text-xs text-amber-900">
+            <strong>Meta Ads credentials missing.</strong> Add{" "}
+            <code className="rounded bg-white px-1">META_ADS_ACCESS_TOKEN</code> (Business
+            System User <code className="rounded bg-white px-1">EAA...</code> token) and{" "}
+            <code className="rounded bg-white px-1">META_ADS_AD_ACCOUNT_IDS</code> in{" "}
+            <code className="rounded bg-white px-1">backend/.env</code> to load live active
+            campaigns.
           </div>
         )}
 
@@ -179,56 +163,98 @@ export default function MetaAdsPage() {
           </div>
         )}
 
-        {/* Tabs */}
-        <div className="flex flex-wrap items-center gap-2">
-          {(
-            [
-              { id: "overview", label: "Overview" },
-              { id: "campaigns", label: "Campaigns" },
-              { id: "video", label: "Video Analytics" },
-              { id: "settings", label: "Settings & History" },
-            ] as const
-          ).map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setActiveTab(t.id)}
-              className={`rounded-xl px-4 py-2 text-xs font-semibold transition ${
-                activeTab === t.id
-                  ? "bg-indigo-600 text-white shadow-xs"
-                  : "border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
-              }`}
+        {/* Minimal Top Bar: Total Spend + IST Date Filter + Inline Target CPL */}
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-600 to-violet-600 text-white">
+              <IndianRupee className="h-5 w-5" />
+            </div>
+            <div>
+              <p className="text-[11px] font-medium text-slate-500">
+                Total Active Spend
+              </p>
+              <p className="text-xl font-bold leading-tight text-slate-950">
+                {data
+                  ? `${sym}${data.total_spend.toLocaleString("en-IN", { maximumFractionDigits: 1 })}`
+                  : "—"}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={rangeId}
+              onChange={(e) =>
+                setRangeId(e.target.value as (typeof DATE_RANGES)[number]["id"])
+              }
+              className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-800 outline-none focus:border-indigo-500"
             >
-              {t.label}
-            </button>
-          ))}
+              {DATE_RANGES.map((r) => (
+                <option key={r.id} value={r.id}>
+                  {r.label}
+                </option>
+              ))}
+            </select>
+
+            {rangeId === "custom" && (
+              <div className="flex items-center gap-1.5 text-xs">
+                <input
+                  type="date"
+                  value={since}
+                  onChange={(e) => setSince(e.target.value)}
+                  className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1.5 text-xs text-slate-800"
+                />
+                <span className="text-slate-400">to</span>
+                <input
+                  type="date"
+                  value={until}
+                  onChange={(e) => setUntil(e.target.value)}
+                  className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1.5 text-xs text-slate-800"
+                />
+              </div>
+            )}
+
+            {data?.account_id && (
+              <div className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs">
+                <span className="text-[11px] text-slate-500">Target CPL ({sym})</span>
+                <input
+                  type="number"
+                  min="0"
+                  step="5"
+                  value={targetCplInput}
+                  onChange={(e) => setTargetCplInput(e.target.value)}
+                  className="w-16 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-xs font-semibold text-slate-900 outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={handleSaveTargetCpl}
+                  disabled={savingTarget}
+                  className="rounded-md bg-slate-900 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                >
+                  {savingTarget ? "..." : "Set"}
+                </button>
+              </div>
+            )}
+          </div>
         </div>
 
-        {activeTab === "overview" && (
-          <OverviewTab overview={overview} loading={loading} />
-        )}
-        {activeTab === "campaigns" && (
-          <CampaignsTab
-            accountId={selectedAccountId || undefined}
-            since={dateRange.since}
-            until={dateRange.until}
-            currency={selectedAccount?.currency || "INR"}
-          />
-        )}
-        {activeTab === "video" && (
-          <VideoTab
-            accountId={selectedAccountId || undefined}
-            since={dateRange.since}
-            until={dateRange.until}
-          />
-        )}
-        {activeTab === "settings" && (
-          <SettingsTab
-            status={status}
-            selectedAccount={selectedAccount}
-            onUpdated={loadStatusAndOverview}
-          />
-        )}
+        {/* 1. Active Campaigns Table */}
+        <ActiveCampaignsTable
+          campaigns={data?.active_campaigns || []}
+          activeAds={data?.active_ads || []}
+          activeVideos={data?.active_videos || []}
+          currency={currency}
+          loading={loading}
+        />
+
+        {/* 2. Active Video Ads Analytics */}
+        <VideoTab rows={data?.active_videos || []} loading={loading} />
+
+        {/* 3. AI Agent Suggestions */}
+        <AiSuggestionsPanel
+          suggestions={data?.suggestions || []}
+          currency={currency}
+        />
       </div>
     </AppShell>
   );

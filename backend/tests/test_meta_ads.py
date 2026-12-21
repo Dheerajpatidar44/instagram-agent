@@ -235,3 +235,200 @@ async def test_sync_account_is_idempotent(initialized_db):
         assert vids[0]["hook_rate_pct"] == 30.0
         assert vids[0]["hold_rate_pct"] == 40.0
         assert vids[0]["play_curve"] == [100.0, 58.0, 42.0, 30.0]
+
+
+@pytest.mark.asyncio
+async def test_active_only_3_level_filter_and_period_override(initialized_db):
+    from datetime import datetime, timezone
+
+    from app.services.meta_ads_advisor_service import generate_active_ad_suggestions
+
+    factory = get_session_factory()
+    async with factory() as session:
+        repo = MetaAdsRepository(session)
+        await repo.upsert_account(account_id="act_active", name="Active Acct", currency="INR")
+        await repo.upsert_campaigns(
+            "act_active",
+            [
+                {
+                    "id": "c_active",
+                    "name": "Live Campaign",
+                    "objective": "OUTCOME_LEADS",
+                    "status": "ACTIVE",
+                    "effective_status": "ACTIVE",
+                    "start_time": datetime(2026, 12, 10, 6, 30, tzinfo=timezone.utc),
+                },
+                {
+                    "id": "c_paused",
+                    "name": "Paused Campaign",
+                    "objective": "OUTCOME_LEADS",
+                    "status": "PAUSED",
+                    "effective_status": "PAUSED",
+                },
+            ],
+        )
+        await repo.upsert_adsets(
+            "act_active",
+            [
+                {
+                    "id": "as_active",
+                    "campaign_id": "c_active",
+                    "name": "Live AdSet",
+                    "status": "ACTIVE",
+                    "effective_status": "ACTIVE",
+                },
+                {
+                    "id": "as_under_paused",
+                    "campaign_id": "c_paused",
+                    "name": "Orphan Active AdSet",
+                    "status": "ACTIVE",
+                    "effective_status": "ACTIVE",
+                },
+            ],
+        )
+        await repo.upsert_ads(
+            "act_active",
+            [
+                {
+                    "id": "ad_live",
+                    "campaign_id": "c_active",
+                    "adset_id": "as_active",
+                    "name": "Real Live Video Ad",
+                    "status": "ACTIVE",
+                    "effective_status": "ACTIVE",
+                    "creative_format": "video",
+                },
+                {
+                    "id": "ad_hidden",
+                    "campaign_id": "c_paused",
+                    "adset_id": "as_under_paused",
+                    "name": "Hidden Child Video Ad",
+                    "status": "ACTIVE",
+                    "effective_status": "ACTIVE",
+                    "creative_format": "video",
+                },
+            ],
+        )
+        await repo.upsert_video_insights(
+            "act_active",
+            [
+                {
+                    "ad_id": "ad_live",
+                    "date_start": "2026-12-20",
+                    "video_plays": 1000,
+                    "video_3s_views": 300,
+                    "thruplays": 60,
+                    "p100": 50,
+                },
+                {
+                    "ad_id": "ad_hidden",
+                    "date_start": "2026-12-20",
+                    "video_plays": 1000,
+                    "video_3s_views": 400,
+                    "thruplays": 120,
+                    "p100": 90,
+                },
+            ],
+        )
+
+        # Period override supplies deduplicated reach (NOT daily sum)
+        cmp_override = {
+            "c_active": {
+                "spend": 2000.0,
+                "impressions": 10000,
+                "reach": 6420,
+                "frequency": 1.56,
+                "clicks": 180,
+                "ctr": 1.8,
+                "leads": 10,
+                "messaging_conversations": 0,
+            }
+        }
+        tot_c, cmps = await repo.list_campaigns_with_metrics(
+            account_id="act_active",
+            since="2026-12-01",
+            until="2026-12-21",
+            active_only=True,
+            period_override=cmp_override,
+        )
+        assert tot_c == 1
+        assert cmps[0]["id"] == "c_active"
+        assert cmps[0]["reach"] == 6420
+        assert cmps[0]["start_time"] is not None
+        assert cmps[0]["spend_share_pct"] == 100.0
+
+        # 3-level ACTIVE filter hides ad_hidden whose parent campaign is PAUSED
+        tot_v, vids = await repo.list_video_analytics(
+            account_id="act_active",
+            since="2026-12-01",
+            until="2026-12-21",
+            active_only=True,
+        )
+        assert tot_v == 1
+        assert vids[0]["ad_id"] == "ad_live"
+
+    # AI Advisor verdicts check
+    verdicts = generate_active_ad_suggestions(
+        active_campaigns=[{"id": "c1", "spend": 3000.0, "leads": 20}],
+        active_ads=[
+            {"id": "a_win", "name": "Winner", "spend": 1000.0, "impressions": 5000, "ctr": 2.0, "leads": 18, "cpl": 55.6},
+            {"id": "a_waste", "name": "Waste", "spend": 900.0, "impressions": 4000, "ctr": 0.6, "leads": 0, "cpl": None},
+            {"id": "a_early", "name": "Early", "spend": 120.0, "impressions": 500, "ctr": 1.0, "leads": 0, "cpl": None},
+            {"id": "a_high", "name": "High CPL", "spend": 980.0, "impressions": 4000, "ctr": 1.2, "leads": 2, "cpl": 490.0},
+        ],
+        active_videos=[
+            {"ad_id": "a_win", "hook_rate_pct": 14.0, "hold_rate_pct": 40.0, "video_3s_views": 700},
+        ],
+        currency="INR",
+        target_cpl=100.0,
+        min_sample_spend=500.0,
+    )
+    codes = {v["verdict"] for v in verdicts}
+    assert "scale_winner" in codes
+    assert "pause_waste" in codes
+    assert "learning_wait" in codes
+    assert "high_cpl" in codes
+    # 1 card per ad: fix_hook is merged into Winner's secondary_verdicts
+    win_card = next(v for v in verdicts if v["entity_id"] == "a_win")
+    assert "fix_hook" in win_card["secondary_verdicts"]
+    assert len(win_card["extra_notes"]) == 1
+
+    # Awareness campaign with 0 leads MUST NOT be flagged as pause_waste
+    awr_verdicts = generate_active_ad_suggestions(
+        active_campaigns=[{"id": "c_awr", "objective": "OUTCOME_AWARENESS", "spend": 1400.0, "leads": 0}],
+        active_ads=[
+            {"id": "a_awr", "campaign_id": "c_awr", "name": "Awareness Video", "spend": 1400.0, "impressions": 500000, "ctr": 0.06, "leads": 0, "cpl": None}
+        ],
+        active_videos=[
+            {"ad_id": "a_awr", "hook_rate_pct": 28.0, "hold_rate_pct": 35.0, "video_3s_views": 140000}
+        ],
+        currency="INR",
+        target_cpl=100.0,
+        min_sample_spend=500.0,
+    )
+    assert len(awr_verdicts) == 1
+    assert awr_verdicts[0]["verdict"] == "awareness_ok"
+
+    # Effective results combine WA messaging conversations accurately
+    from app.database.meta_ads_repository import _compute_cpr, _effective_results
+    assert _effective_results(0, 48) == (48, "wa")
+    assert _effective_results(12, 0) == (12, "form")
+    assert _effective_results(5, 10) == (15, "mixed")
+    assert _effective_results(0, 0) == (0, "none")
+
+    # CPR formula: per lead for lead campaigns, per 1k reach for awareness
+    assert _compute_cpr(2906.77, 48, 54709, "OUTCOME_LEADS") == (60.56, "lead")
+    assert _compute_cpr(1000.0, 0, 500000, "OUTCOME_AWARENESS") == (2.0, "1k_reach")
+
+    # Already-PAUSED ad MUST be skipped by AI advisor (no duplicate "Pause waste" suggestion)
+    paused_verdicts = generate_active_ad_suggestions(
+        active_campaigns=[{"id": "c1", "objective": "OUTCOME_LEADS", "spend": 1000.0, "leads": 0}],
+        active_ads=[
+            {"id": "a_p", "campaign_id": "c1", "name": "Already Paused", "effective_status": "PAUSED", "spend": 1000.0, "impressions": 5000, "ctr": 0.5, "leads": 0, "cpl": None}
+        ],
+        active_videos=[],
+        currency="INR",
+        target_cpl=100.0,
+        min_sample_spend=500.0,
+    )
+    assert paused_verdicts == []

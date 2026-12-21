@@ -413,3 +413,82 @@ class MetaAdsClient:
                 }
             )
         return normalized
+
+    async def fetch_period_insights(
+        self,
+        ad_account_id: str,
+        *,
+        level: str,
+        since: str,
+        until: str,
+    ) -> dict[str, dict[str, Any]]:
+        """Fetch deduplicated aggregate metrics for a date range (NO time_increment).
+
+        Matches Meta Ads Manager exactly for unique metrics like Reach, Frequency, CTR, and Avg Watch Time.
+        """
+        id_field = f"{level}_id" if level in ("campaign", "adset", "ad") else "ad_id"
+        fields = [
+            "campaign_id",
+            "adset_id",
+            "ad_id",
+            "spend",
+            "impressions",
+            "reach",
+            "frequency",
+            "cpm",
+            "cpc",
+            "ctr",
+            "clicks",
+            "inline_link_clicks",
+            "actions",
+        ]
+        if level == "ad":
+            fields.extend(
+                [
+                    "video_play_actions",
+                    "video_thruplay_watched_actions",
+                    "video_p25_watched_actions",
+                    "video_p50_watched_actions",
+                    "video_p75_watched_actions",
+                    "video_p95_watched_actions",
+                    "video_p100_watched_actions",
+                    "video_avg_time_watched_actions",
+                    "video_play_curve_actions",
+                ]
+            )
+        raw_rows = await self._fetch_all_pages(
+            f"{ad_account_id}/insights",
+            {
+                "level": level,
+                "time_range": json.dumps({"since": since, "until": until}),
+                "fields": ",".join(fields),
+                "limit": 100,
+            },
+        )
+        by_id: dict[str, dict[str, Any]] = {}
+        for r in raw_rows:
+            entity_id = str(r.get(id_field) or "").strip()
+            if not entity_id:
+                continue
+            raw_actions = r.get("actions") or []
+            act_summary = extract_actions_summary(raw_actions)
+            inline_clicks = int(float(r.get("inline_link_clicks") or 0))
+            by_id[entity_id] = {
+                "entity_level": level,
+                "entity_id": entity_id,
+                "spend": float(r.get("spend") or 0.0),
+                "impressions": int(float(r.get("impressions") or 0)),
+                "reach": int(float(r.get("reach") or 0)),
+                "frequency": float(r.get("frequency") or 0.0),
+                "cpm": float(r.get("cpm") or 0.0),
+                "cpc": float(r.get("cpc") or 0.0),
+                "ctr": float(r.get("ctr") or 0.0),
+                "clicks": int(float(r.get("clicks") or 0)),
+                "link_clicks": inline_clicks or act_summary["link_clicks"],
+                "landing_page_views": act_summary["landing_page_views"],
+                "leads": act_summary["leads"],
+                "messaging_conversations": act_summary["messaging_conversations"],
+                "actions": raw_actions,
+                "_raw": r,
+            }
+        return by_id

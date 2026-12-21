@@ -1,6 +1,7 @@
 import { apiRequest } from "@/lib/api/client";
 import type {
   MetaAccountSummary,
+  MetaActiveDashboardResponse,
   MetaAdRow,
   MetaAdSetRow,
   MetaCampaignRow,
@@ -19,6 +20,16 @@ function toQs(params: Record<string, string | number | undefined | null>) {
   }
   const str = qs.toString();
   return str ? `?${str}` : "";
+}
+
+export function getMetaActiveDashboard(params: {
+  account_id?: string;
+  since?: string;
+  until?: string;
+}) {
+  return apiRequest<MetaActiveDashboardResponse>(
+    `/api/dashboard/meta-ads/active-dashboard${toQs(params)}`
+  );
 }
 
 export function getMetaAdsStatus() {
