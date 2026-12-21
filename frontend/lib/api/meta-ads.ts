@@ -116,20 +116,6 @@ export function getMetaVideoAnalytics(params: {
   );
 }
 
-export function updateMetaAccountTargets(
-  accountId: string,
-  payload: { target_cpl: number; min_sample_spend: number }
-) {
-  return apiRequest<MetaAccountSummary>(
-    `/api/dashboard/meta-ads/accounts/${encodeURIComponent(accountId)}/targets`,
-    {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    }
-  );
-}
-
 export function listMetaSyncRuns(params?: {
   account_id?: string;
   limit?: number;

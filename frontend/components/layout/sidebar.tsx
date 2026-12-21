@@ -59,7 +59,7 @@ export function Sidebar({
           />
           <div className="leading-tight">
             <span className="block text-lg font-semibold tracking-tight text-slate-900">
-              Iota IG Agent
+              IOTA IG Agent
             </span>
           </div>
         </Link>
