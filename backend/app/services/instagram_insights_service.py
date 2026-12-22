@@ -929,6 +929,28 @@ class InstagramInsightsService:
                 if not self.settings.dev_mock_mode and self.settings.has_auth_configured:
                     await self._classify_untagged_posts_ai(max_items=75)
 
+                # 4. Daily follower snapshot + cached audience demographics (6h guard)
+                if followers_count > 0:
+                    try:
+                        ist_today = (
+                            datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
+                        ).strftime("%Y-%m-%d")
+                        async with factory() as session:
+                            await GenerationRepository(session).upsert_daily_follower_snapshot(
+                                ig_user_id=target_id,
+                                snapshot_date=ist_today,
+                                followers_count=followers_count,
+                                media_count=ig_media_count,
+                            )
+                    except Exception as exc:
+                        logger.warning("Daily follower snapshot skipped: %s", exc)
+                try:
+                    await self.sync_audience_demographics(
+                        client, target_id, access_token, force=False
+                    )
+                except Exception as exc:
+                    logger.warning("Audience demographics sync skipped: %s", exc)
+
                 async with factory() as session:
                     repo = GenerationRepository(session)
                     all_rows = await repo.get_ig_insight_snapshots(limit=5000)
@@ -1050,6 +1072,242 @@ Return structured JSON matching _TopicTagBatch with exact `ig_media_id` and `top
                 break
         return classified_total
 
+    # ------------------------------------------------------------------
+    # Audience Demographics & Geography (Followers / Reached / Engaged)
+    # ------------------------------------------------------------------
+
+    _AGE_ORDER = {
+        "13-17": 0,
+        "18-24": 1,
+        "25-34": 2,
+        "35-44": 3,
+        "45-54": 4,
+        "55-64": 5,
+        "65+": 6,
+        "Unknown": 7,
+    }
+
+    @classmethod
+    def _parse_demographic_results(
+        cls, response: dict[str, Any], *, breakdown: str
+    ) -> tuple[list[dict[str, Any]], int]:
+        data = response.get("data") or []
+        if not data:
+            return [], 0
+        total_val = data[0].get("total_value") or {}
+        breakdowns = total_val.get("breakdowns") or []
+        if not breakdowns:
+            return [], 0
+        results = breakdowns[0].get("results") or []
+        raw_items: list[tuple[str, int]] = []
+        for entry in results:
+            dims = entry.get("dimension_values") or []
+            label = str(dims[0]).strip() if dims else "Unknown"
+            if not label:
+                label = "Unknown"
+            count = int(entry.get("value") or 0)
+            if count <= 0:
+                continue
+            raw_items.append((label, count))
+        total = sum(c for _, c in raw_items)
+        if total <= 0:
+            return [], 0
+        if breakdown == "age":
+            raw_items.sort(key=lambda x: cls._AGE_ORDER.get(x[0], 99))
+        else:
+            raw_items.sort(key=lambda x: x[1], reverse=True)
+        items = [
+            {
+                "label": lbl,
+                "count": cnt,
+                "pct": round((cnt / total) * 100.0, 1),
+            }
+            for lbl, cnt in raw_items
+        ]
+        return items, total
+
+    async def sync_audience_demographics(
+        self,
+        client: httpx.AsyncClient,
+        target_id: str,
+        access_token: str,
+        *,
+        force: bool = False,
+        timeframes: tuple[str, ...] = ("this_month", "last_90_days"),
+    ) -> int:
+        """Fetch & cache follower/reached/engaged demographics with a 6h freshness guard."""
+        factory = get_session_factory()
+        ist_now = datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
+        ist_today = ist_now.strftime("%Y-%m-%d")
+        now_utc = datetime.now(timezone.utc)
+        saved = 0
+
+        jobs: list[tuple[str, str, str]] = [("follower", "follower_demographics", "lifetime")]
+        for tf in timeframes:
+            jobs.append(("reached", "reached_audience_demographics", tf))
+            jobs.append(("engaged", "engaged_audience_demographics", tf))
+
+        for aud_type, metric_name, tf in jobs:
+            if not force:
+                async with factory() as session:
+                    last_ts = await GenerationRepository(
+                        session
+                    ).get_audience_last_fetched_at(
+                        ig_user_id=target_id, audience_type=aud_type, timeframe=tf
+                    )
+                if last_ts is not None:
+                    last_utc = (
+                        last_ts
+                        if last_ts.tzinfo is not None
+                        else last_ts.replace(tzinfo=timezone.utc)
+                    )
+                    if (now_utc - last_utc) < timedelta(hours=6):
+                        continue
+
+            for breakdown in ("age", "gender", "city", "country"):
+                params: dict[str, Any] = {
+                    "metric": metric_name,
+                    "period": "lifetime",
+                    "metric_type": "total_value",
+                    "breakdown": breakdown,
+                    "access_token": access_token,
+                }
+                if tf != "lifetime":
+                    params["timeframe"] = tf
+                try:
+                    resp, _ = await graph_get_json_with_headers(
+                        client,
+                        self.settings.instagram_graph_api_version,
+                        f"{target_id}/insights",
+                        params,
+                    )
+                    items, total_cnt = self._parse_demographic_results(
+                        resp, breakdown=breakdown
+                    )
+                    if items:
+                        async with factory() as session:
+                            await GenerationRepository(
+                                session
+                            ).upsert_audience_demographic_snapshot(
+                                ig_user_id=target_id,
+                                snapshot_date=ist_today,
+                                audience_type=aud_type,
+                                timeframe=tf,
+                                breakdown=breakdown,
+                                items=items,
+                                total_count=total_cnt,
+                            )
+                        saved += 1
+                except Exception as exc:
+                    logger.warning(
+                        "Demographics fetch skipped (%s/%s/%s): %s",
+                        aud_type,
+                        tf,
+                        breakdown,
+                        exc,
+                    )
+        return saved
+
+    async def get_audience_insights(
+        self,
+        *,
+        audience_type: str = "follower",
+        timeframe: str = "this_month",
+        force_sync: bool = False,
+    ) -> dict[str, Any]:
+        """Read cached audience demographics & geography from PostgreSQL."""
+        aud = audience_type if audience_type in ("follower", "reached", "engaged") else "follower"
+        if aud == "follower":
+            tf = "lifetime"
+        else:
+            tf = (
+                timeframe
+                if timeframe in ("this_week", "this_month", "last_14_days", "last_90_days")
+                else "this_month"
+            )
+
+        if force_sync and self.settings.instagram_enabled and self.settings.has_instagram_config:
+            token = normalize_instagram_access_token(self.settings.instagram_access_token)
+            async with httpx.AsyncClient(timeout=25.0) as client:
+                target_id = await self._resolve_target_user_id(client, token)
+                await self.sync_audience_demographics(
+                    client,
+                    target_id,
+                    token,
+                    force=True,
+                    timeframes=(tf,) if tf != "lifetime" else ("this_month", "last_90_days"),
+                )
+
+        factory = get_session_factory()
+        async with factory() as session:
+            repo = GenerationRepository(session)
+            data = await repo.get_latest_audience_demographics(
+                audience_type=aud, timeframe=tf
+            )
+            deltas = await repo.get_follower_growth_deltas()
+
+        # If a specific non-cached timeframe is requested (e.g. this_week / last_14_days), fetch once on demand
+        if (
+            not data.get("age")
+            and not force_sync
+            and self.settings.instagram_enabled
+            and self.settings.has_instagram_config
+            and not self.settings.dev_mock_mode
+        ):
+            try:
+                token = normalize_instagram_access_token(self.settings.instagram_access_token)
+                async with httpx.AsyncClient(timeout=25.0) as client:
+                    target_id = await self._resolve_target_user_id(client, token)
+                    await self.sync_audience_demographics(
+                        client,
+                        target_id,
+                        token,
+                        force=True,
+                        timeframes=(tf,) if tf != "lifetime" else ("this_month",),
+                    )
+                async with factory() as session:
+                    data = await GenerationRepository(
+                        session
+                    ).get_latest_audience_demographics(audience_type=aud, timeframe=tf)
+            except Exception as exc:
+                logger.warning("On-demand audience sync skipped: %s", exc)
+
+        # Build concise data-backed summary bullets
+        summary_lines: list[str] = []
+        age_items = data.get("age") or []
+        gender_items = data.get("gender") or []
+        city_items = data.get("city") or []
+        if age_items:
+            top_age = max(age_items, key=lambda x: x["count"])
+            summary_lines.append(
+                f"Core Age Group: {top_age['label']} ({top_age['pct']}%)"
+            )
+        if city_items:
+            top_city = city_items[0]
+            summary_lines.append(
+                f"Top City: {top_city['label']} ({top_city['pct']}%)"
+            )
+        if gender_items:
+            label_map = {"M": "Male", "F": "Female", "U": "Unspecified"}
+            top_g = gender_items[0]
+            summary_lines.append(
+                f"Top Gender: {label_map.get(top_g['label'], top_g['label'])} ({top_g['pct']}%)"
+            )
+
+        return {
+            "audience_type": aud,
+            "timeframe": tf,
+            "age": age_items,
+            "gender": gender_items,
+            "city": city_items,
+            "country": data.get("country") or [],
+            "total_count": data.get("total_count") or 0,
+            "fetched_at": data.get("fetched_at"),
+            "summary_insights": summary_lines,
+            "followers_delta_7d": deltas.get("delta_7d"),
+            "followers_delta_30d": deltas.get("delta_30d"),
+        }
+
     async def get_growth_insights(
         self,
         *,
@@ -1061,6 +1319,7 @@ Return structured JSON matching _TopicTagBatch with exact `ig_media_id` and `top
         maturity_hours: int = 168,
         posts_limit: int = 20,
         posts_offset: int = 0,
+        trend_granularity: str = "weekly",
     ) -> dict[str, Any]:
         """Instant PostgreSQL read powering the Growth Insights UI across all feed formats."""
         factory = get_session_factory()
@@ -1264,39 +1523,71 @@ Return structured JSON matching _TopicTagBatch with exact `ig_media_id` and `top
             reverse=True,
         )
 
-        # Time-bucketed Trend Series (group by week start or month depending on range)
+        # IST Time-bucketed Trend Series (Daily / Weekly / Monthly)
+        gran = (trend_granularity or "weekly").lower().strip()
+        if gran not in ("daily", "weekly", "monthly"):
+            gran = "weekly"
+        ist_offset = timedelta(hours=5, minutes=30)
+
         trend_buckets: dict[str, dict[str, Any]] = {}
         for r in metric_rows:
             pub = _pub_utc(r.published_at)
             if pub is None:
                 continue
-            if not days or days > 180:
-                bucket_dt = pub.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+            pub_ist = pub + ist_offset
+            if gran == "monthly":
+                bucket_dt = pub_ist.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
                 label = bucket_dt.strftime("%b %y")
+            elif gran == "daily":
+                bucket_dt = pub_ist.replace(hour=0, minute=0, second=0, microsecond=0)
+                label = bucket_dt.strftime("%b %d")
             else:
-                # Bi-weekly / weekly bucket
-                week_start = (pub - timedelta(days=pub.weekday())).replace(
+                week_start = (pub_ist - timedelta(days=pub_ist.weekday())).replace(
                     hour=0, minute=0, second=0, microsecond=0
                 )
+                week_end = week_start + timedelta(days=6)
                 bucket_dt = week_start
-                label = bucket_dt.strftime("%b %d")
-            key = bucket_dt.isoformat()
+                label = f"{week_start.strftime('%b %d')}–{week_end.strftime('%d')}"
+            key = bucket_dt.strftime("%Y-%m-%d")
             entry = trend_buckets.setdefault(
-                key, {"sort_key": bucket_dt.timestamp(), "label": label, "reach": 0, "saves": 0, "shares": 0}
+                key,
+                {
+                    "sort_key": bucket_dt.timestamp(),
+                    "label": label,
+                    "reach": 0,
+                    "saves": 0,
+                    "shares": 0,
+                    "post_count": 0,
+                },
             )
             entry["reach"] += int(r.reach or 0)
             entry["saves"] += int(r.saved or 0)
             entry["shares"] += int(r.shares or 0)
+            entry["post_count"] += 1
 
-        trend_series = [
-            {
-                "label": v["label"],
-                "reach": v["reach"],
-                "saves": v["saves"],
-                "shares": v["shares"],
-            }
-            for v in sorted(trend_buckets.values(), key=lambda x: x["sort_key"])[-12:]
-        ]
+        max_points = 14 if gran == "daily" else 12
+        sorted_buckets = sorted(trend_buckets.values(), key=lambda x: x["sort_key"])[-max_points:]
+        trend_series: list[dict[str, Any]] = []
+        prev_reach: int | None = None
+        for v in sorted_buckets:
+            pc = max(1, int(v["post_count"]))
+            wow_pct: float | None = None
+            if prev_reach is not None and prev_reach > 0:
+                wow_pct = round(((v["reach"] - prev_reach) / prev_reach) * 100.0, 1)
+            trend_series.append(
+                {
+                    "label": v["label"],
+                    "reach": v["reach"],
+                    "saves": v["saves"],
+                    "shares": v["shares"],
+                    "post_count": v["post_count"],
+                    "avg_reach": round(v["reach"] / pc),
+                    "avg_saves": round(v["saves"] / pc),
+                    "avg_shares": round(v["shares"] / pc),
+                    "wow_reach_pct": wow_pct,
+                }
+            )
+            prev_reach = int(v["reach"])
 
         fmt_comp = {
             fmt: _summarize_group(g_rows)

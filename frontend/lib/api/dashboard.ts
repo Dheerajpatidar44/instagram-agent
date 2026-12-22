@@ -11,6 +11,10 @@ import type {
   GenerationResults,
   IdeaReviewResponse,
   InsightsResponse,
+  AudienceInsightsResponse,
+  AudienceTimeframe,
+  AudienceType,
+  TrendGranularity,
   InstagramPostsPageResponse,
   LearningDigestResponse,
   NewsDigestSummary,
@@ -215,6 +219,7 @@ export function getInsights(
         sort_by?: string;
         posts_limit?: number;
         posts_offset?: number;
+        trend_granularity?: TrendGranularity;
       } = false
 ) {
   const opts = typeof params === "boolean" ? { forceSync: params } : params;
@@ -241,7 +246,24 @@ export function getInsights(
   if (typeof opts.posts_offset === "number") {
     qs.set("posts_offset", String(opts.posts_offset));
   }
+  if (opts.trend_granularity) {
+    qs.set("trend_granularity", opts.trend_granularity);
+  }
   return apiRequest<InsightsResponse>(`/api/dashboard/insights?${qs.toString()}`);
+}
+
+export function getAudienceInsights(params: {
+  audience_type?: AudienceType;
+  timeframe?: AudienceTimeframe;
+  force_sync?: boolean;
+}) {
+  const qs = new URLSearchParams();
+  qs.set("audience_type", params.audience_type || "follower");
+  qs.set("timeframe", params.timeframe || "this_month");
+  if (params.force_sync) qs.set("force_sync", "true");
+  return apiRequest<AudienceInsightsResponse>(
+    `/api/dashboard/insights/audience?${qs.toString()}`
+  );
 }
 
 export function triggerInsightsSync() {

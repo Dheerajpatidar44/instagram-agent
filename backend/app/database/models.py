@@ -2,7 +2,7 @@
 
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -833,4 +833,58 @@ class MetaSyncRunRecord(Base):
     )
     completed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
+    )
+
+
+class AudienceDemographicSnapshot(Base):
+    """Daily cached Instagram audience demographics & geography snapshot."""
+
+    __tablename__ = "audience_demographic_snapshots"
+    __table_args__ = (
+        UniqueConstraint(
+            "ig_user_id",
+            "snapshot_date",
+            "audience_type",
+            "timeframe",
+            "breakdown",
+            name="uq_audience_demo_snapshot",
+        ),
+        Index(
+            "ix_audience_demo_lookup",
+            "ig_user_id",
+            "audience_type",
+            "timeframe",
+            "breakdown",
+            "snapshot_date",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    ig_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    snapshot_date: Mapped[str] = mapped_column(String(10), nullable=False)  # YYYY-MM-DD (IST)
+    audience_type: Mapped[str] = mapped_column(String(24), nullable=False)  # follower | reached | engaged
+    timeframe: Mapped[str] = mapped_column(String(24), nullable=False)  # lifetime | this_week | this_month | last_14_days | last_90_days
+    breakdown: Mapped[str] = mapped_column(String(24), nullable=False)  # age | gender | city | country
+    data_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    total_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    fetched_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
+    )
+
+
+class DailyFollowerSnapshot(Base):
+    """Daily follower count history for net weekly/monthly growth tracking."""
+
+    __tablename__ = "daily_follower_snapshots"
+    __table_args__ = (
+        UniqueConstraint("ig_user_id", "snapshot_date", name="uq_daily_follower_snap"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    ig_user_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    snapshot_date: Mapped[str] = mapped_column(String(10), nullable=False)  # YYYY-MM-DD (IST)
+    followers_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    media_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    fetched_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, nullable=False
     )

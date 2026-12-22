@@ -18,12 +18,14 @@ import {
   Users,
 } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
+import { AudienceTab } from "@/components/insights/audience-tab";
 import { useToast } from "@/components/ui/toast";
 import { getInsights, triggerInsightsSync } from "@/lib/api/dashboard";
-import type { InsightsResponse } from "@/types/dashboard";
+import type { InsightsResponse, TrendGranularity } from "@/types/dashboard";
 
-type ViewTab = "overview" | "topics" | "formats" | "source";
+type ViewTab = "overview" | "audience" | "topics" | "formats" | "source";
 type TrendMetric = "reach" | "saves" | "shares";
+type TrendMode = "total" | "avg";
 type TableSort = "reach" | "saved" | "shares";
 
 const FORMAT_LABELS: Record<string, string> = {
@@ -85,6 +87,8 @@ export default function InsightsPage() {
   // Tabs & Chart toggles
   const [activeTab, setActiveTab] = useState<ViewTab>("overview");
   const [trendMetric, setTrendMetric] = useState<TrendMetric>("reach");
+  const [trendGranularity, setTrendGranularity] = useState<TrendGranularity>("weekly");
+  const [trendMode, setTrendMode] = useState<TrendMode>("total");
   const [hoveredTrendIdx, setHoveredTrendIdx] = useState<number | null>(null);
 
   useEffect(() => {
@@ -102,6 +106,7 @@ export default function InsightsPage() {
         sort_by: tableSort,
         posts_limit: POSTS_PAGE_SIZE,
         posts_offset: postsOffset,
+        trend_granularity: trendGranularity,
       });
       setData(res);
     } catch (err) {
@@ -119,6 +124,7 @@ export default function InsightsPage() {
     daysFilter,
     tableSort,
     postsOffset,
+    trendGranularity,
     showToast,
   ]);
 
@@ -195,7 +201,15 @@ export default function InsightsPage() {
 
   // Trend SVG line chart points
   const trendSeries = data?.trend_series || [];
-  const trendValues = trendSeries.map((pt) => pt[trendMetric]);
+  const getTrendVal = (pt: (typeof trendSeries)[number]) => {
+    if (trendMode === "avg") {
+      if (trendMetric === "reach") return pt.avg_reach ?? pt.reach;
+      if (trendMetric === "saves") return pt.avg_saves ?? pt.saves;
+      return pt.avg_shares ?? pt.shares;
+    }
+    return pt[trendMetric];
+  };
+  const trendValues = trendSeries.map(getTrendVal);
   const maxTrendVal = Math.max(1, ...trendValues);
 
   return (
@@ -242,6 +256,8 @@ export default function InsightsPage() {
           onChange={(e) => setDaysFilter(Number(e.target.value))}
           className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-800 outline-none focus:border-indigo-500"
         >
+          <option value={7}>Last 7 Days</option>
+          <option value={14}>Last 14 Days</option>
           <option value={30}>Last 30 Days</option>
           <option value={90}>Last 90 Days</option>
           <option value={180}>Last 180 Days</option>
@@ -424,11 +440,12 @@ export default function InsightsPage() {
             </div>
           )}
 
-          {/* 4 View Tabs */}
+          {/* 5 View Tabs */}
           <div className="flex flex-wrap items-center gap-2">
             {(
               [
                 { id: "overview", label: "Overview" },
+                { id: "audience", label: "Audience & Geography" },
                 { id: "topics", label: "Topics" },
                 { id: "formats", label: "Formats" },
                 { id: "source", label: "Manual vs AI" },
@@ -448,6 +465,9 @@ export default function InsightsPage() {
               </button>
             ))}
           </div>
+
+          {/* TAB 2: Audience Demographics & Geography */}
+          {activeTab === "audience" && <AudienceTab />}
 
           {/* TAB 1: Overview (Donut + Top Topics + Performance Trend) */}
           {activeTab === "overview" && (
@@ -560,25 +580,66 @@ export default function InsightsPage() {
 
               {/* Performance Trend */}
               <div className="rounded-2xl border border-slate-200 bg-white p-5">
-                <div className="mb-3 flex items-center justify-between gap-2">
-                  <h2 className="text-sm font-bold text-slate-900">
-                    Performance Trend
-                  </h2>
-                  <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-0.5 text-[11px]">
-                    {(["reach", "saves", "shares"] as const).map((m) => (
-                      <button
-                        key={m}
-                        type="button"
-                        onClick={() => setTrendMetric(m)}
-                        className={`rounded-md px-2 py-0.5 font-semibold capitalize transition ${
-                          trendMetric === m
-                            ? "bg-indigo-600 text-white"
-                            : "text-slate-600 hover:text-slate-900"
-                        }`}
-                      >
-                        {m}
-                      </button>
-                    ))}
+                <div className="mb-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="text-sm font-bold text-slate-900">
+                      Performance Trend
+                    </h2>
+                    <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-0.5 text-[11px]">
+                      {(["reach", "saves", "shares"] as const).map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() => setTrendMetric(m)}
+                          className={`rounded-md px-2 py-0.5 font-semibold capitalize transition ${
+                            trendMetric === m
+                              ? "bg-indigo-600 text-white"
+                              : "text-slate-600 hover:text-slate-900"
+                          }`}
+                        >
+                          {m}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-0.5 text-[10px]">
+                      {(["daily", "weekly", "monthly"] as const).map((g) => (
+                        <button
+                          key={g}
+                          type="button"
+                          onClick={() => setTrendGranularity(g)}
+                          className={`rounded-md px-2 py-0.5 font-semibold capitalize transition ${
+                            trendGranularity === g
+                              ? "bg-white text-indigo-700 shadow-2xs"
+                              : "text-slate-600 hover:text-slate-900"
+                          }`}
+                        >
+                          {g}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-0.5 text-[10px]">
+                      {(
+                        [
+                          { id: "total", label: "Total" },
+                          { id: "avg", label: "Avg / Post" },
+                        ] as const
+                      ).map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => setTrendMode(m.id)}
+                          className={`rounded-md px-2 py-0.5 font-semibold transition ${
+                            trendMode === m.id
+                              ? "bg-white text-slate-900 shadow-2xs"
+                              : "text-slate-600 hover:text-slate-900"
+                          }`}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 </div>
                 {trendSeries.length < 2 ? (
@@ -606,7 +667,7 @@ export default function InsightsPage() {
                         padLeft +
                         (i / Math.max(1, trendSeries.length - 1)) * chartW;
                       const y =
-                        padTop + chartH - (pt[trendMetric] / maxTrendVal) * chartH;
+                        padTop + chartH - (getTrendVal(pt) / maxTrendVal) * chartH;
                       return { x, y, pt };
                     });
 

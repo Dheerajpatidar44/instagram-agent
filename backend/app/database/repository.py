@@ -10,12 +10,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.database.models import (
+    AudienceDemographicSnapshot,
     AutoDmActivityLogRecord,
     AutoDmSettingsRecord,
     AutoDmUserStateRecord,
     AutoDmWebhookEventRecord,
     CommentDmDeliveryRecord,
     CommentDmRuleRecord,
+    DailyFollowerSnapshot,
     GenerationImageRecord,
     GenerationRecord,
     InstagramInsightHistory,
@@ -1982,3 +1984,173 @@ class GenerationRepository:
             "reminders_pending": int(reminders_pending or 0),
             "reminders_sent": int(reminders_sent or 0),
         }
+
+    # ------------------------------------------------------------------
+    # Audience Demographics & Daily Follower Snapshots
+    # ------------------------------------------------------------------
+
+    async def upsert_audience_demographic_snapshot(
+        self,
+        *,
+        ig_user_id: str,
+        snapshot_date: str,
+        audience_type: str,
+        timeframe: str,
+        breakdown: str,
+        items: list[dict[str, Any]],
+        total_count: int,
+    ) -> AudienceDemographicSnapshot:
+        stmt = select(AudienceDemographicSnapshot).where(
+            and_(
+                AudienceDemographicSnapshot.ig_user_id == ig_user_id,
+                AudienceDemographicSnapshot.snapshot_date == snapshot_date,
+                AudienceDemographicSnapshot.audience_type == audience_type,
+                AudienceDemographicSnapshot.timeframe == timeframe,
+                AudienceDemographicSnapshot.breakdown == breakdown,
+            )
+        )
+        rec = (await self.session.execute(stmt)).scalar_one_or_none()
+        payload = json.dumps(items, ensure_ascii=False)
+        now = datetime.now(timezone.utc)
+        if rec:
+            rec.data_json = payload
+            rec.total_count = int(total_count)
+            rec.fetched_at = now
+        else:
+            rec = AudienceDemographicSnapshot(
+                ig_user_id=ig_user_id,
+                snapshot_date=snapshot_date,
+                audience_type=audience_type,
+                timeframe=timeframe,
+                breakdown=breakdown,
+                data_json=payload,
+                total_count=int(total_count),
+                fetched_at=now,
+            )
+            self.session.add(rec)
+        await self.session.commit()
+        await self.session.refresh(rec)
+        return rec
+
+    async def get_latest_audience_demographics(
+        self,
+        *,
+        audience_type: str,
+        timeframe: str,
+        ig_user_id: str | None = None,
+    ) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "age": [],
+            "gender": [],
+            "city": [],
+            "country": [],
+            "total_count": 0,
+            "fetched_at": None,
+        }
+        latest_ts: datetime | None = None
+        for breakdown in ("age", "gender", "city", "country"):
+            conds = [
+                AudienceDemographicSnapshot.audience_type == audience_type,
+                AudienceDemographicSnapshot.timeframe == timeframe,
+                AudienceDemographicSnapshot.breakdown == breakdown,
+            ]
+            if ig_user_id:
+                conds.append(AudienceDemographicSnapshot.ig_user_id == ig_user_id)
+            stmt = (
+                select(AudienceDemographicSnapshot)
+                .where(and_(*conds))
+                .order_by(
+                    AudienceDemographicSnapshot.snapshot_date.desc(),
+                    AudienceDemographicSnapshot.fetched_at.desc(),
+                )
+                .limit(1)
+            )
+            row = (await self.session.execute(stmt)).scalar_one_or_none()
+            if row:
+                try:
+                    result[breakdown] = json.loads(row.data_json or "[]")
+                except Exception:
+                    result[breakdown] = []
+                if breakdown == "age":
+                    result["total_count"] = int(row.total_count or 0)
+                if row.fetched_at and (latest_ts is None or row.fetched_at > latest_ts):
+                    latest_ts = row.fetched_at
+        result["fetched_at"] = latest_ts.isoformat() if latest_ts else None
+        return result
+
+    async def get_audience_last_fetched_at(
+        self, *, ig_user_id: str, audience_type: str, timeframe: str
+    ) -> datetime | None:
+        stmt = (
+            select(func.max(AudienceDemographicSnapshot.fetched_at))
+            .where(
+                and_(
+                    AudienceDemographicSnapshot.ig_user_id == ig_user_id,
+                    AudienceDemographicSnapshot.audience_type == audience_type,
+                    AudienceDemographicSnapshot.timeframe == timeframe,
+                )
+            )
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
+    async def upsert_daily_follower_snapshot(
+        self,
+        *,
+        ig_user_id: str,
+        snapshot_date: str,
+        followers_count: int,
+        media_count: int,
+    ) -> DailyFollowerSnapshot:
+        stmt = select(DailyFollowerSnapshot).where(
+            and_(
+                DailyFollowerSnapshot.ig_user_id == ig_user_id,
+                DailyFollowerSnapshot.snapshot_date == snapshot_date,
+            )
+        )
+        rec = (await self.session.execute(stmt)).scalar_one_or_none()
+        now = datetime.now(timezone.utc)
+        if rec:
+            rec.followers_count = int(followers_count)
+            rec.media_count = int(media_count)
+            rec.fetched_at = now
+        else:
+            rec = DailyFollowerSnapshot(
+                ig_user_id=ig_user_id,
+                snapshot_date=snapshot_date,
+                followers_count=int(followers_count),
+                media_count=int(media_count),
+                fetched_at=now,
+            )
+            self.session.add(rec)
+        await self.session.commit()
+        await self.session.refresh(rec)
+        return rec
+
+    async def get_follower_growth_deltas(
+        self, *, ig_user_id: str | None = None
+    ) -> dict[str, int | None]:
+        conds = []
+        if ig_user_id:
+            conds.append(DailyFollowerSnapshot.ig_user_id == ig_user_id)
+        stmt = select(DailyFollowerSnapshot)
+        if conds:
+            stmt = stmt.where(and_(*conds))
+        stmt = stmt.order_by(DailyFollowerSnapshot.snapshot_date.desc()).limit(35)
+        rows = (await self.session.execute(stmt)).scalars().all()
+        if not rows:
+            return {"delta_7d": None, "delta_30d": None}
+        latest = rows[0]
+        latest_date = datetime.strptime(latest.snapshot_date, "%Y-%m-%d").date()
+
+        def _delta_for_days(days: int) -> int | None:
+            cutoff = latest_date - timedelta(days=days)
+            candidates = [
+                r
+                for r in rows
+                if datetime.strptime(r.snapshot_date, "%Y-%m-%d").date() <= cutoff
+            ]
+            if not candidates:
+                return None
+            return int(latest.followers_count - candidates[0].followers_count)
+
+        return {"delta_7d": _delta_for_days(7), "delta_30d": _delta_for_days(30)}

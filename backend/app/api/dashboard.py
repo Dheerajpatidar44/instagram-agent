@@ -519,6 +519,7 @@ async def get_insights(
     sort_by: str = Query(default="reach"),
     posts_limit: int = Query(default=20, ge=1, le=100),
     posts_offset: int = Query(default=0, ge=0),
+    trend_granularity: str = Query(default="weekly"),
 ) -> dict[str, Any]:
     """Return non-blocking PostgreSQL IOTA Growth Insights across all feed formats."""
     settings = get_settings()
@@ -535,6 +536,7 @@ async def get_insights(
         maturity_hours=168,
         posts_limit=posts_limit,
         posts_offset=posts_offset,
+        trend_granularity=trend_granularity,
     )
     sync_state = growth.get("sync_state") or {}
     return {
@@ -584,6 +586,21 @@ async def get_insights(
         ],
         "recent_posts": growth.get("recent_posts", []),
     }
+
+
+@router.get("/insights/audience")
+async def get_dashboard_audience_insights(
+    audience_type: str = Query(default="follower"),
+    timeframe: str = Query(default="this_month"),
+    force_sync: bool = Query(default=False),
+) -> dict[str, Any]:
+    """Return cached Instagram audience demographics & geography (age, gender, city, country)."""
+    service = InstagramInsightsService(settings=get_settings())
+    return await service.get_audience_insights(
+        audience_type=audience_type,
+        timeframe=timeframe,
+        force_sync=force_sync,
+    )
 
 
 @router.post("/insights/sync")
