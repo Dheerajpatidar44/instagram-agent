@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import json
+import threading
 import time
 from typing import Optional
 
@@ -92,6 +93,49 @@ def _is_https_request(request: Request) -> bool:
     return proto == "https" or request.url.scheme == "https"
 
 
+# Lightweight in-memory brute-force protection for single-replica deployment.
+_LOGIN_MAX_FAILURES = 5
+_LOGIN_WINDOW_SECONDS = 300
+_login_lock = threading.Lock()
+_login_failures: dict[str, list[float]] = {}
+
+
+def _get_client_ip(request: Request) -> str:
+    fwd = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    if fwd:
+        return fwd
+    return request.client.host if request.client else "unknown"
+
+
+def _check_login_rate_limit(ip: str) -> int | None:
+    now = time.time()
+    cutoff = now - _LOGIN_WINDOW_SECONDS
+    with _login_lock:
+        recent = [ts for ts in _login_failures.get(ip, []) if ts > cutoff]
+        if recent:
+            _login_failures[ip] = recent
+        else:
+            _login_failures.pop(ip, None)
+        if len(recent) >= _LOGIN_MAX_FAILURES:
+            oldest = recent[0]
+            return max(1, int((oldest + _LOGIN_WINDOW_SECONDS) - now))
+    return None
+
+
+def _record_login_failure(ip: str) -> None:
+    now = time.time()
+    cutoff = now - _LOGIN_WINDOW_SECONDS
+    with _login_lock:
+        recent = [ts for ts in _login_failures.get(ip, []) if ts > cutoff]
+        recent.append(now)
+        _login_failures[ip] = recent
+
+
+def _clear_login_failures(ip: str) -> None:
+    with _login_lock:
+        _login_failures.pop(ip, None)
+
+
 @router.post("/login", response_model=AuthStatusResponse)
 async def login(
     body: LoginRequest, request: Request, response: Response
@@ -106,13 +150,26 @@ async def login(
             detail="Admin credentials are not configured in backend .env (ADMIN_USERNAME, ADMIN_PASSWORD).",
         )
 
+    client_ip = _get_client_ip(request)
+    retry_after = _check_login_rate_limit(client_ip)
+    if retry_after is not None:
+        mins = max(1, (retry_after + 59) // 60)
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Too many failed login attempts. Please wait {mins} minute(s).",
+            headers={"Retry-After": str(retry_after)},
+        )
+
     user_ok = hmac.compare_digest(body.username.strip(), expected_user)
     pass_ok = hmac.compare_digest(body.password, expected_pass)
     if not (user_ok and pass_ok):
+        _record_login_failure(client_ip)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid username or password.",
         )
+
+    _clear_login_failures(client_ip)
 
     token = _sign_token(
         expected_user,

@@ -291,6 +291,16 @@ export function listGenerations(contentType?: "carousel" | "story") {
   return apiRequest<{ items: ProjectSummary[]; total: number }>(`/api/generations${query}`);
 }
 
+export function getGenerationStatus(generationId: string) {
+  return apiRequest<{
+    generation_id: string;
+    status: string;
+    current_stage?: string;
+    progress?: number;
+    error?: string | null;
+  }>(`/api/generations/${encodeURIComponent(generationId)}`);
+}
+
 export function getGenerationResults(generationId: string) {
   return apiRequest<GenerationResults>(
     `/api/generations/${encodeURIComponent(generationId)}/results`
@@ -538,13 +548,26 @@ export function recreateCarousel(params: {
   }
   return apiRequest<{
     generation_id: string;
+    total_slides?: number;
     rendered_count: number;
+    status?: string;
     failed_count?: number;
     caption?: string;
     image_uris: string[];
   }>("/api/dashboard/creator/recreate-carousel", {
     method: "POST",
     body: formData,
+  });
+}
+
+export function retryMissingCreatorSlides(generationId: string) {
+  return apiRequest<{
+    generation_id: string;
+    missing_count: number;
+    status: string;
+    message?: string;
+  }>(`/api/dashboard/creator/${encodeURIComponent(generationId)}/retry-missing`, {
+    method: "POST",
   });
 }
 

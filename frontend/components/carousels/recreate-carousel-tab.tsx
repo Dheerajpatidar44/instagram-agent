@@ -14,6 +14,7 @@ import {
   ZoomIn,
 } from "lucide-react";
 import { useToast } from "@/components/ui/toast";
+import { useBackgroundJobs } from "@/components/providers/background-jobs-provider";
 import { recreateCarousel } from "@/lib/api/dashboard";
 
 interface SlideDraft {
@@ -29,6 +30,7 @@ const DEFAULT_BRAND_RULE =
 export function RecreateCarouselTab() {
   const router = useRouter();
   const { showToast } = useToast();
+  const { addJob } = useBackgroundJobs();
   const slidesInputRef = useRef<HTMLInputElement | null>(null);
   const personInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -155,15 +157,28 @@ export function RecreateCarouselTab() {
         slide_instructions: slides.map((s) => s.note),
         caption,
       });
-      if (res.failed_count && res.failed_count > 0) {
+      if (res.status === "processing") {
+        const count = res.total_slides || slides.length;
+        addJob(
+          res.generation_id,
+          `Recreate Carousel (${count} slides)`,
+          `Queued 0/${count} slides`
+        );
+        showToast(
+          `Recreating ${count} slide(s) in background — you can explore freely!`,
+          "info"
+        );
+        router.push(`/projects/${res.generation_id}`);
+      } else if (res.failed_count && res.failed_count > 0) {
         showToast(
           `Recreated ${res.rendered_count} slide(s). ${res.failed_count} failed and can be retried.`,
           "info"
         );
+        router.push(`/projects/${res.generation_id}`);
       } else {
         showToast(`Recreated ${res.rendered_count} slide(s) successfully!`, "success");
+        router.push(`/projects/${res.generation_id}`);
       }
-      router.push(`/projects/${res.generation_id}`);
     } catch (err) {
       showToast(
         err instanceof Error ? err.message : "Carousel recreate failed.",

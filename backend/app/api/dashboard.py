@@ -836,7 +836,7 @@ async def edit_or_regenerate_creator_slide(
     )
 
 
-@router.post("/creator/recreate-carousel")
+@router.post("/creator/recreate-carousel", status_code=202)
 async def recreate_carousel(
     slides: list[UploadFile] = File(...),
     person_image: Optional[UploadFile] = File(default=None),
@@ -878,7 +878,7 @@ async def recreate_carousel(
             raise ValidationAppError("slide_instructions must be a valid JSON array.") from exc
 
     service = StrategistService(settings=get_settings())
-    return await service.create_recreate_carousel_post(
+    return await service.enqueue_recreate_carousel_post(
         slides=slide_items,
         person_image=person_item,
         apply_person_to=apply_person_to,  # type: ignore[arg-type]
@@ -901,13 +901,13 @@ async def edit_all_creator_slides(
     )
 
 
-@router.post("/creator/{generation_id}/retry-missing")
+@router.post("/creator/{generation_id}/retry-missing", status_code=202)
 async def retry_missing_creator_slides(
     generation_id: str,
 ) -> dict[str, Any]:
-    """Retry ONLY pending/failed slides of a recreate_carousel generation using saved references."""
+    """Queue ONLY pending/failed slides of a recreate_carousel generation in background."""
     service = StrategistService(settings=get_settings())
-    return await service.retry_missing_recreate_slides(generation_id=generation_id)
+    return await service.enqueue_retry_missing_recreate_slides(generation_id=generation_id)
 
 
 @router.post("/creator/{generation_id}/caption/generate")

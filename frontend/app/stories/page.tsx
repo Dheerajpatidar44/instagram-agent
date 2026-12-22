@@ -19,6 +19,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
+import { useBackgroundJobs } from "@/components/providers/background-jobs-provider";
 import { PollsSection } from "@/components/stories/polls-section";
 import { useToast } from "@/components/ui/toast";
 import { resolveApiUrl } from "@/lib/api/client";
@@ -58,6 +59,7 @@ const LEARNING_CHIPS = [
 function StoriesContent() {
   const router = useRouter();
   const { showToast } = useToast();
+  const { addJob } = useBackgroundJobs();
   const searchParams = useSearchParams();
   const tabParam = searchParams.get("tab");
   const initialMode: StoryMode =
@@ -209,10 +211,15 @@ function StoriesContent() {
     setError(null);
     try {
       const res = await generateStoryFromNews(digestId, rank);
+      const shortTitle = title.length > 36 ? `${title.slice(0, 36)}…` : title;
+      addJob(res.generation_id, `News Story: ${shortTitle}`, "Designing 9:16 Story...");
+      showToast("Designing News Story in background — you can explore freely!", "info");
       await pollAndOpenStory(res.generation_id);
     } catch (err) {
       if (mountedRef.current) {
-        setError(err instanceof Error ? err.message : "Failed to generate story.");
+        const msg = err instanceof Error ? err.message : "Failed to generate story.";
+        setError(msg);
+        showToast(msg, "error");
       }
     } finally {
       if (mountedRef.current) {
@@ -243,12 +250,23 @@ function StoriesContent() {
     setError(null);
     try {
       const res = await generateLearningFromDigest(learningDigest.digest_id, rank);
+      const shortTitle = title.length > 36 ? `${title.slice(0, 36)}…` : title;
+      addJob(
+        res.generation_id,
+        `Learning Story: ${shortTitle}`,
+        "Designing 9:16 Story..."
+      );
+      showToast(
+        "Designing Learning Story in background — you can explore freely!",
+        "info"
+      );
       await pollAndOpenStory(res.generation_id);
     } catch (err) {
       if (mountedRef.current) {
-        setError(
-          err instanceof Error ? err.message : "Failed to generate learning story."
-        );
+        const msg =
+          err instanceof Error ? err.message : "Failed to generate learning story.";
+        setError(msg);
+        showToast(msg, "error");
       }
     } finally {
       if (mountedRef.current) {
@@ -267,12 +285,24 @@ function StoriesContent() {
     setError(null);
     try {
       const res = await generateLearningCustom(learningHint);
+      const t = learningHint.trim();
+      const shortTitle = t.length > 36 ? `${t.slice(0, 36)}…` : t;
+      addJob(
+        res.generation_id,
+        `Learning Story: ${shortTitle}`,
+        "Designing 9:16 Story..."
+      );
+      showToast(
+        "Designing Learning Story in background — you can explore freely!",
+        "info"
+      );
       await pollAndOpenStory(res.generation_id);
     } catch (err) {
       if (mountedRef.current) {
-        setError(
-          err instanceof Error ? err.message : "Failed to generate learning story."
-        );
+        const msg =
+          err instanceof Error ? err.message : "Failed to generate learning story.";
+        setError(msg);
+        showToast(msg, "error");
       }
     } finally {
       if (mountedRef.current) {

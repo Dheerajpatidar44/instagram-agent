@@ -52,7 +52,7 @@ export async function apiRequest<T>(
       );
     }
     throw new ApiError(
-      "Unable to reach the backend server. Ensure the FastAPI backend is running on port 8000.",
+      "Unable to reach the server. Please check your connection and try again.",
       0,
       "network_error"
     );
@@ -74,6 +74,19 @@ export async function apiRequest<T>(
     } catch {
       // ignore non-JSON error body
     }
+
+    if (
+      response.status === 401 &&
+      typeof window !== "undefined" &&
+      !path.startsWith("/api/auth/login") &&
+      !path.startsWith("/api/auth/me") &&
+      window.location.pathname !== "/login"
+    ) {
+      const next = `${window.location.pathname}${window.location.search}`;
+      const query = next && next !== "/" ? `?next=${encodeURIComponent(next)}` : "";
+      window.location.replace(`/login${query}`);
+    }
+
     throw new ApiError(errorMessage, response.status, category);
   }
 

@@ -60,6 +60,14 @@ from app.utils.file_utils import generate_prefixed_id
 from app.utils.logging import get_logger
 
 logger = get_logger(__name__)
+_BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _track_background_task(coro: Any) -> asyncio.Task[Any]:
+    task = asyncio.create_task(coro)
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return task
 
 _NEGATIVE_IMAGE_PROMPT = (
     "blurry text, misspelled words, garbled letters, watermarks, fake logos, "
@@ -1274,7 +1282,7 @@ class StrategistService:
 
     MAX_RECREATE_SLIDES = 20
 
-    async def create_recreate_carousel_post(
+    async def enqueue_recreate_carousel_post(
         self,
         *,
         slides: list[tuple[bytes, str]],
@@ -1284,14 +1292,13 @@ class StrategistService:
         slide_instructions: list[str] | None = None,
         caption: str | None = None,
     ) -> dict[str, Any]:
+        """Validate inputs, create GenerationRecord immediately, and run recreate in background."""
         if not slides:
             raise ValidationAppError("Please upload at least 1 carousel slide image.")
         if len(slides) > self.MAX_RECREATE_SLIDES:
             raise ValidationAppError(
                 f"At most {self.MAX_RECREATE_SLIDES} slides are allowed per Carousel Recreate."
             )
-
-        # Validate each slide image individually
         validated_slides: list[tuple[bytes, str]] = []
         for raw_b, fname in slides:
             checked = self._validate_reference_items([(raw_b, fname)])
@@ -1307,7 +1314,6 @@ class StrategistService:
                 person_bytes = self._prepare_reference_for_gemini(p_checked[0][0])
 
         self.storage.ensure_ready()
-        w, h = self.settings.get_dimensions("carousel")
         gen_id = generate_prefixed_id("acre")
         total = len(validated_slides)
         brand_handle = (self.settings.carousel_brand_handle or "@iotaacademy.in").strip()
@@ -1318,7 +1324,6 @@ class StrategistService:
         effective_brand_rule = (global_branding_rule or "").strip() or default_brand_rule
         per_slide_notes = list(slide_instructions or [])
 
-        # Create generation record & upload original template slides
         factory = get_session_factory()
         async with factory() as session:
             repo = GenerationRepository(session)
@@ -1348,9 +1353,168 @@ class StrategistService:
             await repo.update_generation_status(
                 gen_id,
                 status="processing",
-                current_stage=f"Recreating {total} slides",
-                progress=10,
+                current_stage=f"Queued 0/{total} slides",
+                progress=5,
             )
+
+        async def _runner() -> None:
+            try:
+                await self.create_recreate_carousel_post(
+                    slides=validated_slides,
+                    person_image=(person_bytes, "person.png") if person_bytes else None,
+                    apply_person_to=apply_person_to,
+                    global_branding_rule=effective_brand_rule,
+                    slide_instructions=per_slide_notes,
+                    caption=caption,
+                    precreated_generation_id=gen_id,
+                )
+            except Exception as exc:
+                logger.exception("Background recreate failed for %s: %s", gen_id, exc)
+                async with factory() as session:
+                    await GenerationRepository(session).update_generation_status(
+                        gen_id,
+                        status="failed",
+                        current_stage="Recreate failed",
+                        error=str(exc),
+                    )
+
+        _track_background_task(_runner())
+        return {
+            "generation_id": gen_id,
+            "total_slides": total,
+            "rendered_count": 0,
+            "status": "processing",
+            "image_uris": [],
+        }
+
+    async def enqueue_retry_missing_recreate_slides(
+        self, generation_id: str
+    ) -> dict[str, Any]:
+        """Mark generation processing and retry missing slides in background."""
+        factory = get_session_factory()
+        async with factory() as session:
+            rows = (
+                await session.execute(
+                    select(GenerationImageRecord).where(
+                        GenerationImageRecord.generation_id == generation_id,
+                        GenerationImageRecord.status != "completed",
+                    )
+                )
+            ).scalars().all()
+            missing_count = len(rows)
+            if missing_count == 0:
+                return {
+                    "generation_id": generation_id,
+                    "missing_count": 0,
+                    "status": "completed",
+                    "message": "No missing or failed slides to retry.",
+                }
+            await GenerationRepository(session).update_generation_status(
+                generation_id,
+                status="processing",
+                current_stage=f"Retrying {missing_count} missing slide(s)",
+                error=None,
+            )
+
+        async def _runner() -> None:
+            try:
+                await self.retry_missing_recreate_slides(generation_id)
+            except Exception as exc:
+                logger.exception("Background retry-missing failed for %s: %s", generation_id, exc)
+                async with factory() as session:
+                    await GenerationRepository(session).update_generation_status(
+                        generation_id,
+                        status="failed",
+                        current_stage="Retry failed",
+                        error=str(exc),
+                    )
+
+        _track_background_task(_runner())
+        return {
+            "generation_id": generation_id,
+            "missing_count": missing_count,
+            "status": "processing",
+        }
+
+    async def create_recreate_carousel_post(
+        self,
+        *,
+        slides: list[tuple[bytes, str]],
+        person_image: tuple[bytes, str] | None = None,
+        apply_person_to: Literal["cover", "all", "none"] = "cover",
+        global_branding_rule: str | None = None,
+        slide_instructions: list[str] | None = None,
+        caption: str | None = None,
+        precreated_generation_id: str | None = None,
+    ) -> dict[str, Any]:
+        if not slides:
+            raise ValidationAppError("Please upload at least 1 carousel slide image.")
+        if len(slides) > self.MAX_RECREATE_SLIDES:
+            raise ValidationAppError(
+                f"At most {self.MAX_RECREATE_SLIDES} slides are allowed per Carousel Recreate."
+            )
+
+        # Validate each slide image individually
+        validated_slides: list[tuple[bytes, str]] = []
+        for raw_b, fname in slides:
+            checked = self._validate_reference_items([(raw_b, fname)])
+            if checked:
+                validated_slides.append(checked[0])
+        if not validated_slides:
+            raise ValidationAppError("No valid slide images were uploaded.")
+
+        person_bytes: bytes | None = None
+        if person_image is not None:
+            p_checked = self._validate_reference_items([person_image])
+            if p_checked:
+                person_bytes = self._prepare_reference_for_gemini(p_checked[0][0])
+
+        self.storage.ensure_ready()
+        w, h = self.settings.get_dimensions("carousel")
+        gen_id = precreated_generation_id or generate_prefixed_id("acre")
+        total = len(validated_slides)
+        brand_handle = (self.settings.carousel_brand_handle or "@iotaacademy.in").strip()
+        default_brand_rule = (
+            f"Adapt the creator handle/signature area to display {brand_handle} "
+            f"matching the exact same font style, color, size, and placement."
+        )
+        effective_brand_rule = (global_branding_rule or "").strip() or default_brand_rule
+        per_slide_notes = list(slide_instructions or [])
+
+        # Create generation record & upload original template slides (unless pre-created by enqueue)
+        factory = get_session_factory()
+        if not precreated_generation_id:
+            async with factory() as session:
+                repo = GenerationRepository(session)
+                await repo.create_generation(
+                    generation_id=gen_id,
+                    original_input=f"Carousel Recreate ({total} slides)",
+                    content_type="carousel",
+                    image_count=total,
+                    trigger_source="autonomous_creator",
+                    approval_status="none",
+                    ig_caption=(caption or "").strip(),
+                )
+                await repo.save_generation_plans(
+                    generation_id=gen_id,
+                    content_plan={
+                        "mode": "recreate_carousel",
+                        "global_branding_rule": effective_brand_rule,
+                        "apply_person_to": apply_person_to,
+                        "slide_instructions": per_slide_notes,
+                    },
+                    design_system={"mode": "recreate_carousel"},
+                    visual_plans=[
+                        {"slide_number": i, "purpose": f"Recreated Slide {i}"}
+                        for i in range(1, total + 1)
+                    ],
+                )
+                await repo.update_generation_status(
+                    gen_id,
+                    status="processing",
+                    current_stage=f"Recreating {total} slides",
+                    progress=10,
+                )
 
         sem = asyncio.Semaphore(1)
         pacing_delay_s = 4.0 if (not self.settings.dev_mock_mode and total > 2) else 0.0

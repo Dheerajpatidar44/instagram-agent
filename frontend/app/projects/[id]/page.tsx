@@ -34,10 +34,12 @@ import {
   renderAutonomousPost,
   renderCarouselSlides,
   repurposeGeneration,
+  retryMissingCreatorSlides,
   rewriteCarouselCaption,
   saveGenerationCaption,
   scheduleStory,
 } from "@/lib/api/dashboard";
+import { useBackgroundJobs } from "@/components/providers/background-jobs-provider";
 import { swalConfirm, swalToast } from "@/lib/utils/swal";
 import { badgeClass, formatStatusLabel } from "@/lib/utils/format";
 import type { GenerationResults } from "@/types/dashboard";
@@ -47,6 +49,7 @@ type PanelTab = "edit" | "caption" | "schedule" | "publish";
 function ProjectDetailContent() {
   const params = useParams();
   const router = useRouter();
+  const { addJob } = useBackgroundJobs();
   const generationId = String(params?.id || "");
 
   const [data, setData] = useState<GenerationResults | null>(null);
@@ -371,6 +374,43 @@ function ProjectDetailContent() {
     }
   }
 
+  async function handleRetryMissingSlides() {
+    const missing = (data?.images || []).filter(
+      (img) => !img.image_url
+    ).length;
+    if (missing === 0) return;
+    const confirmed = await swalConfirm({
+      title: `Retry ${missing} missing slide(s)?`,
+      text: "Only the pending/failed slides will run in the background using saved references.",
+      confirmText: `Yes, Retry ${missing}`,
+      variant: "primary",
+    });
+    if (!confirmed) return;
+    setBusyAction("retry-missing");
+    try {
+      const res = await retryMissingCreatorSlides(generationId);
+      if (res.missing_count > 0) {
+        addJob(
+          generationId,
+          `Retry ${res.missing_count} slide(s)`,
+          `Retrying ${res.missing_count} missing slide(s)`
+        );
+        swalToast.info(
+          `Retrying ${res.missing_count} missing slide(s) in background!`
+        );
+        await load();
+      } else {
+        swalToast.success("All slides are already completed.");
+      }
+    } catch (err) {
+      swalToast.error(
+        err instanceof Error ? err.message : "Failed to start retry."
+      );
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
   async function handleDelete() {
     const confirmed = await swalConfirm({
       title: "Delete this project?",
@@ -623,6 +663,43 @@ function ProjectDetailContent() {
             <div className="p-5">
               {panelTab === "publish" && (
                 <div className="space-y-4">
+                  {(() => {
+                    const missingCount = (data?.images || []).filter(
+                      (img) => !img.image_url
+                    ).length;
+                    const completedCount = (data?.images || []).filter(
+                      (img) => Boolean(img.image_url)
+                    ).length;
+                    return (
+                      <>
+                        {missingCount > 0 && data?.status !== "processing" && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5">
+                            <p className="text-xs font-semibold text-amber-900">
+                              {missingCount} slide(s) still missing or failed.
+                            </p>
+                            <button
+                              type="button"
+                              onClick={handleRetryMissingSlides}
+                              disabled={busyAction !== null}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-60"
+                            >
+                              {busyAction === "retry-missing" ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <RefreshCw className="h-3.5 w-3.5" />
+                              )}
+                              Retry Missing
+                            </button>
+                          </div>
+                        )}
+                        {!isStory && completedCount > 10 && (
+                          <div className="rounded-xl border border-indigo-200 bg-indigo-50/80 px-3.5 py-2.5 text-xs text-indigo-900">
+                            Instagram allows a maximum of <strong>10 slides</strong> per single carousel post. Download ZIP to post all <strong>{completedCount}</strong> slides manually.
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
                   <div>
                     <h3 className="text-sm font-semibold text-slate-900">
                       Ready to Publish?
