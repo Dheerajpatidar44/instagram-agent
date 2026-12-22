@@ -11,6 +11,10 @@ import type {
   GenerationResults,
   IdeaReviewResponse,
   InsightsResponse,
+  AudienceInsightsResponse,
+  AudienceTimeframe,
+  AudienceType,
+  TrendGranularity,
   InstagramPostsPageResponse,
   LearningDigestResponse,
   NewsDigestSummary,
@@ -215,6 +219,7 @@ export function getInsights(
         sort_by?: string;
         posts_limit?: number;
         posts_offset?: number;
+        trend_granularity?: TrendGranularity;
       } = false
 ) {
   const opts = typeof params === "boolean" ? { forceSync: params } : params;
@@ -241,7 +246,24 @@ export function getInsights(
   if (typeof opts.posts_offset === "number") {
     qs.set("posts_offset", String(opts.posts_offset));
   }
+  if (opts.trend_granularity) {
+    qs.set("trend_granularity", opts.trend_granularity);
+  }
   return apiRequest<InsightsResponse>(`/api/dashboard/insights?${qs.toString()}`);
+}
+
+export function getAudienceInsights(params: {
+  audience_type?: AudienceType;
+  timeframe?: AudienceTimeframe;
+  force_sync?: boolean;
+}) {
+  const qs = new URLSearchParams();
+  qs.set("audience_type", params.audience_type || "follower");
+  qs.set("timeframe", params.timeframe || "this_month");
+  if (params.force_sync) qs.set("force_sync", "true");
+  return apiRequest<AudienceInsightsResponse>(
+    `/api/dashboard/insights/audience?${qs.toString()}`
+  );
 }
 
 export function triggerInsightsSync() {
@@ -267,6 +289,16 @@ export function updateInsightDomain(igMediaId: string, domain: string) {
 export function listGenerations(contentType?: "carousel" | "story") {
   const query = contentType ? `?content_type=${contentType}&limit=60` : "?limit=60";
   return apiRequest<{ items: ProjectSummary[]; total: number }>(`/api/generations${query}`);
+}
+
+export function getGenerationStatus(generationId: string) {
+  return apiRequest<{
+    generation_id: string;
+    status: string;
+    current_stage?: string;
+    progress?: number;
+    error?: string | null;
+  }>(`/api/generations/${encodeURIComponent(generationId)}`);
 }
 
 export function getGenerationResults(generationId: string) {
@@ -482,6 +514,89 @@ export function editOrRegenerateSlide(
       body: JSON.stringify({
         instruction: instruction?.trim() || undefined,
       }),
+    }
+  );
+}
+
+export function recreateCarousel(params: {
+  slides: File[];
+  person_image?: File | null;
+  apply_person_to?: "cover" | "all" | "none";
+  global_branding_rule?: string;
+  slide_instructions?: string[];
+  caption?: string;
+}) {
+  const formData = new FormData();
+  for (const file of params.slides) {
+    formData.append("slides", file);
+  }
+  if (params.person_image) {
+    formData.append("person_image", params.person_image);
+  }
+  formData.append("apply_person_to", params.apply_person_to || "cover");
+  if (params.global_branding_rule?.trim()) {
+    formData.append("global_branding_rule", params.global_branding_rule.trim());
+  }
+  if (params.slide_instructions && params.slide_instructions.length > 0) {
+    formData.append(
+      "slide_instructions",
+      JSON.stringify(params.slide_instructions)
+    );
+  }
+  if (params.caption?.trim()) {
+    formData.append("caption", params.caption.trim());
+  }
+  return apiRequest<{
+    generation_id: string;
+    total_slides?: number;
+    rendered_count: number;
+    status?: string;
+    failed_count?: number;
+    caption?: string;
+    image_uris: string[];
+  }>("/api/dashboard/creator/recreate-carousel", {
+    method: "POST",
+    body: formData,
+  });
+}
+
+export function retryMissingCreatorSlides(generationId: string) {
+  return apiRequest<{
+    generation_id: string;
+    missing_count: number;
+    status: string;
+    message?: string;
+  }>(`/api/dashboard/creator/${encodeURIComponent(generationId)}/retry-missing`, {
+    method: "POST",
+  });
+}
+
+export function generateCreatorCaption(generationId: string) {
+  return apiRequest<{
+    generation_id: string;
+    caption: string;
+  }>(`/api/dashboard/creator/${encodeURIComponent(generationId)}/caption/generate`, {
+    method: "POST",
+  });
+}
+
+export function editAllCreatorSlides(generationId: string, instruction: string) {
+  return apiRequest<{
+    generation_id: string;
+    updated_count: number;
+    slides: Array<{
+      generation_id: string;
+      slide_number: number;
+      image_uri: string;
+      qc_status: string;
+      qc_issues: string[];
+    }>;
+  }>(
+    `/api/dashboard/creator/${encodeURIComponent(generationId)}/slides/edit-all`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ instruction: instruction.trim() }),
     }
   );
 }

@@ -732,3 +732,62 @@ async def test_exact_recreate_skips_planner_and_slide_edit_updates_only_target(i
     assert edited["slide_number"] == 1
     assert edited["image_uri"].startswith("memory://")
     assert call_counter["n"] == 2
+
+
+@pytest.mark.asyncio
+async def test_recreate_carousel_and_edit_all_slides(initialized_db):
+    settings = get_settings().model_copy(update={"dev_mock_mode": False})
+    service = StrategistService(settings=settings)
+    _attach_inmemory_storage(service)
+
+    seen_payloads: list = []
+
+    async def fake_gen(payload, model_id=""):
+        seen_payloads.append(payload)
+        return _make_png_bytes(1080, 1350, color=(20, 40, 60))
+
+    service.image_gen = MagicMock()
+    service.image_gen.generate = AsyncMock(side_effect=fake_gen)
+    service.gemini = MagicMock()
+    service.gemini.generate_structured = AsyncMock(
+        return_value=CreativePostQCResult(
+            passed=True,
+            spelling_ok=True,
+            text_fidelity_ok=True,
+            visual_richness_ok=True,
+            reference_fidelity_ok=True,
+            ui_artifacts_clean=True,
+            no_extra_text_ok=True,
+            readability_score=9.5,
+            issues=[],
+            fix_instruction="",
+        )
+    )
+
+    slides = [
+        (_make_png_bytes(120, 150, (10, 10, 10)), "slide1.png"),
+        (_make_png_bytes(120, 150, (20, 20, 20)), "slide2.png"),
+        (_make_png_bytes(120, 150, (30, 30, 30)), "slide3.png"),
+    ]
+    person = (_make_png_bytes(120, 120, (90, 90, 90)), "person.png")
+
+    res = await service.create_recreate_carousel_post(
+        slides=slides,
+        person_image=person,
+        apply_person_to="cover",
+        global_branding_rule="Replace old handle with @iotaacademy.in in same font and color.",
+        slide_instructions=["Replace subject", "", "Clean CTA"],
+    )
+    assert res["rendered_count"] == 3
+    # Slide 1 gets 2 refs (template + person); Slides 2 & 3 get ONLY 1 ref (template)
+    by_slide = {p.slide_number: len(p.reference_images_bytes) for p in seen_payloads}
+    assert by_slide[1] == 2
+    assert by_slide[2] == 1
+    assert by_slide[3] == 1
+
+    # Bulk edit all 3 slides in parallel
+    bulk = await service.edit_all_slides(
+        res["generation_id"], instruction="Increase headline contrast slightly"
+    )
+    assert bulk["updated_count"] == 3
+    assert len(seen_payloads) == 6

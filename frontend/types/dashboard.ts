@@ -154,6 +154,11 @@ export interface InsightsResponse {
     reach: number;
     saves: number;
     shares: number;
+    post_count?: number;
+    avg_reach?: number;
+    avg_saves?: number;
+    avg_shares?: number;
+    wow_reach_pct?: number | null;
   }>;
   key_insights?: Array<{
     icon: string;
@@ -506,4 +511,33 @@ export interface SlideEditResponse {
   image_uri: string;
   qc_status: CreativeQCStatus;
   qc_issues: string[];
+}
+
+export type TrendGranularity = "daily" | "weekly" | "monthly";
+export type AudienceType = "follower" | "reached" | "engaged";
+export type AudienceTimeframe =
+  | "lifetime"
+  | "this_week"
+  | "last_14_days"
+  | "this_month"
+  | "last_90_days";
+
+export interface DemographicBucket {
+  label: string;
+  count: number;
+  pct: number;
+}
+
+export interface AudienceInsightsResponse {
+  audience_type: AudienceType;
+  timeframe: AudienceTimeframe;
+  age: DemographicBucket[];
+  gender: DemographicBucket[];
+  city: DemographicBucket[];
+  country: DemographicBucket[];
+  total_count: number;
+  fetched_at: string | null;
+  summary_insights: string[];
+  followers_delta_7d: number | null;
+  followers_delta_30d: number | null;
 }

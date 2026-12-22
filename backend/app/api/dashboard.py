@@ -519,6 +519,7 @@ async def get_insights(
     sort_by: str = Query(default="reach"),
     posts_limit: int = Query(default=20, ge=1, le=100),
     posts_offset: int = Query(default=0, ge=0),
+    trend_granularity: str = Query(default="weekly"),
 ) -> dict[str, Any]:
     """Return non-blocking PostgreSQL IOTA Growth Insights across all feed formats."""
     settings = get_settings()
@@ -535,6 +536,7 @@ async def get_insights(
         maturity_hours=168,
         posts_limit=posts_limit,
         posts_offset=posts_offset,
+        trend_granularity=trend_granularity,
     )
     sync_state = growth.get("sync_state") or {}
     return {
@@ -584,6 +586,21 @@ async def get_insights(
         ],
         "recent_posts": growth.get("recent_posts", []),
     }
+
+
+@router.get("/insights/audience")
+async def get_dashboard_audience_insights(
+    audience_type: str = Query(default="follower"),
+    timeframe: str = Query(default="this_month"),
+    force_sync: bool = Query(default=False),
+) -> dict[str, Any]:
+    """Return cached Instagram audience demographics & geography (age, gender, city, country)."""
+    service = InstagramInsightsService(settings=get_settings())
+    return await service.get_audience_insights(
+        audience_type=audience_type,
+        timeframe=timeframe,
+        force_sync=force_sync,
+    )
 
 
 @router.post("/insights/sync")
@@ -816,6 +833,91 @@ async def edit_or_regenerate_creator_slide(
         generation_id=generation_id,
         slide_number=slide_number,
         instruction=body.instruction if body else None,
+    )
+
+
+@router.post("/creator/recreate-carousel", status_code=202)
+async def recreate_carousel(
+    slides: list[UploadFile] = File(...),
+    person_image: Optional[UploadFile] = File(default=None),
+    apply_person_to: str = Form(default="cover"),
+    global_branding_rule: Optional[str] = Form(default=None),
+    slide_instructions: Optional[str] = Form(default=None),
+    caption: Optional[str] = Form(default=None),
+) -> dict[str, Any]:
+    """Recreate a 1–20 slide carousel in exact order with optional person swap & @iotaacademy.in branding."""
+    if len(slides) > 20:
+        raise ValidationAppError("At most 20 slides are allowed per Carousel Recreate.")
+    if apply_person_to not in ("cover", "all", "none"):
+        raise ValidationAppError("apply_person_to must be 'cover', 'all', or 'none'.")
+
+    slide_items: list[tuple[bytes, str]] = []
+    for up in slides:
+        raw = await up.read()
+        if not raw:
+            continue
+        if len(raw) > 10 * 1024 * 1024:
+            raise ValidationAppError(f"Slide '{up.filename}' exceeds the 10 MB limit.")
+        slide_items.append((raw, up.filename or "slide.png"))
+
+    person_item: tuple[bytes, str] | None = None
+    if person_image is not None and person_image.filename:
+        praw = await person_image.read()
+        if praw:
+            if len(praw) > 10 * 1024 * 1024:
+                raise ValidationAppError("Person image exceeds the 10 MB limit.")
+            person_item = (praw, person_image.filename)
+
+    parsed_notes: list[str] = []
+    if slide_instructions and slide_instructions.strip():
+        try:
+            raw_notes = json.loads(slide_instructions)
+            if isinstance(raw_notes, list):
+                parsed_notes = [str(x or "") for x in raw_notes]
+        except Exception as exc:
+            raise ValidationAppError("slide_instructions must be a valid JSON array.") from exc
+
+    service = StrategistService(settings=get_settings())
+    return await service.enqueue_recreate_carousel_post(
+        slides=slide_items,
+        person_image=person_item,
+        apply_person_to=apply_person_to,  # type: ignore[arg-type]
+        global_branding_rule=global_branding_rule,
+        slide_instructions=parsed_notes,
+        caption=caption,
+    )
+
+
+@router.post("/creator/{generation_id}/slides/edit-all")
+async def edit_all_creator_slides(
+    generation_id: str,
+    body: EditSlideImageRequest,
+) -> dict[str, Any]:
+    """Apply one natural-language edit instruction across all slides in parallel."""
+    service = StrategistService(settings=get_settings())
+    return await service.edit_all_slides(
+        generation_id=generation_id,
+        instruction=body.instruction or "",
+    )
+
+
+@router.post("/creator/{generation_id}/retry-missing", status_code=202)
+async def retry_missing_creator_slides(
+    generation_id: str,
+) -> dict[str, Any]:
+    """Queue ONLY pending/failed slides of a recreate_carousel generation in background."""
+    service = StrategistService(settings=get_settings())
+    return await service.enqueue_retry_missing_recreate_slides(generation_id=generation_id)
+
+
+@router.post("/creator/{generation_id}/caption/generate")
+async def generate_creator_caption_from_slides(
+    generation_id: str,
+) -> dict[str, Any]:
+    """Generate a medium-length, strictly slide-relevant Instagram caption from completed slides."""
+    service = StrategistService(settings=get_settings())
+    return await service.generate_caption_from_existing_slides(
+        generation_id=generation_id
     )
 
 

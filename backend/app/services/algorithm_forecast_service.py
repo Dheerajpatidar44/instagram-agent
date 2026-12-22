@@ -46,17 +46,19 @@ class AlgorithmForecastService:
         medium: Literal["single_post", "carousel"],
         slide_count: int = 1,
         copy_text: str = "",
+        growth_summary: dict[str, Any] | None = None,
     ) -> AlgorithmForecast:
         """Return an optional algorithm forecast calibrated from 7-day mature IG history when >= 10 posts exist."""
         segment, city_tier = self.infer_audience_and_tier(
             domain=domain, topic_text=f"{topic_title} {copy_text}"
         )
 
-        growth: dict[str, Any] = {}
-        try:
-            growth = await self.insights_service.get_growth_insights(maturity_hours=168)
-        except Exception as exc:
-            logger.debug("AlgorithmForecast history lookup skipped: %s", exc)
+        growth: dict[str, Any] = growth_summary if growth_summary is not None else {}
+        if growth_summary is None:
+            try:
+                growth = await self.insights_service.get_growth_insights(maturity_hours=168)
+            except Exception as exc:
+                logger.debug("AlgorithmForecast history lookup skipped: %s", exc)
 
         mature_count = int(growth.get("mature_scored_count") or 0)
         calibrated = mature_count >= MIN_MATURE_POSTS_FOR_CALIBRATION

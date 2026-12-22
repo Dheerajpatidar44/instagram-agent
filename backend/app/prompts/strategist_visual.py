@@ -178,7 +178,7 @@ Recreate this exact image cleanly at crisp, high studio resolution — preservin
 {change_block}
 
 CLEAN-CANVAS RULES:
-- Automatically REMOVE any unwanted social media screenshot UI chrome (carousel pagination dots, swipe arrows, account overlays, low-res artifacts, or third-party watermarks) unless explicitly asked to keep them.
+- Render on a clean, fresh canvas free of social media screenshot UI chrome (pagination dots, swipe arrows, or screen overlays) unless explicitly asked to keep them.
 - Render all text 100% spelling-exact, razor-sharp, and properly aligned with generous margins.
 - Do NOT invent unrequested extra labels, badges, or raw hex color codes."""
 

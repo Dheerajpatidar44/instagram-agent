@@ -1,13 +1,24 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
+import React, { Suspense, useEffect, useState } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
 import { Eye, EyeOff, LogIn } from "lucide-react";
 import { getMe, login } from "@/lib/api/auth";
 import { ApiError } from "@/lib/api/client";
 
-export default function LoginPage() {
+function getSafeNextPath(raw: string | null): string {
+  if (!raw) return "/";
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//") || trimmed.includes(":")) {
+    return "/";
+  }
+  return trimmed;
+}
+
+function LoginForm() {
   const router = useRouter();
+  const searchParams = useSearchParams();
+  const safeNext = getSafeNextPath(searchParams.get("next"));
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -17,12 +28,12 @@ export default function LoginPage() {
   useEffect(() => {
     getMe()
       .then(() => {
-        router.replace("/");
+        router.replace(safeNext);
       })
       .catch(() => {
         // user is not logged in; stay on login form
       });
-  }, [router]);
+  }, [router, safeNext]);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -34,7 +45,7 @@ export default function LoginPage() {
     setLoading(true);
     try {
       await login(username.trim(), password);
-      router.replace("/");
+      router.replace(safeNext);
     } catch (err) {
       if (err instanceof ApiError) {
         setError(err.message);
@@ -132,5 +143,19 @@ export default function LoginPage() {
         </form>
       </div>
     </div>
+  );
+}
+
+export default function LoginPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="flex min-h-screen items-center justify-center bg-slate-50">
+          <div className="h-10 w-10 animate-spin rounded-full border-4 border-indigo-200 border-t-indigo-600" />
+        </div>
+      }
+    >
+      <LoginForm />
+    </Suspense>
   );
 }

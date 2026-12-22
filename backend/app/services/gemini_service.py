@@ -13,6 +13,7 @@ from pydantic import BaseModel
 
 from app.config import Settings, get_settings
 from app.services.genai_client import create_genai_client
+from app.utils.cost_logger import log_ai_cost
 from app.schemas.carousel_comparison import (
     CarouselComparisonScript,
     CarouselDesignSpec,
@@ -134,6 +135,12 @@ class GeminiService:
                         model=target_model,
                         contents=contents,
                         config=config,
+                    )
+                    log_ai_cost(
+                        response,
+                        model=target_model,
+                        call_type="text",
+                        label=response_schema.__name__,
                     )
                     parsed = getattr(response, "parsed", None)
                     if isinstance(parsed, response_schema):

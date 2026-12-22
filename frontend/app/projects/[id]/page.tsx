@@ -22,6 +22,7 @@ import { AppShell } from "@/components/layout/app-shell";
 import { resolveApiUrl } from "@/lib/api/client";
 import {
   deleteGeneration,
+  editAllCreatorSlides,
   editLearningStory,
   editOrRegenerateSlide,
   getCarouselDraft,
@@ -33,10 +34,13 @@ import {
   renderAutonomousPost,
   renderCarouselSlides,
   repurposeGeneration,
+  retryMissingCreatorSlides,
   rewriteCarouselCaption,
   saveGenerationCaption,
   scheduleStory,
 } from "@/lib/api/dashboard";
+import { useBackgroundJobs } from "@/components/providers/background-jobs-provider";
+import { swalConfirm, swalToast } from "@/lib/utils/swal";
 import { badgeClass, formatStatusLabel } from "@/lib/utils/format";
 import type { GenerationResults } from "@/types/dashboard";
 
@@ -45,6 +49,7 @@ type PanelTab = "edit" | "caption" | "schedule" | "publish";
 function ProjectDetailContent() {
   const params = useParams();
   const router = useRouter();
+  const { addJob } = useBackgroundJobs();
   const generationId = String(params?.id || "");
 
   const [data, setData] = useState<GenerationResults | null>(null);
@@ -161,16 +166,25 @@ function ProjectDetailContent() {
   }
 
   async function handlePublish() {
-    if (!confirm("Publish this generation to Instagram now?")) return;
+    const confirmed = await swalConfirm({
+      title: "Publish to Instagram?",
+      text: "This generation will be published to @iotaacademy.in immediately.",
+      confirmText: "Yes, Publish Now",
+      variant: "primary",
+    });
+    if (!confirmed) return;
     setBusyAction("publish");
     setError(null);
     setMessage(null);
     try {
       await publishToInstagram(generationId);
       setMessage("Published to Instagram successfully!");
+      swalToast.success("Published to Instagram successfully!");
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Publish failed.");
+      const msg = err instanceof Error ? err.message : "Publish failed.";
+      setError(msg);
+      swalToast.error(msg);
     } finally {
       setBusyAction(null);
     }
@@ -179,7 +193,9 @@ function ProjectDetailContent() {
   async function handleSchedule(e: React.FormEvent) {
     e.preventDefault();
     if (!scheduleInput) {
-      setError("Please select a date and time.");
+      const msg = "Please select a date and time.";
+      setError(msg);
+      swalToast.error(msg);
       return;
     }
     setBusyAction("schedule");
@@ -187,11 +203,15 @@ function ProjectDetailContent() {
     setMessage(null);
     try {
       const res = await scheduleStory(generationId, scheduleInput);
-      setMessage(`Scheduled for ${res.scheduled_publish_at_ist}`);
+      const msg = `Scheduled for ${res.scheduled_publish_at_ist}`;
+      setMessage(msg);
+      swalToast.success(msg);
       setScheduleInput("");
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to schedule.");
+      const msg = err instanceof Error ? err.message : "Failed to schedule.";
+      setError(msg);
+      swalToast.error(msg);
     } finally {
       setBusyAction(null);
     }
@@ -204,8 +224,11 @@ function ProjectDetailContent() {
     try {
       await saveGenerationCaption(generationId, caption);
       setMessage("Caption saved.");
+      swalToast.success("Caption saved successfully!");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to save caption.");
+      const msg = err instanceof Error ? err.message : "Failed to save caption.";
+      setError(msg);
+      swalToast.error(msg);
     } finally {
       setBusyAction(null);
     }
@@ -219,13 +242,50 @@ function ProjectDetailContent() {
       const res = await rewriteCarouselCaption(
         generationId,
         aiCaptionInstruction ||
-          "Write a punchy, engaging Instagram caption with hashtags."
+          "Write a concise, relatable medium-length Instagram caption with relevant hashtags."
       );
       setCaption(res.caption);
       setAiCaptionInstruction("");
-      setMessage("Caption rewritten with AI.");
+      setMessage("Caption updated with AI.");
+      swalToast.success("Caption updated with AI!");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "AI caption rewrite failed.");
+      const msg = err instanceof Error ? err.message : "AI caption rewrite failed.";
+      setError(msg);
+      swalToast.error(msg);
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleEditAllSlides() {
+    if (!slideInstruction.trim()) {
+      const msg = "Please write an instruction to apply to all slides.";
+      setError(msg);
+      swalToast.error(msg);
+      return;
+    }
+    const slideCount = data?.images?.length ?? 0;
+    const confirmed = await swalConfirm({
+      title: `Edit all ${slideCount} slides?`,
+      text: "This will regenerate every slide using your instruction and incur AI image cost.",
+      confirmText: `Yes, Edit All ${slideCount}`,
+      variant: "primary",
+    });
+    if (!confirmed) return;
+    setBusyAction("edit-all");
+    setError(null);
+    setMessage(null);
+    try {
+      const res = await editAllCreatorSlides(generationId, slideInstruction);
+      setSlideInstruction("");
+      const msg = `Updated all ${res.updated_count} slides!`;
+      setMessage(msg);
+      swalToast.success(msg);
+      await load();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Bulk slide edit failed.";
+      setError(msg);
+      swalToast.error(msg);
     } finally {
       setBusyAction(null);
     }
@@ -244,10 +304,12 @@ function ProjectDetailContent() {
           : await regenerateLearningStory(generationId);
         setSlideInstruction("");
         if (res.generation_id && res.generation_id !== generationId) {
+          swalToast.success("Learning Story updated!");
           router.push(`/projects/${res.generation_id}`);
           return;
         }
         setMessage("Learning Story updated.");
+        swalToast.success("Learning Story updated!");
         await load();
       } else if (generationId.startsWith("acre_")) {
         const res = await editOrRegenerateSlide(
@@ -257,15 +319,17 @@ function ProjectDetailContent() {
         );
         setSlideInstruction("");
         if (res.qc_status === "needs_review" && res.qc_issues.length > 0) {
-          setMessage(
-            `Slide ${activeSlide.slide_number} updated (Needs Review: ${res.qc_issues.join("; ")})`
-          );
+          const msg = `Slide ${activeSlide.slide_number} updated (Needs Review: ${res.qc_issues.join("; ")})`;
+          setMessage(msg);
+          swalToast.info(msg);
         } else if (res.qc_status === "qc_skipped") {
-          setMessage(
-            `Slide ${activeSlide.slide_number} updated (Quality check skipped — please review visually).`
-          );
+          const msg = `Slide ${activeSlide.slide_number} updated (Quality check skipped — please review visually).`;
+          setMessage(msg);
+          swalToast.info(msg);
         } else {
-          setMessage(`Slide ${activeSlide.slide_number} updated successfully!`);
+          const msg = `Slide ${activeSlide.slide_number} updated successfully!`;
+          setMessage(msg);
+          swalToast.success(msg);
         }
         await load();
       } else {
@@ -274,12 +338,16 @@ function ProjectDetailContent() {
           activeSlide.slide_number,
           slideInstruction
         );
-        setMessage(`Updating Slide ${activeSlide.slide_number}...`);
+        const msg = `Updating Slide ${activeSlide.slide_number}...`;
+        setMessage(msg);
+        swalToast.info(msg);
         setSlideInstruction("");
         await load();
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Slide update failed.");
+      const msg = err instanceof Error ? err.message : "Slide update failed.";
+      setError(msg);
+      swalToast.error(msg);
     } finally {
       setBusyAction(null);
     }
@@ -291,13 +359,52 @@ function ProjectDetailContent() {
     setMessage(null);
     try {
       const res = await repurposeGeneration(generationId);
-      setMessage(
-        "Repurposed into an autonomous post plan! Opening Review Studio..."
-      );
+      const msg =
+        "Repurposed into an autonomous post plan! Opening Review Studio...";
+      setMessage(msg);
+      swalToast.success(msg);
       router.push(`/projects/${res.generation_id}`);
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to repurpose story."
+      const msg =
+        err instanceof Error ? err.message : "Failed to repurpose story.";
+      setError(msg);
+      swalToast.error(msg);
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleRetryMissingSlides() {
+    const missing = (data?.images || []).filter(
+      (img) => !img.image_url
+    ).length;
+    if (missing === 0) return;
+    const confirmed = await swalConfirm({
+      title: `Retry ${missing} missing slide(s)?`,
+      text: "Only the pending/failed slides will run in the background using saved references.",
+      confirmText: `Yes, Retry ${missing}`,
+      variant: "primary",
+    });
+    if (!confirmed) return;
+    setBusyAction("retry-missing");
+    try {
+      const res = await retryMissingCreatorSlides(generationId);
+      if (res.missing_count > 0) {
+        addJob(
+          generationId,
+          `Retry ${res.missing_count} slide(s)`,
+          `Retrying ${res.missing_count} missing slide(s)`
+        );
+        swalToast.info(
+          `Retrying ${res.missing_count} missing slide(s) in background!`
+        );
+        await load();
+      } else {
+        swalToast.success("All slides are already completed.");
+      }
+    } catch (err) {
+      swalToast.error(
+        err instanceof Error ? err.message : "Failed to start retry."
       );
     } finally {
       setBusyAction(null);
@@ -305,13 +412,23 @@ function ProjectDetailContent() {
   }
 
   async function handleDelete() {
-    if (!confirm("Delete this project permanently?")) return;
+    const confirmed = await swalConfirm({
+      title: "Delete this project?",
+      text: "This project and all its slides will be permanently removed.",
+      confirmText: "Yes, Delete Project",
+      variant: "danger",
+    });
+    if (!confirmed) return;
     setBusyAction("delete");
     try {
       await deleteGeneration(generationId);
+      swalToast.success("Project deleted.");
       router.replace("/projects");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Delete failed.");
+      const msg = err instanceof Error ? err.message : "Delete failed.";
+      setError(msg);
+      swalToast.error(msg);
+    } finally {
       setBusyAction(null);
     }
   }
@@ -546,14 +663,51 @@ function ProjectDetailContent() {
             <div className="p-5">
               {panelTab === "publish" && (
                 <div className="space-y-4">
+                  {(() => {
+                    const missingCount = (data?.images || []).filter(
+                      (img) => !img.image_url
+                    ).length;
+                    const completedCount = (data?.images || []).filter(
+                      (img) => Boolean(img.image_url)
+                    ).length;
+                    return (
+                      <>
+                        {missingCount > 0 && data?.status !== "processing" && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5">
+                            <p className="text-xs font-semibold text-amber-900">
+                              {missingCount} slide(s) still missing or failed.
+                            </p>
+                            <button
+                              type="button"
+                              onClick={handleRetryMissingSlides}
+                              disabled={busyAction !== null}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-60"
+                            >
+                              {busyAction === "retry-missing" ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <RefreshCw className="h-3.5 w-3.5" />
+                              )}
+                              Retry Missing
+                            </button>
+                          </div>
+                        )}
+                        {!isStory && completedCount > 10 && (
+                          <div className="rounded-xl border border-indigo-200 bg-indigo-50/80 px-3.5 py-2.5 text-xs text-indigo-900">
+                            Instagram allows a maximum of <strong>10 slides</strong> per single carousel post. Download ZIP to post all <strong>{completedCount}</strong> slides manually.
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
                   <div>
                     <h3 className="text-sm font-semibold text-slate-900">
                       Ready to Publish?
                     </h3>
                     <p className="mt-1 text-xs text-slate-500">
                       {isStory
-                        ? "Publish directly to Instagram, download the Story image, or refresh status."
-                        : "Publish directly to Instagram, download all slides as a ZIP, or refresh status."}
+                        ? "Publish directly to Instagram, download the Story image, or delete this project."
+                        : "Publish directly to Instagram, download all slides as a ZIP, or delete this project."}
                     </p>
                   </div>
                   <button
@@ -601,16 +755,17 @@ function ProjectDetailContent() {
                     )}
                     <button
                       type="button"
-                      onClick={load}
-                      className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-100"
+                      onClick={handleDelete}
+                      disabled={busyAction !== null}
+                      className="inline-flex items-center justify-center gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-sm font-medium text-red-700 hover:bg-red-100 disabled:opacity-50"
                     >
-                      <RefreshCw className="h-4 w-4" />
-                      Refresh
+                      <Trash2 className="h-4 w-4" />
+                      Delete Project
                     </button>
                   </div>
-                  <div className="border-t border-slate-100 pt-4">
-                    {isStory && (
-                      <div className="mb-3 space-y-2">
+                  {isStory && (
+                    <div className="border-t border-slate-100 pt-4">
+                      <div className="space-y-2">
                         <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
                           1-Click Repurpose
                         </p>
@@ -626,17 +781,8 @@ function ProjectDetailContent() {
                             : "Repurpose with AI"}
                         </button>
                       </div>
-                    )}
-                    <button
-                      type="button"
-                      onClick={handleDelete}
-                      disabled={busyAction !== null}
-                      className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-700 hover:bg-red-100 disabled:opacity-50"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                      Delete Project
-                    </button>
-                  </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -694,6 +840,21 @@ function ProjectDetailContent() {
                       ? "Updating Slide..."
                       : "Apply Changes"}
                   </button>
+                  {generationId.startsWith("acre_") &&
+                    data &&
+                    data.images.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={handleEditAllSlides}
+                        disabled={busyAction !== null || !slideInstruction.trim()}
+                        className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-2.5 text-sm font-semibold text-indigo-700 hover:bg-indigo-100 disabled:opacity-50"
+                      >
+                        <Sparkles className="h-4 w-4" />
+                        {busyAction === "edit-all"
+                          ? "Updating All Slides..."
+                          : `Apply to All ${data.images.length} Slides`}
+                      </button>
+                    )}
                 </form>
               )}
 
@@ -718,8 +879,11 @@ function ProjectDetailContent() {
                     type="button"
                     onClick={handleSaveCaption}
                     disabled={busyAction !== null}
-                    className="inline-flex w-full items-center justify-center rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-indigo-600 disabled:opacity-50"
+                    className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-indigo-600 disabled:opacity-60"
                   >
+                    {busyAction === "save-caption" && (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    )}
                     {busyAction === "save-caption" ? "Saving..." : "Save Caption"}
                   </button>
                   {data.content_type === "carousel" && (
@@ -728,19 +892,27 @@ function ProjectDetailContent() {
                         type="text"
                         value={aiCaptionInstruction}
                         onChange={(e) => setAiCaptionInstruction(e.target.value)}
-                        placeholder="Rewrite style (e.g. shorter, Hinglish, punchier)"
+                        placeholder="Style note (e.g. shorter, Hinglish, punchier)"
                         className="w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm outline-none focus:border-indigo-600"
                       />
                       <button
                         type="button"
                         onClick={handleRewriteCaption}
                         disabled={busyAction !== null}
-                        className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-2 text-sm font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50"
+                        className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-2.5 text-sm font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-60"
                       >
-                        <Sparkles className="h-4 w-4" />
+                        {busyAction === "ai-caption" ? (
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                        ) : (
+                          <Sparkles className="h-4 w-4" />
+                        )}
                         {busyAction === "ai-caption"
-                          ? "Rewriting..."
-                          : "Rewrite Caption with AI"}
+                          ? caption.trim()
+                            ? "Rewriting Caption..."
+                            : "Generating Caption..."
+                          : caption.trim()
+                            ? "Rewrite Caption with AI"
+                            : "Generate Caption with AI"}
                       </button>
                     </div>
                   )}

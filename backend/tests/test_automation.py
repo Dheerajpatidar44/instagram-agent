@@ -618,7 +618,10 @@ def test_automation_api_endpoints_end_to_end(initialized_db, monkeypatch):
 
     monkeypatch.setattr(NewsResearchService, "fetch_verified_candidates", _mock_fetch)
 
+    from app.api.auth import require_admin_auth
+
     app = create_app()
+    app.dependency_overrides[require_admin_auth] = lambda: "test-admin"
     with TestClient(app) as client:
         health = client.get("/api/health")
         assert health.status_code == 200
@@ -1532,7 +1535,7 @@ async def test_telegram_api_call_auto_retry_on_connect_error(monkeypatch):
         return None
 
     monkeypatch.setattr("app.services.telegram_bot_service.asyncio.sleep", _no_sleep)
-
+ 
     async with httpx.AsyncClient(transport=httpx.MockTransport(_flaky_handler)) as mock_client:
         bot = TelegramBotService(settings=settings, http_client=mock_client)
         res = await bot.send_message("777", "Hello after retry")

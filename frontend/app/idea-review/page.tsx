@@ -75,6 +75,7 @@ export default function IdeaReviewPage() {
         err instanceof Error ? err.message : "Failed to create Learning Story.",
         "error"
       );
+    } finally {
       setLaunching(null);
     }
   }
@@ -91,6 +92,7 @@ export default function IdeaReviewPage() {
         err instanceof Error ? err.message : "Failed to create Carousel draft.",
         "error"
       );
+    } finally {
       setLaunching(null);
     }
   }

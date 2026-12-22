@@ -6,6 +6,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.auth import require_admin_auth
 from app.config import get_settings
 from app.database.models import NewsDigestRecord
 from app.database.repository import GenerationRepository
@@ -26,7 +27,7 @@ from app.services.news_research_service import NewsResearchService
 from app.services.telegram_bot_service import get_telegram_bot_service
 from app.utils.errors import ConflictAppError, NotFoundAppError, ValidationAppError
 
-router = APIRouter(tags=["automation"])
+router = APIRouter(tags=["automation"], dependencies=[Depends(require_admin_auth)])
 
 
 def _to_digest_summary(digest: NewsDigestRecord) -> NewsDigestSummary:

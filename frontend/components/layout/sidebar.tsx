@@ -1,8 +1,9 @@
 "use client";
 
-import React from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { apiRequest } from "@/lib/api/client";
 import {
   BarChart3,
   CalendarClock,
@@ -46,6 +47,29 @@ export function Sidebar({
   onCloseMobile,
 }: SidebarProps) {
   const pathname = usePathname();
+  const [health, setHealth] = useState<{
+    ok: boolean;
+    telegram: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    apiRequest<{ status?: string; telegram_configured?: boolean }>("/api/health")
+      .then((res) => {
+        if (!active) return;
+        setHealth({
+          ok: res?.status === "ok",
+          telegram: Boolean(res?.telegram_configured),
+        });
+      })
+      .catch(() => {
+        if (!active) return;
+        setHealth({ ok: false, telegram: false });
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const content = (
     <div className="flex h-full flex-col border-r border-slate-200 bg-white">
@@ -97,12 +121,44 @@ export function Sidebar({
       </nav>
 
       <div className="border-t border-slate-200 p-3">
-        <div className="mb-2.5 flex items-center gap-2 rounded-xl border border-emerald-100 bg-emerald-50/70 px-3 py-2">
-          <span className="h-2 w-2 rounded-full bg-emerald-500" />
+        <div
+          className={cn(
+            "mb-2.5 flex items-center gap-2 rounded-xl border px-3 py-2",
+            health && !health.ok
+              ? "border-amber-200 bg-amber-50/80"
+              : "border-emerald-100 bg-emerald-50/70"
+          )}
+        >
+          <span
+            className={cn(
+              "h-2 w-2 rounded-full",
+              health && !health.ok ? "bg-amber-500" : "bg-emerald-500"
+            )}
+          />
           <div className="min-w-0 leading-tight">
-            <p className="text-[11px] font-semibold text-emerald-800">Agent Active</p>
-            <p className="truncate text-[10px] text-emerald-700/80">
-              Telegram &amp; Web synced
+            <p
+              className={cn(
+                "text-[11px] font-semibold",
+                health && !health.ok ? "text-amber-800" : "text-emerald-800"
+              )}
+            >
+              {health && !health.ok ? "Reconnecting..." : "System Online"}
+            </p>
+            <p
+              className={cn(
+                "truncate text-[10px]",
+                health && !health.ok
+                  ? "text-amber-700/80"
+                  : "text-emerald-700/80"
+              )}
+            >
+              {health === null
+                ? "Checking services..."
+                : !health.ok
+                  ? "Backend unreachable"
+                  : health.telegram
+                    ? "Web, IG & Telegram"
+                    : "Web & IG connected"}
             </p>
           </div>
         </div>

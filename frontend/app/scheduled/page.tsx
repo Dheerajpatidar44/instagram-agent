@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
 import { useToast } from "@/components/ui/toast";
+import { swalConfirm } from "@/lib/utils/swal";
 import { cancelScheduledStory, listScheduledStories } from "@/lib/api/dashboard";
 import type { ScheduledItem } from "@/types/dashboard";
 
@@ -40,7 +41,13 @@ export default function ScheduledPage() {
   }, []);
 
   async function handleCancel(generationId: string) {
-    if (!confirm("Cancel this scheduled Instagram Story?")) return;
+    const confirmed = await swalConfirm({
+      title: "Cancel scheduled Story?",
+      text: "This Instagram Story will no longer be auto-published.",
+      confirmText: "Yes, Cancel It",
+      variant: "danger",
+    });
+    if (!confirmed) return;
     setCancellingId(generationId);
     try {
       await cancelScheduledStory(generationId);

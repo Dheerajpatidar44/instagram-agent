@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { Inter } from "next/font/google";
+import { BackgroundJobsProvider } from "@/components/providers/background-jobs-provider";
 import { ToastProvider } from "@/components/ui/toast";
 import "./globals.css";
 
@@ -28,7 +29,9 @@ export default function RootLayout({
         className="min-h-full bg-slate-50 font-sans text-slate-900"
         suppressHydrationWarning
       >
-        <ToastProvider>{children}</ToastProvider>
+        <ToastProvider>
+          <BackgroundJobsProvider>{children}</BackgroundJobsProvider>
+        </ToastProvider>
       </body>
     </html>
   );

@@ -521,12 +521,62 @@ class CarouselResearchService:
         async with factory() as session:
             repo = GenerationRepository(session)
             rec = await repo.get_generation(generation_id)
-            if not rec or not rec.plans_json:
+            if not rec:
                 raise NotFoundAppError(f"Carousel '{generation_id}' not found.")
-            blob = json.loads(rec.plans_json)
-            comp_raw = blob.get("carousel_comparison") or (blob.get("content_plan") or {}).get("carousel_comparison")
-            script = CarouselComparisonScript.model_validate(comp_raw)
-            current_caption = rec.ig_caption or ""
+            blob = json.loads(rec.plans_json) if rec.plans_json else {}
+            comp_raw = blob.get("carousel_comparison") or (
+                blob.get("content_plan") or {}
+            ).get("carousel_comparison")
+            current_caption = (rec.ig_caption or "").strip()
+
+        # Non-comparison carousels (e.g. recreate_carousel / autonomous creator)
+        if not comp_raw:
+            if not current_caption:
+                from app.services.strategist_service import StrategistService
+
+                strategist = StrategistService(settings=self.settings)
+                res = await strategist.generate_caption_from_existing_slides(generation_id)
+                return res["caption"]
+
+            brand_handle = (self.settings.carousel_brand_handle or "@iotaacademy.in").strip()
+            generic_prompt = f"""Rewrite the following Instagram caption for {brand_handle} following the user's instruction.
+
+CURRENT CAPTION:
+{current_caption}
+
+USER INSTRUCTION:
+{user_instruction or 'Keep it punchy, relatable, and medium length.'}
+
+STRICT RULES:
+- Stay 100% grounded in the topic of the current caption. Do NOT invent unrelated points or fluff.
+- Keep it MEDIUM LENGTH (50-90 words, 3-5 short clean lines).
+- Put 5-7 relevant hashtags in `hashtags` (NOT inside `instagram_caption`)."""
+            rewritten = await self.gemini.generate_structured(
+                prompt=generic_prompt,
+                response_schema=CaptionRewriteOutput,
+                model=self.settings.text_model,
+                temperature=0.45,
+                thinking_budget=0,
+            )
+            body = rewritten.instagram_caption.strip()
+            tags: list[str] = []
+            for raw_tag in (rewritten.hashtags or [])[:7]:
+                t = str(raw_tag or "").strip().replace(" ", "")
+                if not t:
+                    continue
+                if not t.startswith("#"):
+                    t = f"#{t}"
+                if t.lower() not in {x.lower() for x in tags}:
+                    tags.append(t)
+            formatted = f"{body}\n\n{' '.join(tags)}".strip() if tags else body
+            async with factory() as session:
+                await GenerationRepository(session).update_generation_automation(
+                    generation_id,
+                    ig_caption=formatted,
+                )
+            return formatted
+
+        script = CarouselComparisonScript.model_validate(comp_raw)
 
         prompt = build_carousel_caption_rewrite_prompt(
             script=script,

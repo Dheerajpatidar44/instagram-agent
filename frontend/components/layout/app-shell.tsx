@@ -1,15 +1,15 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { Menu } from "lucide-react";
 import {
   clearCachedAuth,
   getCachedAuth,
   getMe,
-  getSessionHint,
   logout,
 } from "@/lib/api/auth";
+import { FloatingJobsDock } from "./floating-jobs-dock";
 import { Sidebar } from "./sidebar";
 
 interface AppShellProps {
@@ -21,6 +21,7 @@ interface AppShellProps {
 
 export function AppShell({ title, subtitle, actions, children }: AppShellProps) {
   const router = useRouter();
+  const pathname = usePathname();
   const initialAuth = getCachedAuth();
   const [ready, setReady] = useState(initialAuth.verified);
   const [username, setUsername] = useState<string | null>(initialAuth.username);
@@ -28,14 +29,6 @@ export function AppShell({ title, subtitle, actions, children }: AppShellProps) 
 
   useEffect(() => {
     let active = true;
-    if (!initialAuth.verified) {
-      const hint = getSessionHint();
-      if (hint) {
-        setUsername(hint);
-        setReady(true);
-      }
-    }
-
     getMe()
       .then((res) => {
         if (!active) return;
@@ -45,12 +38,17 @@ export function AppShell({ title, subtitle, actions, children }: AppShellProps) 
       .catch(() => {
         if (!active) return;
         clearCachedAuth();
-        router.replace("/login");
+        const search =
+          typeof window !== "undefined" ? window.location.search : "";
+        const target = `${pathname || "/"}${search}`;
+        const query =
+          target && target !== "/" ? `?next=${encodeURIComponent(target)}` : "";
+        router.replace(`/login${query}`);
       });
     return () => {
       active = false;
     };
-  }, [initialAuth.verified, router]);
+  }, [pathname, router]);
 
   async function handleLogout() {
     try {
@@ -136,6 +134,7 @@ export function AppShell({ title, subtitle, actions, children }: AppShellProps) 
           {children}
         </main>
       </div>
+      <FloatingJobsDock />
     </div>
   );
 }

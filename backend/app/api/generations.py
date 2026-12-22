@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.auth import require_admin_auth
 from app.database.session import get_db_session
 from app.schemas.generation import (
     CreateGenerationResponse,
@@ -19,7 +20,11 @@ from app.schemas.generation import (
 from app.schemas.request import RegenerateSlideRequest
 from app.services.generation_service import GenerationService
 
-router = APIRouter(prefix="/api/generations", tags=["generations"])
+router = APIRouter(
+    prefix="/api/generations",
+    tags=["generations"],
+    dependencies=[Depends(require_admin_auth)],
+)
 
 
 @router.get("", response_model=ProjectListResponse)

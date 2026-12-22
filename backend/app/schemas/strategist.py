@@ -139,3 +139,20 @@ class SlideEditResponse(BaseModel):
     image_uri: str
     qc_status: Literal["passed", "needs_review", "qc_skipped"] = "passed"
     qc_issues: list[str] = Field(default_factory=list)
+
+
+class RecreatedCaptionOutput(BaseModel):
+    """Concise, medium-length, strictly slide-grounded Instagram caption."""
+
+    caption: str = Field(
+        description=(
+            "Medium-length (50-90 words, 3-5 short lines) Instagram caption grounded strictly "
+            "in the attached carousel slides. Hook -> crisp relatable summary -> short CTA. "
+            "No invented facts, no fluff, no hashtags inside this field."
+        )
+    )
+    hashtags: list[str] = Field(
+        default_factory=list,
+        max_length=8,
+        description="5 to 7 clean, relevant hashtags without spaces (include #).",
+    )

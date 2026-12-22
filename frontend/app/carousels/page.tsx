@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
+import { RecreateCarouselTab } from "@/components/carousels/recreate-carousel-tab";
 import { useToast } from "@/components/ui/toast";
 import {
   createAutonomousDraft,
@@ -92,6 +93,7 @@ export default function CarouselsPage() {
   const [recreating, setRecreating] = useState(false);
   const [refining, setRefining] = useState(false);
   const [rendering, setRendering] = useState(false);
+  const [studioMode, setStudioMode] = useState<"create" | "recreate">("create");
 
   useEffect(() => {
     return () => {
@@ -307,6 +309,7 @@ export default function CarouselsPage() {
         err instanceof Error ? err.message : "Exact recreation failed.",
         "error"
       );
+    } finally {
       setRecreating(false);
     }
   }
@@ -342,6 +345,36 @@ export default function CarouselsPage() {
       title="Autonomous AI Creative Studio"
       subtitle="Think, research, design, and generate original Instagram posts & carousels"
     >
+      {/* Top Studio Mode Switcher */}
+      <div className="mb-5 flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          onClick={() => setStudioMode("create")}
+          className={`rounded-xl px-4 py-2 text-xs font-semibold transition ${
+            studioMode === "create"
+              ? "bg-indigo-600 text-white shadow-xs"
+              : "border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+          }`}
+        >
+          Create with AI
+        </button>
+        <button
+          type="button"
+          onClick={() => setStudioMode("recreate")}
+          className={`rounded-xl px-4 py-2 text-xs font-semibold transition ${
+            studioMode === "recreate"
+              ? "bg-indigo-600 text-white shadow-xs"
+              : "border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+          }`}
+        >
+          Recreate Carousel (1–20)
+        </button>
+      </div>
+
+      {studioMode === "recreate" ? (
+        <RecreateCarouselTab />
+      ) : (
+      <>
       {/* SECTION 1: AI Ideas ("What Should We Create?") */}
       <section className="mb-6 rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -817,6 +850,8 @@ export default function CarouselsPage() {
             </p>
           </div>
         </div>
+      )}
+      </>
       )}
     </AppShell>
   );
