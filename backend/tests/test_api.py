@@ -8,6 +8,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from PIL import Image
 
+from app.api.auth import require_admin_auth
 from app.main import create_app
 
 
@@ -20,6 +21,7 @@ def _make_png_bytes(color=(200, 100, 50)) -> bytes:
 @pytest.mark.asyncio
 async def test_api_full_generation_download_and_single_slide_regeneration(initialized_db):
     app = create_app()
+    app.dependency_overrides[require_admin_auth] = lambda: "test-admin"
     transport = ASGITransport(app=app)
 
     async with AsyncClient(transport=transport, base_url="http://test") as client:

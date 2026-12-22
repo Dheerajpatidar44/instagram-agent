@@ -486,6 +486,65 @@ export function editOrRegenerateSlide(
   );
 }
 
+export function recreateCarousel(params: {
+  slides: File[];
+  person_image?: File | null;
+  apply_person_to?: "cover" | "all" | "none";
+  global_branding_rule?: string;
+  slide_instructions?: string[];
+  caption?: string;
+}) {
+  const formData = new FormData();
+  for (const file of params.slides) {
+    formData.append("slides", file);
+  }
+  if (params.person_image) {
+    formData.append("person_image", params.person_image);
+  }
+  formData.append("apply_person_to", params.apply_person_to || "cover");
+  if (params.global_branding_rule?.trim()) {
+    formData.append("global_branding_rule", params.global_branding_rule.trim());
+  }
+  if (params.slide_instructions && params.slide_instructions.length > 0) {
+    formData.append(
+      "slide_instructions",
+      JSON.stringify(params.slide_instructions)
+    );
+  }
+  if (params.caption?.trim()) {
+    formData.append("caption", params.caption.trim());
+  }
+  return apiRequest<{
+    generation_id: string;
+    rendered_count: number;
+    image_uris: string[];
+  }>("/api/dashboard/creator/recreate-carousel", {
+    method: "POST",
+    body: formData,
+  });
+}
+
+export function editAllCreatorSlides(generationId: string, instruction: string) {
+  return apiRequest<{
+    generation_id: string;
+    updated_count: number;
+    slides: Array<{
+      generation_id: string;
+      slide_number: number;
+      image_uri: string;
+      qc_status: string;
+      qc_issues: string[];
+    }>;
+  }>(
+    `/api/dashboard/creator/${encodeURIComponent(generationId)}/slides/edit-all`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ instruction: instruction.trim() }),
+    }
+  );
+}
+
 export function repurposeGeneration(generationId: string, instruction?: string) {
   return apiRequest<{
     generation_id: string;

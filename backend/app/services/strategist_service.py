@@ -9,6 +9,7 @@ from PIL import Image, ImageDraw
 from sqlalchemy import select
 
 from app.config import Settings, get_settings
+from app.utils.cost_logger import log_generation_cost_total
 from app.database.models import GenerationImageRecord, GenerationRecord
 from app.database.repository import GenerationRepository
 from app.database.session import get_session_factory
@@ -117,16 +118,39 @@ class StrategistService:
             parts.append(f"Follow {handle}")
         return "\n\n".join(p for p in parts if p)
 
-    async def _load_context(self) -> tuple[str, list[str], list[str]]:
-        summary = None
+    async def _load_context(
+        self,
+    ) -> tuple[str, list[str], list[str], dict[str, Any] | None]:
+        growth: dict[str, Any] | None = None
         try:
-            summary = await self.insights_service.get_performance_summary(
-                force_sync=False
-            )
+            growth = await self.insights_service.get_growth_insights(maturity_hours=168)
         except Exception:
-            summary = None
+            growth = None
 
-        perf_context = IdeaReviewService.format_performance_context(summary)
+        if growth and growth.get("total_tracked", 0) > 0:
+            lines: list[str] = [
+                f"Real IOTA Growth Insights ({growth.get('total_synced_metrics', 0)} synced posts, {growth.get('mature_scored_count', 0)} 7-day mature):"
+            ]
+            for ki in (growth.get("key_insights") or [])[:5]:
+                lines.append(f"- {ki.get('headline', '')} {ki.get('detail', '')}".strip())
+            top_topics = (growth.get("domain_rankings") or [])[:5]
+            if top_topics:
+                t_str = ", ".join(
+                    f"{t.get('domain')} (save {t.get('save_rate_pct', 0)}%)"
+                    for t in top_topics
+                )
+                lines.append(f"- Top topics by save rate: {t_str}")
+            perf_context = "\n".join(lines)
+        else:
+            summary = None
+            try:
+                summary = await self.insights_service.get_performance_summary(
+                    force_sync=False
+                )
+            except Exception:
+                summary = None
+            perf_context = IdeaReviewService.format_performance_context(summary)
+
         factory = get_session_factory()
         async with factory() as session:
             repo = GenerationRepository(session)
@@ -159,7 +183,7 @@ class StrategistService:
                         )
                 except Exception:
                     continue
-        return perf_context, recent_titles, recent_styles
+        return perf_context, recent_titles, recent_styles, growth
 
     MAX_REFERENCE_IMAGES = 4
 
@@ -290,6 +314,7 @@ class StrategistService:
                 model=self.settings.text_model,
                 image_bytes_list=qc_images,
                 temperature=0.1,
+                thinking_budget=0,
             )
             strict_passed = bool(
                 qc.passed
@@ -356,18 +381,25 @@ class StrategistService:
         *,
         model_id: str,
     ) -> bytes:
-        try:
-            return await self.image_gen.generate(payload, model_id=model_id)
-        except AppError as exc:
-            if exc.category != ErrorCategory.RATE_LIMIT:
-                raise
-            logger.warning(
-                "Hit 429 rate limit on %s slide %d; cooling down 15s before final retry...",
-                payload.generation_id,
-                payload.slide_number,
-            )
-            await asyncio.sleep(15.0)
-            return await self.image_gen.generate(payload, model_id=model_id)
+        cooldowns = (20.0, 35.0, 50.0)
+        for attempt in range(len(cooldowns) + 1):
+            try:
+                return await self.image_gen.generate(payload, model_id=model_id)
+            except AppError as exc:
+                if exc.category != ErrorCategory.RATE_LIMIT or attempt >= len(cooldowns):
+                    raise
+                wait_s = 0.0 if self.settings.dev_mock_mode else cooldowns[attempt]
+                logger.warning(
+                    "Hit 429 rate limit on %s slide %d; cooling down %.0fs before retry %d/%d...",
+                    payload.generation_id,
+                    payload.slide_number,
+                    wait_s,
+                    attempt + 1,
+                    len(cooldowns),
+                )
+                if wait_s > 0:
+                    await asyncio.sleep(wait_s)
+        raise RuntimeError("Unreachable rate limit guard path")
 
     async def _generate_ai_image_with_qc(
         self,
@@ -445,7 +477,6 @@ class StrategistService:
                 max_retries,
                 fix_note,
             )
-            await asyncio.sleep(2.5)
             retry_prompt = (
                 f"{prompt}\n\n"
                 f"CRITICAL FIXES REQUIRED ON THIS FRESH RETRY:\n{fix_note}\n"
@@ -561,7 +592,7 @@ class StrategistService:
         if self.settings.dev_mock_mode:
             return self._mock_ideas(count)
 
-        perf_context, recent_titles, recent_styles = await self._load_context()
+        perf_context, recent_titles, recent_styles, growth_summary = await self._load_context()
         prompt = build_autonomous_ideas_prompt(
             count=count,
             performance_context=perf_context,
@@ -586,6 +617,7 @@ class StrategistService:
                     medium=idea.recommended_medium,
                     slide_count=idea.suggested_slides,
                     copy_text=idea.creative_angle,
+                    growth_summary=growth_summary,
                 )
                 enriched.append(idea.model_copy(update={"forecast": fc}))
             except Exception:
@@ -784,7 +816,7 @@ class StrategistService:
                 self_critique_note="Focused, minimal on-image text with clear visual storytelling.",
             )
         else:
-            perf_context, recent_titles, recent_styles = await self._load_context()
+            perf_context, recent_titles, recent_styles, _ = await self._load_context()
             prompt = build_autonomous_plan_prompt(
                 topic_or_goal=topic_or_goal,
                 preferred_medium=preferred_medium,
@@ -1083,11 +1115,14 @@ class StrategistService:
                     (slide.slide_number, url, None, {"passed": True, "mode": "dev_mock"})
                 )
         else:
-            slide_1_bytes: bytes | None = None
-            for idx, slide in enumerate(plan.slides):
-                if idx > 0:
-                    await asyncio.sleep(3.0)
-                style_anchor = slide_1_bytes if idx > 0 else None
+            completed_count = 0
+
+            async def _render_single(
+                idx: int,
+                slide: AutonomousSlidePlan,
+                style_anchor: bytes | None,
+            ) -> tuple[int, str, str, dict[str, Any], bytes]:
+                nonlocal completed_count
                 slide_refs, slide_roles = self._select_refs_for_slide(idx, ref_entries)
                 primary_role = slide_roles[0] if slide_roles else None
                 prompt_text, expected_texts = build_autonomous_slide_image_prompt(
@@ -1140,41 +1175,86 @@ class StrategistService:
                             qc_result=qc_payload,
                             error=err_msg,
                         )
-                        await repo.update_generation_status(
-                            generation_id,
-                            status="failed",
-                            current_stage=f"Failed on slide {slide.slide_number}",
-                            error=err_msg,
-                        )
                     raise
 
-                if idx == 0:
-                    slide_1_bytes = png_bytes
-                results.append((slide.slide_number, url, prompt_text, qc_dict))
+                # Immediate per-slide DB checkpoint so partial failures never lose completed slides!
+                completed_count += 1
                 async with factory() as session:
                     repo = GenerationRepository(session)
-                    pct = 20 + int(((idx + 1) / total_slides) * 75)
+                    await repo.update_slide_image(
+                        generation_id,
+                        slide.slide_number,
+                        status="completed",
+                        prompt=prompt_text,
+                        final_image_path=url,
+                        qc_result=qc_dict,
+                        clear_error=True,
+                    )
+                    pct = 20 + int((completed_count / total_slides) * 75)
                     await repo.update_generation_status(
                         generation_id,
                         status="processing",
-                        current_stage=f"Generated visual {idx + 1}/{total_slides}",
+                        current_stage=f"Generated visual {completed_count}/{total_slides}",
                         progress=min(95, pct),
                     )
+                return slide.slide_number, url, prompt_text, qc_dict, png_bytes
+
+            # 1. Render Slide 1 first (becomes continuity style anchor)
+            try:
+                first_res = await _render_single(0, plan.slides[0], None)
+            except Exception as exc:
+                err_msg = exc.user_message if isinstance(exc, AppError) else str(exc)
+                async with factory() as session:
+                    await GenerationRepository(session).update_generation_status(
+                        generation_id,
+                        status="failed",
+                        current_stage=f"Failed on slide {plan.slides[0].slide_number}",
+                        error=err_msg,
+                    )
+                raise
+            slide_1_bytes = first_res[4]
+            results.append(first_res[:4])
+
+            # 2. Render remaining Slides 2..N in parallel (bounded Semaphore=2)
+            if len(plan.slides) > 1:
+                sem = asyncio.Semaphore(2)
+
+                async def _bounded_render(i: int, s: AutonomousSlidePlan):
+                    async with sem:
+                        return await _render_single(i, s, slide_1_bytes)
+
+                try:
+                    rest = await asyncio.gather(
+                        *[_bounded_render(idx, sl) for idx, sl in enumerate(plan.slides[1:], start=1)]
+                    )
+                except Exception as exc:
+                    err_msg = exc.user_message if isinstance(exc, AppError) else str(exc)
+                    async with factory() as session:
+                        await GenerationRepository(session).update_generation_status(
+                            generation_id,
+                            status="failed",
+                            current_stage="Some slides failed (completed slides saved)",
+                            error=err_msg,
+                        )
+                    raise
+                for item in sorted(rest, key=lambda x: x[0]):
+                    results.append(item[:4])
 
         urls: list[str] = []
         async with factory() as session:
             repo = GenerationRepository(session)
             for slide_num, url, prompt_text, qc_dict in results:
                 urls.append(url)
-                await repo.update_slide_image(
-                    generation_id,
-                    slide_num,
-                    status="completed",
-                    prompt=prompt_text,
-                    final_image_path=url,
-                    qc_result=qc_dict,
-                    clear_error=True,
-                )
+                if self.settings.dev_mock_mode:
+                    await repo.update_slide_image(
+                        generation_id,
+                        slide_num,
+                        status="completed",
+                        prompt=prompt_text,
+                        final_image_path=url,
+                        qc_result=qc_dict,
+                        clear_error=True,
+                    )
             await repo.update_generation_status(
                 generation_id,
                 status="completed",
@@ -1186,6 +1266,518 @@ class StrategistService:
                 generation_id, approval_status="pending_review"
             )
         return urls
+
+    # ------------------------------------------------------------------
+    # Multi-Slide Carousel Recreate (1–20 Ordered Slides + Optional Person + Branding Swap)
+    # ------------------------------------------------------------------
+
+    MAX_RECREATE_SLIDES = 20
+
+    async def create_recreate_carousel_post(
+        self,
+        *,
+        slides: list[tuple[bytes, str]],
+        person_image: tuple[bytes, str] | None = None,
+        apply_person_to: Literal["cover", "all", "none"] = "cover",
+        global_branding_rule: str | None = None,
+        slide_instructions: list[str] | None = None,
+        caption: str | None = None,
+    ) -> dict[str, Any]:
+        if not slides:
+            raise ValidationAppError("Please upload at least 1 carousel slide image.")
+        if len(slides) > self.MAX_RECREATE_SLIDES:
+            raise ValidationAppError(
+                f"At most {self.MAX_RECREATE_SLIDES} slides are allowed per Carousel Recreate."
+            )
+
+        # Validate each slide image individually
+        validated_slides: list[tuple[bytes, str]] = []
+        for raw_b, fname in slides:
+            checked = self._validate_reference_items([(raw_b, fname)])
+            if checked:
+                validated_slides.append(checked[0])
+        if not validated_slides:
+            raise ValidationAppError("No valid slide images were uploaded.")
+
+        person_bytes: bytes | None = None
+        if person_image is not None:
+            p_checked = self._validate_reference_items([person_image])
+            if p_checked:
+                person_bytes = self._prepare_reference_for_gemini(p_checked[0][0])
+
+        self.storage.ensure_ready()
+        w, h = self.settings.get_dimensions("carousel")
+        gen_id = generate_prefixed_id("acre")
+        total = len(validated_slides)
+        brand_handle = (self.settings.carousel_brand_handle or "@iotaacademy.in").strip()
+        default_brand_rule = (
+            f"Adapt the creator handle/signature area to display {brand_handle} "
+            f"matching the exact same font style, color, size, and placement."
+        )
+        effective_brand_rule = (global_branding_rule or "").strip() or default_brand_rule
+        per_slide_notes = list(slide_instructions or [])
+
+        # Create generation record & upload original template slides
+        factory = get_session_factory()
+        async with factory() as session:
+            repo = GenerationRepository(session)
+            await repo.create_generation(
+                generation_id=gen_id,
+                original_input=f"Carousel Recreate ({total} slides)",
+                content_type="carousel",
+                image_count=total,
+                trigger_source="autonomous_creator",
+                approval_status="none",
+                ig_caption=(caption or "").strip(),
+            )
+            await repo.save_generation_plans(
+                generation_id=gen_id,
+                content_plan={
+                    "mode": "recreate_carousel",
+                    "global_branding_rule": effective_brand_rule,
+                    "apply_person_to": apply_person_to,
+                    "slide_instructions": per_slide_notes,
+                },
+                design_system={"mode": "recreate_carousel"},
+                visual_plans=[
+                    {"slide_number": i, "purpose": f"Recreated Slide {i}"}
+                    for i in range(1, total + 1)
+                ],
+            )
+            await repo.update_generation_status(
+                gen_id,
+                status="processing",
+                current_stage=f"Recreating {total} slides",
+                progress=10,
+            )
+
+        sem = asyncio.Semaphore(1)
+        pacing_delay_s = 4.0 if (not self.settings.dev_mock_mode and total > 2) else 0.0
+        completed_count = 0
+        failed_slides: list[dict[str, Any]] = []
+        ordered_map: dict[int, str] = {}
+        image_model = self.settings.resolved_learning_story_image_model
+
+        async def _recreate_one(idx: int, raw_slide: bytes, fname: str) -> None:
+            nonlocal completed_count
+            slide_num = idx + 1
+            note = per_slide_notes[idx].strip() if idx < len(per_slide_notes) else ""
+            use_person = person_bytes is not None and (
+                apply_person_to == "all" or (apply_person_to == "cover" and idx == 0)
+            )
+            parts = [effective_brand_rule]
+            if use_person:
+                parts.append(
+                    "Replace the person/character in Reference Image 1 with the exact person/subject from Reference Image 2, preserving their identity, proportions, and matching the slide's lighting seamlessly."
+                )
+            if note:
+                parts.append(f"Additional slide change: {note}")
+            prompt_text = build_exact_recreate_prompt("\n".join(parts))
+
+            async with sem:
+                # Upload original template slide & persist DB reference BEFORE calling Gemini
+                # so even failed slides can always be retried without re-uploading.
+                ref_uri = await self.storage.upload_reference_bytes(gen_id, slide_num, raw_slide)
+                async with factory() as session:
+                    repo = GenerationRepository(session)
+                    await repo.add_reference_record(
+                        reference_id=generate_prefixed_id("ref"),
+                        generation_id=gen_id,
+                        filename=fname,
+                        file_path=ref_uri,
+                        role="template",
+                        description=f"[scope=slide_{slide_num}]\nRecreate source slide {slide_num}.",
+                        preservation_instructions=f"[scope=slide_{slide_num}]\n{effective_brand_rule}",
+                    )
+                try:
+                    if self.settings.dev_mock_mode:
+                        final_bytes = self._mock_png_bytes(w, h, f"Recreated Slide {slide_num}")
+                    else:
+                        prepared_slide = self._prepare_reference_for_gemini(raw_slide)
+                        ref_list = [prepared_slide]
+                        ref_labels = [
+                            f"REFERENCE IMAGE 1 [TEMPLATE SLIDE {slide_num} OF {total}]: Recreate this exact layout, typography style, colors, spacing, and visual craft on a clean canvas (no screenshot pagination dots or swipe arrows)."
+                        ]
+                        if use_person and person_bytes is not None:
+                            ref_list.append(person_bytes)
+                            ref_labels.append(
+                                "REFERENCE IMAGE 2 [REPLACEMENT PERSON / SUBJECT]: Place this exact person naturally where the original subject appears, keeping identity consistent."
+                            )
+                        payload = ImageGenerationRequestPayload(
+                            generation_id=gen_id,
+                            slide_number=slide_num,
+                            prompt=prompt_text,
+                            negative_prompt=_NEGATIVE_IMAGE_PROMPT,
+                            aspect_ratio="4:5",
+                            target_width=w,
+                            target_height=h,
+                            reference_images_bytes=ref_list,
+                            reference_labels=ref_labels,
+                        )
+                        generated_raw = await self._call_image_gen_with_rate_limit_guard(
+                            payload, model_id=image_model
+                        )
+                        final_bytes = self._finalize_dimensions(
+                            generated_raw, slide_number=slide_num, width=w, height=h
+                        )
+
+                    out_url = await self.storage.upload_slide_bytes(gen_id, slide_num, final_bytes)
+                    ordered_map[slide_num] = out_url
+                    completed_count += 1
+                    async with factory() as session:
+                        repo = GenerationRepository(session)
+                        await repo.update_slide_image(
+                            gen_id,
+                            slide_num,
+                            status="completed",
+                            prompt=prompt_text,
+                            final_image_path=out_url,
+                            qc_result={"passed": True, "qc_status": "passed", "issues": []},
+                            clear_error=True,
+                        )
+                        pct = 10 + int((completed_count / total) * 85)
+                        await repo.update_generation_status(
+                            gen_id,
+                            status="processing",
+                            current_stage=f"Recreated slide {completed_count}/{total}",
+                            progress=min(95, pct),
+                        )
+                except Exception as exc:
+                    err_msg = exc.user_message if isinstance(exc, AppError) else str(exc)
+                    failed_slides.append({"slide_number": slide_num, "error": err_msg})
+                    logger.warning(
+                        "Recreate slide %d/%d failed for %s: %s",
+                        slide_num,
+                        total,
+                        gen_id,
+                        err_msg,
+                    )
+                    async with factory() as session:
+                        repo = GenerationRepository(session)
+                        await repo.update_slide_image(
+                            gen_id,
+                            slide_num,
+                            status="failed",
+                            prompt=prompt_text,
+                            error=err_msg,
+                        )
+                finally:
+                    if pacing_delay_s > 0 and idx < total - 1:
+                        await asyncio.sleep(pacing_delay_s)
+
+        try:
+            for i, (b, n) in enumerate(validated_slides):
+                await _recreate_one(i, b, n)
+        finally:
+            log_generation_cost_total(gen_id)
+
+        ordered_urls = [ordered_map[k] for k in sorted(ordered_map)]
+        async with factory() as session:
+            repo = GenerationRepository(session)
+            if not failed_slides:
+                await repo.update_generation_status(
+                    gen_id,
+                    status="completed",
+                    current_stage="Completed",
+                    progress=100,
+                    error=None,
+                )
+                await repo.update_generation_automation(
+                    gen_id, approval_status="pending_review"
+                )
+            else:
+                failed_nums = ", ".join(str(x["slide_number"]) for x in failed_slides)
+                await repo.update_generation_status(
+                    gen_id,
+                    status="failed",
+                    current_stage=f"Partial: {completed_count}/{total} recreated",
+                    progress=int((completed_count / total) * 100),
+                    error=f"Slides failed ({failed_nums}); completed slides are saved and can be retried.",
+                )
+        return {
+            "generation_id": gen_id,
+            "rendered_count": len(ordered_urls),
+            "failed_count": len(failed_slides),
+            "failed_slides": failed_slides,
+            "image_uris": ordered_urls,
+        }
+
+    # ------------------------------------------------------------------
+    # Retry Missing / Failed Slides (Recreate Carousel)
+    # ------------------------------------------------------------------
+
+    async def retry_missing_recreate_slides(
+        self,
+        generation_id: str,
+        *,
+        slide_numbers: list[int] | None = None,
+    ) -> dict[str, Any]:
+        """Generate ONLY pending/failed slides of an existing recreate_carousel using saved Cloudinary refs."""
+        import re
+        import httpx
+        from app.database.models import ReferenceRecord
+
+        self.storage.ensure_ready()
+        w, h = self.settings.get_dimensions("carousel")
+        image_model = self.settings.resolved_learning_story_image_model
+        factory = get_session_factory()
+
+        async with factory() as session:
+            gen_row = (
+                await session.execute(
+                    select(GenerationRecord).where(
+                        GenerationRecord.id == generation_id
+                    )
+                )
+            ).scalar_one_or_none()
+            if gen_row is None:
+                raise ValidationAppError(f"Generation '{generation_id}' not found.")
+            img_rows = (
+                await session.execute(
+                    select(GenerationImageRecord)
+                    .where(GenerationImageRecord.generation_id == generation_id)
+                    .order_by(GenerationImageRecord.slide_number)
+                )
+            ).scalars().all()
+            ref_rows = (
+                await session.execute(
+                    select(ReferenceRecord).where(
+                        ReferenceRecord.generation_id == generation_id
+                    )
+                )
+            ).scalars().all()
+
+        raw_plans: dict[str, Any] = {}
+        if gen_row.plans_json:
+            try:
+                loaded = json.loads(gen_row.plans_json)
+                if isinstance(loaded, dict):
+                    raw_plans = loaded
+            except Exception:
+                raw_plans = {}
+        plan = raw_plans.get("content_plan") if isinstance(raw_plans.get("content_plan"), dict) else raw_plans
+        total = max(len(img_rows), int(gen_row.image_count or 0))
+        brand_handle = (self.settings.carousel_brand_handle or "@iotaacademy.in").strip()
+        effective_brand_rule = (
+            (plan.get("global_branding_rule") or "").strip()
+            or (
+                f"Adapt the creator handle/signature area to display {brand_handle} "
+                f"matching the exact same font style, color, size, and placement."
+            )
+        )
+        per_slide_notes = list(plan.get("slide_instructions") or [])
+
+        # Map slide_number -> saved reference URL from DB
+        ref_url_by_slide: dict[int, str] = {}
+        for r in ref_rows:
+            m = re.search(r"scope=slide_(\d+)", r.description or "")
+            if m and r.file_path:
+                ref_url_by_slide[int(m.group(1))] = r.file_path
+
+        # Derive Cloudinary folder prefix from any existing reference URL if DB row missing
+        cloud_prefix = ""
+        sample_url = next(iter(ref_url_by_slide.values()), "")
+        if sample_url and "/references/reference_" in sample_url:
+            cloud_prefix = sample_url.split("/references/reference_")[0] + "/references"
+
+        target_slides = [
+            row.slide_number
+            for row in img_rows
+            if (slide_numbers and row.slide_number in slide_numbers)
+            or (not slide_numbers and row.status != "completed")
+        ]
+        if not target_slides:
+            return {
+                "generation_id": generation_id,
+                "retried_count": 0,
+                "succeeded": [],
+                "failed": [],
+                "message": "No missing or failed slides to retry.",
+            }
+
+        succeeded: list[int] = []
+        failed: list[dict[str, Any]] = []
+        pacing_delay_s = 4.0 if (not self.settings.dev_mock_mode and len(target_slides) > 1) else 0.0
+
+        async def _download_ref_bytes(slide_num: int) -> tuple[bytes, str]:
+            candidates: list[str] = []
+            if slide_num in ref_url_by_slide:
+                candidates.append(ref_url_by_slide[slide_num])
+            elif cloud_prefix:
+                # Strip version segment (/v12345/) so Cloudinary serves latest asset reliably
+                unversioned = re.sub(r"/v\d+/", "/", cloud_prefix)
+                for ext in ("png", "jpg", "jpeg", "webp"):
+                    candidates.append(f"{unversioned}/reference_{slide_num:02d}.{ext}")
+            async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+                for url in candidates:
+                    try:
+                        resp = await client.get(url)
+                        if resp.status_code == 200 and resp.content:
+                            return resp.content, url
+                    except Exception:
+                        continue
+            raise ValidationAppError(
+                f"Reference image for slide {slide_num} was not found in storage."
+            )
+
+        try:
+            for idx, slide_num in enumerate(target_slides):
+                note = (
+                    per_slide_notes[slide_num - 1].strip()
+                    if (slide_num - 1) < len(per_slide_notes)
+                    else ""
+                )
+                parts = [effective_brand_rule]
+                if note:
+                    parts.append(f"Additional slide change: {note}")
+                prompt_text = build_exact_recreate_prompt("\n".join(parts))
+
+                try:
+                    raw_slide, ref_url = await _download_ref_bytes(slide_num)
+                    if slide_num not in ref_url_by_slide:
+                        async with factory() as session:
+                            await GenerationRepository(session).add_reference_record(
+                                reference_id=generate_prefixed_id("ref"),
+                                generation_id=generation_id,
+                                filename=f"reference_{slide_num:02d}.png",
+                                file_path=ref_url,
+                                role="template",
+                                description=f"[scope=slide_{slide_num}]\nRecreate source slide {slide_num}.",
+                                preservation_instructions=f"[scope=slide_{slide_num}]\n{effective_brand_rule}",
+                            )
+
+                    if self.settings.dev_mock_mode:
+                        final_bytes = self._mock_png_bytes(w, h, f"Recreated Slide {slide_num}")
+                    else:
+                        prepared_slide = self._prepare_reference_for_gemini(raw_slide)
+                        payload = ImageGenerationRequestPayload(
+                            generation_id=generation_id,
+                            slide_number=slide_num,
+                            prompt=prompt_text,
+                            negative_prompt=_NEGATIVE_IMAGE_PROMPT,
+                            aspect_ratio="4:5",
+                            target_width=w,
+                            target_height=h,
+                            reference_images_bytes=[prepared_slide],
+                            reference_labels=[
+                                f"REFERENCE IMAGE 1 [TEMPLATE SLIDE {slide_num} OF {total}]: Recreate this exact layout, typography style, colors, spacing, and visual craft on a clean canvas (no screenshot pagination dots or swipe arrows)."
+                            ],
+                        )
+                        generated_raw = await self._call_image_gen_with_rate_limit_guard(
+                            payload, model_id=image_model
+                        )
+                        final_bytes = self._finalize_dimensions(
+                            generated_raw, slide_number=slide_num, width=w, height=h
+                        )
+
+                    out_url = await self.storage.upload_slide_bytes(
+                        generation_id, slide_num, final_bytes
+                    )
+                    async with factory() as session:
+                        await GenerationRepository(session).update_slide_image(
+                            generation_id,
+                            slide_num,
+                            status="completed",
+                            prompt=prompt_text,
+                            final_image_path=out_url,
+                            qc_result={"passed": True, "qc_status": "passed", "issues": []},
+                            clear_error=True,
+                        )
+                    succeeded.append(slide_num)
+                except Exception as exc:
+                    err_msg = exc.user_message if isinstance(exc, AppError) else str(exc)
+                    failed.append({"slide_number": slide_num, "error": err_msg})
+                    async with factory() as session:
+                        await GenerationRepository(session).update_slide_image(
+                            generation_id,
+                            slide_num,
+                            status="failed",
+                            prompt=prompt_text,
+                            error=err_msg,
+                        )
+                finally:
+                    if pacing_delay_s > 0 and idx < len(target_slides) - 1:
+                        await asyncio.sleep(pacing_delay_s)
+        finally:
+            log_generation_cost_total(generation_id)
+
+        # Update parent generation status based on all slides now in DB
+        async with factory() as session:
+            all_rows = (
+                await session.execute(
+                    select(GenerationImageRecord).where(
+                        GenerationImageRecord.generation_id == generation_id
+                    )
+                )
+            ).scalars().all()
+            done_count = sum(1 for r in all_rows if r.status == "completed")
+            repo = GenerationRepository(session)
+            if done_count >= len(all_rows) and len(all_rows) > 0:
+                await repo.update_generation_status(
+                    generation_id,
+                    status="completed",
+                    current_stage="Completed",
+                    progress=100,
+                    error=None,
+                )
+                await repo.update_generation_automation(
+                    generation_id, approval_status="pending_review"
+                )
+            else:
+                missing_nums = ", ".join(
+                    str(r.slide_number)
+                    for r in sorted(all_rows, key=lambda x: x.slide_number)
+                    if r.status != "completed"
+                )
+                await repo.update_generation_status(
+                    generation_id,
+                    status="failed",
+                    current_stage=f"Partial: {done_count}/{len(all_rows)} recreated",
+                    progress=int((done_count / max(1, len(all_rows))) * 100),
+                    error=f"Slides still missing ({missing_nums}).",
+                )
+
+        return {
+            "generation_id": generation_id,
+            "retried_count": len(target_slides),
+            "succeeded": succeeded,
+            "failed": failed,
+        }
+
+    # ------------------------------------------------------------------
+    # Bulk Edit All Slides (Parallel Semaphore=2)
+    # ------------------------------------------------------------------
+
+    async def edit_all_slides(
+        self,
+        generation_id: str,
+        *,
+        instruction: str,
+    ) -> dict[str, Any]:
+        clean_instr = (instruction or "").strip()
+        if not clean_instr:
+            raise ValidationAppError("Please provide an edit instruction for all slides.")
+        factory = get_session_factory()
+        async with factory() as session:
+            rec = await GenerationRepository(session).get_generation(generation_id)
+            if not rec:
+                raise NotFoundAppError(f"Project '{generation_id}' not found.")
+            total = int(rec.image_count or 1)
+
+        sem = asyncio.Semaphore(2)
+
+        async def _edit_one(slide_num: int):
+            async with sem:
+                return await self.edit_or_regenerate_slide(
+                    generation_id, slide_num, instruction=clean_instr
+                )
+
+        results = await asyncio.gather(*[_edit_one(n) for n in range(1, total + 1)])
+        return {
+            "generation_id": generation_id,
+            "updated_count": len(results),
+            "slides": list(results),
+        }
 
     # ------------------------------------------------------------------
     # Direct Same-to-Same Single Image Recreation (Skips Planner LLM)
@@ -1334,7 +1926,10 @@ class StrategistService:
                 )
             blob = json.loads(rec.plans_json)
             content_plan = blob.get("content_plan") or {}
-            is_exact_recreate = content_plan.get("mode") == "exact_recreate"
+            is_exact_recreate = content_plan.get("mode") in (
+                "exact_recreate",
+                "recreate_carousel",
+            )
             plan_raw = content_plan.get("autonomous_plan")
             plan = AutonomousPostPlan.model_validate(plan_raw) if plan_raw else None
             refs = await repo.get_references(generation_id)

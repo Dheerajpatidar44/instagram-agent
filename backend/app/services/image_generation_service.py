@@ -14,6 +14,7 @@ from PIL import Image, ImageDraw
 from app.config import Settings, get_settings
 from app.services.genai_client import create_genai_client
 from app.services.storage_service import StorageService
+from app.utils.cost_logger import log_ai_cost
 from app.utils.errors import (
     AIAPIError,
     ConfigurationAppError,
@@ -117,6 +118,13 @@ class GeminiFlashImageAdapter(BaseImageModelAdapter):
                 model=model_id,
                 contents=contents,
                 config=config,
+            )
+            log_ai_cost(
+                response,
+                model=model_id,
+                call_type="image",
+                generation_id=payload.generation_id,
+                slide_number=payload.slide_number,
             )
 
             return self._extract_image_bytes(response)

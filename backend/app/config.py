@@ -440,6 +440,25 @@ class Settings(BaseSettings):
         return self.resolve_asset_path(self.carousel_right_person_path)
 
 
+    # Log-only AI Cost Calculation Rates (editable via .env)
+    cost_usd_to_inr: float = Field(default=85.0, gt=0, alias="COST_USD_TO_INR")
+    cost_text_input_per_1m_usd: float = Field(
+        default=0.30, ge=0, alias="COST_TEXT_INPUT_PER_1M_USD"
+    )
+    cost_text_output_per_1m_usd: float = Field(
+        default=2.50, ge=0, alias="COST_TEXT_OUTPUT_PER_1M_USD"
+    )
+    cost_image_input_per_1m_usd: float = Field(
+        default=0.30, ge=0, alias="COST_IMAGE_INPUT_PER_1M_USD"
+    )
+    cost_image_output_per_1m_usd: float = Field(
+        default=30.0, ge=0, alias="COST_IMAGE_OUTPUT_PER_1M_USD"
+    )
+    cost_image_fallback_per_image_usd: float = Field(
+        default=0.039, ge=0, alias="COST_IMAGE_FALLBACK_PER_IMAGE_USD"
+    )
+
+
 @lru_cache
 def get_settings() -> Settings:
     """Return cached settings instance."""

@@ -22,6 +22,7 @@ import { AppShell } from "@/components/layout/app-shell";
 import { resolveApiUrl } from "@/lib/api/client";
 import {
   deleteGeneration,
+  editAllCreatorSlides,
   editLearningStory,
   editOrRegenerateSlide,
   getCarouselDraft,
@@ -226,6 +227,26 @@ function ProjectDetailContent() {
       setMessage("Caption rewritten with AI.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "AI caption rewrite failed.");
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleEditAllSlides() {
+    if (!slideInstruction.trim()) {
+      setError("Please write an instruction to apply to all slides.");
+      return;
+    }
+    setBusyAction("edit-all");
+    setError(null);
+    setMessage(null);
+    try {
+      const res = await editAllCreatorSlides(generationId, slideInstruction);
+      setSlideInstruction("");
+      setMessage(`Updated all ${res.updated_count} slides!`);
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Bulk slide edit failed.");
     } finally {
       setBusyAction(null);
     }
@@ -694,6 +715,21 @@ function ProjectDetailContent() {
                       ? "Updating Slide..."
                       : "Apply Changes"}
                   </button>
+                  {generationId.startsWith("acre_") &&
+                    data &&
+                    data.images.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={handleEditAllSlides}
+                        disabled={busyAction !== null || !slideInstruction.trim()}
+                        className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-2.5 text-sm font-semibold text-indigo-700 hover:bg-indigo-100 disabled:opacity-50"
+                      >
+                        <Sparkles className="h-4 w-4" />
+                        {busyAction === "edit-all"
+                          ? "Updating All Slides..."
+                          : `Apply to All ${data.images.length} Slides`}
+                      </button>
+                    )}
                 </form>
               )}
 
