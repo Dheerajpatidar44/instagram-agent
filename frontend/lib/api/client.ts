@@ -43,7 +43,14 @@ export async function apiRequest<T>(
       cache: "no-store",
       signal: controller?.signal ?? fetchOptions.signal,
     });
-  } catch {
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new ApiError(
+        "Request timed out. Please check Library or retry.",
+        408,
+        "timeout"
+      );
+    }
     throw new ApiError(
       "Unable to reach the backend server. Ensure the FastAPI backend is running on port 8000.",
       0,

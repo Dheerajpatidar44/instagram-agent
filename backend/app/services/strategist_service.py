@@ -35,6 +35,7 @@ from app.schemas.strategist import (
     CreativeConceptProposal,
     CreativePostQCResult,
     MultiReferenceImageAnalysis,
+    RecreatedCaptionOutput,
     ReferenceMode,
     ReferenceSlideScope,
     ResolvedReferenceRole,
@@ -1472,8 +1473,25 @@ class StrategistService:
             log_generation_cost_total(gen_id)
 
         ordered_urls = [ordered_map[k] for k in sorted(ordered_map)]
+        final_caption = (caption or "").strip()
+        if not final_caption and validated_slides:
+            try:
+                final_caption = await asyncio.wait_for(
+                    self._generate_recreate_caption_from_bytes(
+                        [b for b, _ in validated_slides]
+                    ),
+                    timeout=25.0,
+                )
+            except Exception as exc:
+                logger.warning("Auto-caption skipped for %s: %s", gen_id, exc)
+                final_caption = ""
+
         async with factory() as session:
             repo = GenerationRepository(session)
+            if final_caption:
+                await repo.update_generation_automation(
+                    gen_id, ig_caption=final_caption
+                )
             if not failed_slides:
                 await repo.update_generation_status(
                     gen_id,
@@ -1500,6 +1518,121 @@ class StrategistService:
             "failed_count": len(failed_slides),
             "failed_slides": failed_slides,
             "image_uris": ordered_urls,
+            "caption": final_caption,
+        }
+
+    # ------------------------------------------------------------------
+    # Auto-Caption Generator from Carousel Slides (Medium-Length, On-Topic)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _sample_slide_indices(total: int, max_samples: int = 5) -> list[int]:
+        if total <= max_samples:
+            return list(range(total))
+        # Always include first (cover) and last slide, plus evenly spaced middle slides
+        step = (total - 1) / float(max_samples - 1)
+        picked = sorted({round(i * step) for i in range(max_samples)})
+        return picked
+
+    async def _generate_recreate_caption_from_bytes(
+        self,
+        slides_bytes: list[bytes],
+    ) -> str:
+        """Generate a medium-length, strictly slide-relevant Instagram caption with 1 cheap vision call."""
+        if not slides_bytes:
+            return ""
+        if self.settings.dev_mock_mode:
+            return (
+                "Save this quick guide for later!\n\n"
+                "Here are the key takeaways covered across these slides — bookmark it and share with a friend who needs it.\n\n"
+                "#iotaacademy #career #learning #students #skills"
+            )
+
+        indices = self._sample_slide_indices(len(slides_bytes), max_samples=5)
+        sampled = [
+            self._prepare_reference_for_gemini(slides_bytes[i], max_edge=1024)
+            for i in indices
+        ]
+        brand_handle = (self.settings.carousel_brand_handle or "@iotaacademy.in").strip()
+        prompt = f"""Write an Instagram caption for {brand_handle} based STRICTLY on the attached carousel slides (total {len(slides_bytes)} slides; showing slides {', '.join(str(i + 1) for i in indices)}).
+
+STRICT RULES:
+- Stay 100% relevant to the EXACT topic shown on these slides. Do NOT invent extra points, unrelated advice, fake numbers, or unnecessary filler.
+- MEDIUM LENGTH ONLY: roughly 50 to 90 words (3 to 5 short, clean lines). Not too short (1 line), not a long essay.
+- Structure:
+  1. Strong, relatable 1-line hook matching the cover slide.
+  2. Short, clear value summary tied directly to the slides.
+  3. One concise CTA (e.g. Save this for later / Share with a friend / Follow {brand_handle}).
+- Keep tone simple, relatable, and natural for college students, freshers, and learners.
+- Put 5 to 7 clean, relevant hashtags in the `hashtags` list (NOT inside `caption`). No spam hashtags."""
+
+        result = await self.gemini.generate_structured(
+            prompt=prompt,
+            response_schema=RecreatedCaptionOutput,
+            model=self.settings.text_model,
+            image_bytes_list=sampled,
+            temperature=0.3,
+            thinking_budget=0,
+        )
+        body = (result.caption or "").strip()
+        tags: list[str] = []
+        for raw_tag in (result.hashtags or [])[:7]:
+            t = str(raw_tag or "").strip().replace(" ", "")
+            if not t:
+                continue
+            if not t.startswith("#"):
+                t = f"#{t}"
+            if t.lower() not in {x.lower() for x in tags}:
+                tags.append(t)
+        if tags:
+            return f"{body}\n\n{' '.join(tags)}".strip()
+        return body
+
+    async def generate_caption_from_existing_slides(
+        self,
+        generation_id: str,
+    ) -> dict[str, Any]:
+        """Generate & save a medium-length, slide-relevant caption for an existing carousel."""
+        import httpx
+
+        factory = get_session_factory()
+        async with factory() as session:
+            img_rows = (
+                await session.execute(
+                    select(GenerationImageRecord)
+                    .where(
+                        GenerationImageRecord.generation_id == generation_id,
+                        GenerationImageRecord.status == "completed",
+                    )
+                    .order_by(GenerationImageRecord.slide_number)
+                )
+            ).scalars().all()
+        if not img_rows:
+            raise ValidationAppError("No completed slides found to generate a caption.")
+
+        indices = self._sample_slide_indices(len(img_rows), max_samples=5)
+        urls = [img_rows[i].final_image_path for i in indices if img_rows[i].final_image_path]
+        if not urls:
+            raise ValidationAppError("Completed slides do not have accessible image URLs.")
+
+        slides_bytes: list[bytes] = []
+        async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+            for url in urls:
+                if url.startswith("http"):
+                    resp = await client.get(url)
+                    if resp.status_code == 200 and resp.content:
+                        slides_bytes.append(resp.content)
+        if not slides_bytes:
+            raise ValidationAppError("Unable to download slide images for caption generation.")
+
+        generated_caption = await self._generate_recreate_caption_from_bytes(slides_bytes)
+        async with factory() as session:
+            await GenerationRepository(session).update_generation_automation(
+                generation_id, ig_caption=generated_caption
+            )
+        return {
+            "generation_id": generation_id,
+            "caption": generated_caption,
         }
 
     # ------------------------------------------------------------------

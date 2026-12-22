@@ -893,6 +893,17 @@ async def retry_missing_creator_slides(
     return await service.retry_missing_recreate_slides(generation_id=generation_id)
 
 
+@router.post("/creator/{generation_id}/caption/generate")
+async def generate_creator_caption_from_slides(
+    generation_id: str,
+) -> dict[str, Any]:
+    """Generate a medium-length, strictly slide-relevant Instagram caption from completed slides."""
+    service = StrategistService(settings=get_settings())
+    return await service.generate_caption_from_existing_slides(
+        generation_id=generation_id
+    )
+
+
 @router.post("/generations/{generation_id}/repurpose")
 async def repurpose_generation(
     generation_id: str,

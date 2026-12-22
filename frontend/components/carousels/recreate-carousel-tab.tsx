@@ -155,13 +155,21 @@ export function RecreateCarouselTab() {
         slide_instructions: slides.map((s) => s.note),
         caption,
       });
-      showToast(`Recreated ${res.rendered_count} slide(s) successfully!`, "success");
+      if (res.failed_count && res.failed_count > 0) {
+        showToast(
+          `Recreated ${res.rendered_count} slide(s). ${res.failed_count} failed and can be retried.`,
+          "info"
+        );
+      } else {
+        showToast(`Recreated ${res.rendered_count} slide(s) successfully!`, "success");
+      }
       router.push(`/projects/${res.generation_id}`);
     } catch (err) {
       showToast(
         err instanceof Error ? err.message : "Carousel recreate failed.",
         "error"
       );
+    } finally {
       setSubmitting(false);
     }
   }
@@ -174,10 +182,10 @@ export function RecreateCarouselTab() {
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-base font-bold text-slate-950">
+            <h2 className="text-lg font-bold text-slate-950">
               Recreate Carousel (1–20 Slides)
             </h2>
-            <p className="text-xs text-slate-600">
+            <p className="mt-0.5 text-sm text-slate-700">
               Drag &amp; drop cards to reorder. Click any image to zoom full screen.
             </p>
           </div>
@@ -194,7 +202,7 @@ export function RecreateCarouselTab() {
               type="button"
               disabled={slides.length >= 20 || submitting}
               onClick={() => slidesInputRef.current?.click()}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-slate-50 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-slate-100 disabled:opacity-50"
             >
               <ImagePlus className="h-4 w-4 text-indigo-600" />
               Add Slides ({slides.length}/20)
@@ -204,19 +212,20 @@ export function RecreateCarouselTab() {
 
         {/* Global Branding Rule */}
         <div>
-          <label className="mb-1 block text-xs font-semibold text-slate-800">
+          <label className="mb-1.5 block text-sm font-semibold text-slate-950">
             Global Branding Rule (Applied to All Slides)
           </label>
           <input
             type="text"
             value={brandRule}
+            disabled={submitting}
             onChange={(e) => setBrandRule(e.target.value)}
-            className="w-full rounded-xl border border-slate-300 px-3.5 py-2 text-xs text-slate-900 outline-none focus:border-indigo-600"
+            className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-medium text-slate-950 outline-none focus:border-indigo-600 focus:ring-2 focus:ring-indigo-600/15 disabled:opacity-60"
           />
         </div>
 
         {/* Optional Person Swap */}
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-300 bg-slate-50/70 p-3.5">
           <div className="flex items-center gap-3">
             <input
               ref={personInputRef}
@@ -231,18 +240,18 @@ export function RecreateCarouselTab() {
                 src={personPreview}
                 alt="Replacement person"
                 onClick={() => setZoomedSlide({ url: personPreview, num: 0 })}
-                className="h-11 w-11 cursor-zoom-in rounded-lg border border-slate-200 object-cover"
+                className="h-11 w-11 cursor-zoom-in rounded-lg border border-slate-300 object-cover"
               />
             ) : (
-              <div className="flex h-11 w-11 items-center justify-center rounded-lg border border-dashed border-slate-300 bg-white text-slate-400">
+              <div className="flex h-11 w-11 items-center justify-center rounded-lg border border-dashed border-slate-400 bg-white text-slate-600">
                 <User className="h-5 w-5" />
               </div>
             )}
             <div>
-              <p className="text-xs font-semibold text-slate-900">
+              <p className="text-sm font-semibold text-slate-950">
                 Optional Person / Mascot Photo
               </p>
-              <p className="text-[11px] text-slate-500">
+              <p className="text-xs text-slate-700">
                 Swap the character on Slide 1 or all slides cleanly.
               </p>
             </div>
@@ -252,27 +261,30 @@ export function RecreateCarouselTab() {
               <>
                 <select
                   value={applyPersonTo}
+                  disabled={submitting}
                   onChange={(e) =>
                     setApplyPersonTo(e.target.value as "cover" | "all" | "none")
                   }
-                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800"
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-950"
                 >
                   <option value="cover">Cover Slide Only</option>
                   <option value="all">All Slides</option>
                 </select>
                 <button
                   type="button"
+                  disabled={submitting}
                   onClick={clearPerson}
-                  className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-500 hover:text-red-600"
+                  className="rounded-lg border border-slate-300 bg-white p-1.5 text-slate-700 hover:text-red-600"
                 >
-                  <X className="h-3.5 w-3.5" />
+                  <X className="h-4 w-4" />
                 </button>
               </>
             )}
             <button
               type="button"
+              disabled={submitting}
               onClick={() => personInputRef.current?.click()}
-              className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100"
+              className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-semibold text-slate-950 hover:bg-slate-100 disabled:opacity-50"
             >
               {personFile ? "Change Person" : "Upload Person"}
             </button>
@@ -383,6 +395,7 @@ export function RecreateCarouselTab() {
                   <input
                     type="text"
                     value={s.note}
+                    disabled={submitting}
                     onChange={(e) =>
                       setSlides((prev) =>
                         prev.map((it) =>
@@ -391,7 +404,7 @@ export function RecreateCarouselTab() {
                       )
                     }
                     placeholder="Edit note (optional)"
-                    className="w-full rounded-md border border-slate-200 bg-white px-2 py-1 text-[10px] text-slate-800 outline-none focus:border-indigo-500"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-950 placeholder:text-slate-500 outline-none focus:border-indigo-600 focus:ring-2 focus:ring-indigo-600/15 disabled:opacity-60"
                   />
                 </div>
               );
@@ -400,28 +413,34 @@ export function RecreateCarouselTab() {
         )}
 
         {/* Optional Caption + Submit */}
-        <div className="flex flex-col gap-3 border-t border-slate-100 pt-4 sm:flex-row sm:items-center">
-          <input
-            type="text"
-            value={caption}
-            onChange={(e) => setCaption(e.target.value)}
-            placeholder="Optional Instagram caption (can also edit later)"
-            className="flex-1 rounded-xl border border-slate-300 px-3.5 py-2.5 text-xs text-slate-900 outline-none focus:border-indigo-600"
-          />
-          <button
-            type="submit"
-            disabled={submitting || slides.length === 0}
-            className="inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-indigo-700 disabled:opacity-60"
-          >
-            {submitting ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : (
-              <Sparkles className="h-4 w-4" />
-            )}
-            {submitting
-              ? `Recreating ${slides.length} Slide(s)...`
-              : `Recreate ${slides.length || ""} Slide Carousel`}
-          </button>
+        <div className="space-y-2 border-t border-slate-200 pt-4">
+          <label className="block text-sm font-semibold text-slate-950">
+            Optional Caption
+          </label>
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+            <input
+              type="text"
+              value={caption}
+              disabled={submitting}
+              onChange={(e) => setCaption(e.target.value)}
+              placeholder="Leave blank to auto-generate medium caption from slides"
+              className="flex-1 rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-medium text-slate-950 placeholder:text-slate-500 outline-none focus:border-indigo-600 focus:ring-2 focus:ring-indigo-600/15 disabled:opacity-60"
+            />
+            <button
+              type="submit"
+              disabled={submitting || slides.length === 0}
+              className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-indigo-600 px-6 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-indigo-700 disabled:cursor-wait disabled:opacity-75"
+            >
+              {submitting ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Sparkles className="h-4 w-4" />
+              )}
+              {submitting
+                ? `Recreating ${slides.length} Slide(s)...`
+                : `Recreate ${slides.length || ""} Slide Carousel`}
+            </button>
+          </div>
         </div>
       </form>
 

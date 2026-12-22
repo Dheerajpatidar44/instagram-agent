@@ -5,6 +5,7 @@ import Link from "next/link";
 import { ArrowRight, FolderKanban, RefreshCw, Trash2 } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
 import { useToast } from "@/components/ui/toast";
+import { swalConfirm } from "@/lib/utils/swal";
 import { resolveApiUrl } from "@/lib/api/client";
 import { deleteGeneration, listGenerations } from "@/lib/api/dashboard";
 import {
@@ -46,7 +47,13 @@ export default function ProjectsPage() {
     e.preventDefault();
     e.stopPropagation();
     if (deletingId) return;
-    if (!confirm(`Delete "${title}" permanently?`)) return;
+    const confirmed = await swalConfirm({
+      title: `Delete "${title}"?`,
+      text: "This project will be permanently deleted.",
+      confirmText: "Yes, Delete",
+      variant: "danger",
+    });
+    if (!confirmed) return;
     setDeletingId(generationId);
     try {
       await deleteGeneration(generationId);

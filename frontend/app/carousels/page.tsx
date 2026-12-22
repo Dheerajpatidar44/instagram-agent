@@ -309,6 +309,7 @@ export default function CarouselsPage() {
         err instanceof Error ? err.message : "Exact recreation failed.",
         "error"
       );
+    } finally {
       setRecreating(false);
     }
   }

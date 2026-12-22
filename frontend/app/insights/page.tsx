@@ -327,9 +327,9 @@ export default function InsightsPage() {
               </div>
               <div>
                 <p className="text-2xl font-bold leading-tight">
-                  {followersCount > 0 ? formatCompact(followersCount) : "—"}
+                  {followersCount > 0 ? followersCount.toLocaleString("en-IN") : "—"}
                 </p>
-                <p className="text-xs font-medium text-indigo-100">Followers</p>
+                <p className="text-xs font-medium text-indigo-100">Total Followers</p>
               </div>
             </div>
 

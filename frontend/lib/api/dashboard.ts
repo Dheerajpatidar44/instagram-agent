@@ -517,10 +517,21 @@ export function recreateCarousel(params: {
   return apiRequest<{
     generation_id: string;
     rendered_count: number;
+    failed_count?: number;
+    caption?: string;
     image_uris: string[];
   }>("/api/dashboard/creator/recreate-carousel", {
     method: "POST",
     body: formData,
+  });
+}
+
+export function generateCreatorCaption(generationId: string) {
+  return apiRequest<{
+    generation_id: string;
+    caption: string;
+  }>(`/api/dashboard/creator/${encodeURIComponent(generationId)}/caption/generate`, {
+    method: "POST",
   });
 }
 
