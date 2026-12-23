@@ -174,11 +174,31 @@ async def get_latest_learning_digest(
     if not rec:
         return {"digest": None}
     topics = json.loads(rec.topics_json or "[]")
+    selected_ranks_set: set[int] = set()
+    if rec.selected_rank:
+        selected_ranks_set.add(int(rec.selected_rank))
+    for t in topics:
+        if t.get("selected"):
+            selected_ranks_set.add(int(t.get("rank", 0)))
+
+    # Also match existing learning_story generations by title so previously created topics stay marked.
+    recent_gens, _ = await repo.list_generations(content_type="story", limit=100, offset=0)
+    learning_inputs = [
+        (g.original_input or "").lower()
+        for g in recent_gens
+        if g.trigger_source == "learning_story"
+    ]
+    for t in topics:
+        title = str(t.get("topic_title") or t.get("title") or "").strip().lower()
+        if title and any(title in inp for inp in learning_inputs):
+            selected_ranks_set.add(int(t.get("rank", 0)))
+
     return {
         "digest": {
             "digest_id": rec.id,
             "digest_date": rec.digest_date,
             "selected_rank": rec.selected_rank,
+            "selected_ranks": sorted(r for r in selected_ranks_set if r > 0),
             "topics": topics,
         }
     }

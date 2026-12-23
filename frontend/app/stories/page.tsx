@@ -250,6 +250,18 @@ function StoriesContent() {
     setError(null);
     try {
       const res = await generateLearningFromDigest(learningDigest.digest_id, rank);
+      setLearningDigest((prev) => {
+        if (!prev) return prev;
+        const existing = new Set(
+          prev.selected_ranks ?? (prev.selected_rank ? [prev.selected_rank] : [])
+        );
+        existing.add(rank);
+        return {
+          ...prev,
+          selected_rank: rank,
+          selected_ranks: Array.from(existing).sort((a, b) => a - b),
+        };
+      });
       const shortTitle = title.length > 36 ? `${title.slice(0, 36)}…` : title;
       addJob(
         res.generation_id,
@@ -643,7 +655,12 @@ function StoriesContent() {
           ) : (
             <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
               {learningDigest.topics.map((topic) => {
-                const isSelected = learningDigest.selected_rank === topic.rank;
+                const selectedRanks =
+                  learningDigest.selected_ranks ??
+                  (learningDigest.selected_rank
+                    ? [learningDigest.selected_rank]
+                    : []);
+                const isSelected = selectedRanks.includes(topic.rank);
                 return (
                 <article
                   key={topic.rank}

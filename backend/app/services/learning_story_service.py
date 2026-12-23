@@ -156,6 +156,10 @@ class LearningStoryService:
                     f"Rank {rank} not found in digest '{digest_id}'.",
                     user_message=f"Option #{rank} was not found in this learning digest.",
                 )
+            for t in raw_topics:
+                if int(t.get("rank", 0)) == int(rank):
+                    t["selected"] = True
+            digest.topics_json = json.dumps(raw_topics, ensure_ascii=False)
             topic = LearningTopicCandidate(**selected_dict)
             await repo.update_learning_digest_telegram_info(
                 digest_id,
