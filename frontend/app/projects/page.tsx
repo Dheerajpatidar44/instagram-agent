@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { ArrowRight, FolderKanban, RefreshCw, Trash2 } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
@@ -33,11 +33,19 @@ function getEffectiveStatus(item: ProjectSummary) {
 }
 
 export default function ProjectsPage() {
+  const PAGE_SIZE = 20;
   const { showToast } = useToast();
   const [filter, setFilter] = useState<"all" | "story" | "carousel">("all");
   const [items, setItems] = useState<ProjectSummary[]>([]);
+  const [total, setTotal] = useState(0);
+  const [offset, setOffset] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [fetching, setFetching] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const cacheRef = useRef<Map<string, { items: ProjectSummary[]; total: number }>>(
+    new Map()
+  );
+  const reqIdRef = useRef(0);
 
   async function handleDelete(
     e: React.MouseEvent,
@@ -57,7 +65,9 @@ export default function ProjectsPage() {
     setDeletingId(generationId);
     try {
       await deleteGeneration(generationId);
+      cacheRef.current.clear();
       setItems((prev) => prev.filter((it) => it.generation_id !== generationId));
+      setTotal((prev) => Math.max(0, prev - 1));
       showToast("Project deleted.", "success");
     } catch (err) {
       showToast(
@@ -69,25 +79,65 @@ export default function ProjectsPage() {
     }
   }
 
-  async function load(type: "all" | "story" | "carousel") {
-    setLoading(true);
+  async function load(
+    type: "all" | "story" | "carousel",
+    pageOffset: number,
+    force = false
+  ) {
+    const cacheKey = `${type}:${pageOffset}`;
+    const cached = !force ? cacheRef.current.get(cacheKey) : undefined;
+    if (cached) {
+      setItems(cached.items);
+      setTotal(cached.total);
+      setLoading(false);
+      setFetching(true);
+    } else if (items.length === 0) {
+      setLoading(true);
+    } else {
+      setFetching(true);
+    }
+
+    const reqId = ++reqIdRef.current;
     try {
-      const data = await listGenerations(type === "all" ? undefined : type);
+      const data = await listGenerations(
+        type === "all" ? undefined : type,
+        PAGE_SIZE,
+        pageOffset
+      );
+      if (reqId !== reqIdRef.current) return;
+      const nextTotal = data.total ?? data.items.length;
+      cacheRef.current.set(cacheKey, { items: data.items, total: nextTotal });
       setItems(data.items);
+      setTotal(nextTotal);
     } catch (err) {
+      if (reqId !== reqIdRef.current) return;
       showToast(
         err instanceof Error ? err.message : "Failed to load library.",
         "error"
       );
     } finally {
-      setLoading(false);
+      if (reqId === reqIdRef.current) {
+        setLoading(false);
+        setFetching(false);
+      }
     }
   }
 
+  function handleFilterChange(next: "all" | "story" | "carousel") {
+    if (next === filter) return;
+    setFilter(next);
+    setOffset(0);
+  }
+
   useEffect(() => {
-    load(filter);
+    void load(filter, offset);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filter]);
+  }, [filter, offset]);
+
+  const currentPage = Math.floor(offset / PAGE_SIZE) + 1;
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const startItem = total === 0 ? 0 : offset + 1;
+  const endItem = Math.min(offset + items.length, total);
 
   return (
     <AppShell
@@ -96,11 +146,11 @@ export default function ProjectsPage() {
       actions={
         <button
           type="button"
-          onClick={() => load(filter)}
-          disabled={loading}
+          onClick={() => load(filter, offset, true)}
+          disabled={loading || fetching}
           className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
         >
-          <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
+          <RefreshCw className={`h-4 w-4 ${loading || fetching ? "animate-spin" : ""}`} />
           Refresh
         </button>
       }
@@ -111,7 +161,7 @@ export default function ProjectsPage() {
             <button
               key={tab}
               type="button"
-              onClick={() => setFilter(tab)}
+              onClick={() => handleFilterChange(tab)}
               className={`rounded-lg px-4 py-1.5 text-sm font-medium transition ${
                 filter === tab
                   ? "bg-indigo-600 text-white shadow-xs"
@@ -155,7 +205,12 @@ export default function ProjectsPage() {
           </p>
         </div>
       ) : (
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
+        <>
+        <div
+          className={`grid grid-cols-2 gap-3 transition-opacity duration-200 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 ${
+            fetching ? "pointer-events-none opacity-60" : "opacity-100"
+          }`}
+        >
           {items.map((item) => {
             const isStory = item.content_type === "story";
             const st = getEffectiveStatus(item);
@@ -245,6 +300,42 @@ export default function ProjectsPage() {
             );
           })}
         </div>
+        {total > PAGE_SIZE && (
+          <div className="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white px-4 py-3">
+            <p className="text-xs font-medium text-slate-600">
+              Showing <span className="font-semibold text-slate-900">{startItem}–{endItem}</span> of{" "}
+              <span className="font-semibold text-slate-900">{total}</span> projects
+            </p>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={offset <= 0 || loading}
+                onClick={() => {
+                  setOffset((prev) => Math.max(0, prev - PAGE_SIZE));
+                  window.scrollTo({ top: 0, behavior: "smooth" });
+                }}
+                className="rounded-xl border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                ← Previous
+              </button>
+              <span className="px-2 text-xs font-semibold text-slate-700">
+                Page {currentPage} of {totalPages}
+              </span>
+              <button
+                type="button"
+                disabled={offset + PAGE_SIZE >= total || loading}
+                onClick={() => {
+                  setOffset((prev) => prev + PAGE_SIZE);
+                  window.scrollTo({ top: 0, behavior: "smooth" });
+                }}
+                className="rounded-xl border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                Next →
+              </button>
+            </div>
+          </div>
+        )}
+        </>
       )}
     </AppShell>
   );

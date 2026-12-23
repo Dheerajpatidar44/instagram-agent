@@ -286,9 +286,18 @@ export function updateInsightDomain(igMediaId: string, domain: string) {
 }
 
 // Library / Generations (reuses existing generation endpoints)
-export function listGenerations(contentType?: "carousel" | "story") {
-  const query = contentType ? `?content_type=${contentType}&limit=60` : "?limit=60";
-  return apiRequest<{ items: ProjectSummary[]; total: number }>(`/api/generations${query}`);
+export function listGenerations(
+  contentType?: "carousel" | "story",
+  limit = 60,
+  offset = 0
+) {
+  const qs = new URLSearchParams();
+  if (contentType) qs.set("content_type", contentType);
+  qs.set("limit", String(limit));
+  qs.set("offset", String(offset));
+  return apiRequest<{ items: ProjectSummary[]; total: number }>(
+    `/api/generations?${qs.toString()}`
+  );
 }
 
 export function getGenerationStatus(generationId: string) {

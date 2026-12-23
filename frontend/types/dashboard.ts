@@ -81,6 +81,7 @@ export interface LearningDigestResponse {
   digest_date: string;
   selected_rank?: number | null;
   selected_ranks?: number[];
+  selected_generation_by_rank?: Record<string, string>;
   topics: LearningTopicCandidate[];
 }
 
@@ -341,6 +342,7 @@ export interface GenerationResults {
   content_type: "carousel" | "story";
   status: string;
   progress: number;
+  image_count?: number;
   images: GeneratedSlide[];
   errors?: string[];
   original_input?: string;

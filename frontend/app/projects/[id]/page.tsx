@@ -381,9 +381,14 @@ function ProjectDetailContent() {
   }
 
   async function handleRetryMissingSlides() {
-    const missing = (data?.images || []).filter(
-      (img) => !img.image_url
+    const completedCount = (data?.images || []).filter(
+      (img) => Boolean(img.image_url)
     ).length;
+    const missing = Math.max(
+      0,
+      (data?.image_count ?? 0) - completedCount,
+      (data?.images || []).filter((img) => !img.image_url).length
+    );
     if (missing === 0) return;
     const confirmed = await swalConfirm({
       title: `Retry ${missing} missing slide(s)?`,
@@ -445,17 +450,18 @@ function ProjectDetailContent() {
     <AppShell
       title="Review Studio"
       subtitle={data?.original_input || generationId}
-      actions={
-        <Link
-          href="/projects"
-          className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
-        >
-          <ArrowLeft className="h-4 w-4" />
-          Library
-        </Link>
-      }
     >
-      {error && !data && (
+      <div className="relative">
+        <div className="mb-4 lg:absolute lg:left-0 lg:top-0 lg:mb-0">
+          <Link
+            href="/projects"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 shadow-2xs transition hover:bg-slate-50"
+          >
+            <ArrowLeft className="h-4 w-4" />
+            Library
+          </Link>
+        </div>
+        {error && !data && (
         <div className="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
           {error}
         </div>
@@ -673,12 +679,14 @@ function ProjectDetailContent() {
               {panelTab === "publish" && (
                 <div className="space-y-4">
                   {(() => {
-                    const missingCount = (data?.images || []).filter(
-                      (img) => !img.image_url
-                    ).length;
                     const completedCount = (data?.images || []).filter(
                       (img) => Boolean(img.image_url)
                     ).length;
+                    const missingCount = Math.max(
+                      0,
+                      (data?.image_count ?? 0) - completedCount,
+                      (data?.images || []).filter((img) => !img.image_url).length
+                    );
                     return (
                       <>
                         {missingCount > 0 && data?.status !== "processing" && (
@@ -1024,6 +1032,7 @@ function ProjectDetailContent() {
           </div>
         </div>
       )}
+      </div>
     </AppShell>
   );
 }

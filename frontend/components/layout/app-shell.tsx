@@ -28,6 +28,10 @@ export function AppShell({ title, subtitle, actions, children }: AppShellProps) 
   const [mobileOpen, setMobileOpen] = useState(false);
 
   useEffect(() => {
+    // Already verified in this SPA session; global 401 interceptor handles expiry.
+    if (initialAuth.verified) {
+      return;
+    }
     let active = true;
     getMe()
       .then((res) => {
@@ -48,7 +52,7 @@ export function AppShell({ title, subtitle, actions, children }: AppShellProps) 
     return () => {
       active = false;
     };
-  }, [pathname, router]);
+  }, [initialAuth.verified, pathname, router]);
 
   async function handleLogout() {
     try {
