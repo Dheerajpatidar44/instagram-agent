@@ -68,7 +68,7 @@ export default function ScheduledPage() {
   return (
     <AppShell
       title="Scheduled Queue"
-      subtitle="Upcoming Instagram Stories queued for auto-publish (IST)"
+      subtitle="Upcoming Instagram Stories, Posts & Carousels queued for auto-publish (IST)"
       actions={
         <button
           type="button"
@@ -107,11 +107,19 @@ export default function ScheduledPage() {
             >
               <div>
                 <div className="mb-3 flex items-center justify-between gap-2">
-                  <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-700">
-                    {item.trigger_source === "learning_story"
-                      ? "Learning Story"
-                      : item.trigger_source === "autonomous_creator"
-                        ? "Carousel / Post"
+                  <span
+                    className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                      item.content_type === "carousel"
+                        ? "bg-violet-50 text-violet-700"
+                        : item.trigger_source === "learning_story"
+                          ? "bg-indigo-50 text-indigo-700"
+                          : "bg-sky-50 text-sky-700"
+                    }`}
+                  >
+                    {item.content_type === "carousel"
+                      ? "Carousel"
+                      : item.trigger_source === "learning_story"
+                        ? "Learning Story"
                         : "News Story"}
                   </span>
                   <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
