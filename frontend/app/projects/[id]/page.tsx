@@ -154,7 +154,7 @@ function ProjectDetailContent() {
         setMessage("Autonomous AI visuals rendered!");
       } else {
         await renderCarouselSlides(generationId);
-        setMessage("All 10 Carousel slides rendered!");
+        swalToast.success("Carousel slides rendered!");
       }
       setIsDraftCarousel(false);
       await load();
@@ -304,12 +304,11 @@ function ProjectDetailContent() {
           : await regenerateLearningStory(generationId);
         setSlideInstruction("");
         if (res.generation_id && res.generation_id !== generationId) {
-          swalToast.success("Learning Story updated!");
+          swalToast.success("Learning Story updated successfully!");
           router.push(`/projects/${res.generation_id}`);
           return;
         }
-        setMessage("Learning Story updated.");
-        swalToast.success("Learning Story updated!");
+        swalToast.success("Learning Story updated successfully!");
         await load();
       } else if (generationId.startsWith("acre_")) {
         const res = await editOrRegenerateSlide(
@@ -318,18 +317,21 @@ function ProjectDetailContent() {
           slideInstruction
         );
         setSlideInstruction("");
+        const itemLabel = isStory
+          ? "Story"
+          : (data?.images?.length ?? 0) === 1
+            ? "Post image"
+            : `Carousel slide ${activeSlide.slide_number}`;
         if (res.qc_status === "needs_review" && res.qc_issues.length > 0) {
-          const msg = `Slide ${activeSlide.slide_number} updated (Needs Review: ${res.qc_issues.join("; ")})`;
-          setMessage(msg);
-          swalToast.info(msg);
+          swalToast.info(
+            `${itemLabel} updated (Needs Review: ${res.qc_issues.join("; ")})`
+          );
         } else if (res.qc_status === "qc_skipped") {
-          const msg = `Slide ${activeSlide.slide_number} updated (Quality check skipped — please review visually).`;
-          setMessage(msg);
-          swalToast.info(msg);
+          swalToast.info(
+            `${itemLabel} updated (Quality check skipped — please review visually).`
+          );
         } else {
-          const msg = `Slide ${activeSlide.slide_number} updated successfully!`;
-          setMessage(msg);
-          swalToast.success(msg);
+          swalToast.success(`${itemLabel} updated successfully!`);
         }
         await load();
       } else {
@@ -338,9 +340,13 @@ function ProjectDetailContent() {
           activeSlide.slide_number,
           slideInstruction
         );
-        const msg = `Updating Slide ${activeSlide.slide_number}...`;
-        setMessage(msg);
-        swalToast.info(msg);
+        const itemLabel = isStory
+          ? "Story"
+          : (data?.images?.length ?? 0) === 1
+            ? "Post image"
+            : `Carousel slide ${activeSlide.slide_number}`;
+        addJob(generationId, `Update ${itemLabel}`, `Updating ${itemLabel}...`);
+        swalToast.info(`${itemLabel} update started in background!`);
         setSlideInstruction("");
         await load();
       }
@@ -375,9 +381,14 @@ function ProjectDetailContent() {
   }
 
   async function handleRetryMissingSlides() {
-    const missing = (data?.images || []).filter(
-      (img) => !img.image_url
+    const completedCount = (data?.images || []).filter(
+      (img) => Boolean(img.image_url)
     ).length;
+    const missing = Math.max(
+      0,
+      (data?.image_count ?? 0) - completedCount,
+      (data?.images || []).filter((img) => !img.image_url).length
+    );
     if (missing === 0) return;
     const confirmed = await swalConfirm({
       title: `Retry ${missing} missing slide(s)?`,
@@ -439,24 +450,20 @@ function ProjectDetailContent() {
     <AppShell
       title="Review Studio"
       subtitle={data?.original_input || generationId}
-      actions={
-        <Link
-          href="/projects"
-          className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
-        >
-          <ArrowLeft className="h-4 w-4" />
-          Library
-        </Link>
-      }
     >
-      {error && (
+      <div className="relative">
+        <div className="mb-4 lg:absolute lg:left-0 lg:top-0 lg:mb-0">
+          <Link
+            href="/projects"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 shadow-2xs transition hover:bg-slate-50"
+          >
+            <ArrowLeft className="h-4 w-4" />
+            Library
+          </Link>
+        </div>
+        {error && !data && (
         <div className="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
           {error}
-        </div>
-      )}
-      {message && (
-        <div className="mb-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700">
-          {message}
         </div>
       )}
 
@@ -638,7 +645,15 @@ function ProjectDetailContent() {
                 [
                   { id: "publish", label: "Publish", icon: Send },
                   { id: "schedule", label: "Schedule", icon: CalendarClock },
-                  { id: "edit", label: "Edit Slide", icon: Pencil },
+                  {
+                    id: "edit",
+                    label: isStory
+                      ? "Edit Story"
+                      : (data?.images?.length ?? 0) === 1
+                        ? "Edit Post"
+                        : "Edit Slide",
+                    icon: Pencil,
+                  },
                   ...(!isStory
                     ? [{ id: "caption" as const, label: "Caption", icon: Sparkles }]
                     : []),
@@ -664,12 +679,14 @@ function ProjectDetailContent() {
               {panelTab === "publish" && (
                 <div className="space-y-4">
                   {(() => {
-                    const missingCount = (data?.images || []).filter(
-                      (img) => !img.image_url
-                    ).length;
                     const completedCount = (data?.images || []).filter(
                       (img) => Boolean(img.image_url)
                     ).length;
+                    const missingCount = Math.max(
+                      0,
+                      (data?.image_count ?? 0) - completedCount,
+                      (data?.images || []).filter((img) => !img.image_url).length
+                    );
                     return (
                       <>
                         {missingCount > 0 && data?.status !== "processing" && (
@@ -808,7 +825,13 @@ function ProjectDetailContent() {
                     className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-indigo-600 disabled:opacity-50"
                   >
                     <CalendarClock className="h-4 w-4" />
-                    {busyAction === "schedule" ? "Scheduling..." : "Schedule Story"}
+                    {busyAction === "schedule"
+                      ? "Scheduling..."
+                      : isStory
+                        ? "Schedule Story"
+                        : (data?.images?.length ?? 0) === 1
+                          ? "Schedule Post"
+                          : "Schedule Carousel"}
                   </button>
                 </form>
               )}
@@ -817,7 +840,11 @@ function ProjectDetailContent() {
                 <form onSubmit={handleRegenerateActiveSlide} className="space-y-4">
                   <div>
                     <h3 className="text-sm font-semibold text-slate-900">
-                      Edit Slide {activeSlide ? activeSlide.slide_number : ""}
+                      {isStory
+                        ? "Edit Story"
+                        : (data?.images?.length ?? 0) === 1
+                          ? "Edit Post"
+                          : `Edit Slide ${activeSlide ? activeSlide.slide_number : ""}`}
                     </h3>
                     <p className="mt-1 text-xs text-slate-500">
                       Describe what to improve in plain English, or leave blank to regenerate a fresh version.
@@ -1005,6 +1032,7 @@ function ProjectDetailContent() {
           </div>
         </div>
       )}
+      </div>
     </AppShell>
   );
 }

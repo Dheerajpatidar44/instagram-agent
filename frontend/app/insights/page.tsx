@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   BarChart3,
   Bookmark,
@@ -73,7 +73,10 @@ export default function InsightsPage() {
   const { showToast } = useToast();
   const [data, setData] = useState<InsightsResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [fetching, setFetching] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const cacheRef = useRef<Map<string, InsightsResponse>>(new Map());
+  const reqIdRef = useRef(0);
 
   // Filters
   const [daysFilter, setDaysFilter] = useState<number>(90);
@@ -91,12 +94,20 @@ export default function InsightsPage() {
   const [trendMode, setTrendMode] = useState<TrendMode>("total");
   const [hoveredTrendIdx, setHoveredTrendIdx] = useState<number | null>(null);
 
-  useEffect(() => {
-    setPostsOffset(0);
-  }, [mediaFormat, sourceOrigin, topicFilter, daysFilter, tableSort]);
-
   const load = useCallback(async () => {
-    setLoading(true);
+    const cacheKey = `${mediaFormat}|${sourceOrigin}|${topicFilter}|${daysFilter}|${tableSort}|${postsOffset}|${trendGranularity}`;
+    const cached = cacheRef.current.get(cacheKey);
+    if (cached) {
+      setData(cached);
+      setLoading(false);
+      setFetching(true);
+    } else if (!data) {
+      setLoading(true);
+    } else {
+      setFetching(true);
+    }
+
+    const reqId = ++reqIdRef.current;
     try {
       const res = await getInsights({
         media_format: mediaFormat,
@@ -108,15 +119,22 @@ export default function InsightsPage() {
         posts_offset: postsOffset,
         trend_granularity: trendGranularity,
       });
+      if (reqId !== reqIdRef.current) return;
+      cacheRef.current.set(cacheKey, res);
       setData(res);
     } catch (err) {
+      if (reqId !== reqIdRef.current) return;
       showToast(
         err instanceof Error ? err.message : "Failed to load insights.",
         "error"
       );
     } finally {
-      setLoading(false);
+      if (reqId === reqIdRef.current) {
+        setLoading(false);
+        setFetching(false);
+      }
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     mediaFormat,
     sourceOrigin,
@@ -253,7 +271,10 @@ export default function InsightsPage() {
       <div className="mb-5 flex flex-wrap items-center gap-2.5 rounded-2xl border border-slate-200 bg-white p-3">
         <select
           value={daysFilter}
-          onChange={(e) => setDaysFilter(Number(e.target.value))}
+          onChange={(e) => {
+            setDaysFilter(Number(e.target.value));
+            setPostsOffset(0);
+          }}
           className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-800 outline-none focus:border-indigo-500"
         >
           <option value={7}>Last 7 Days</option>
@@ -266,7 +287,10 @@ export default function InsightsPage() {
 
         <select
           value={mediaFormat}
-          onChange={(e) => setMediaFormat(e.target.value)}
+          onChange={(e) => {
+            setMediaFormat(e.target.value);
+            setPostsOffset(0);
+          }}
           className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-800 outline-none focus:border-indigo-500"
         >
           <option value="all">All Formats</option>
@@ -277,7 +301,10 @@ export default function InsightsPage() {
 
         <select
           value={sourceOrigin}
-          onChange={(e) => setSourceOrigin(e.target.value)}
+          onChange={(e) => {
+            setSourceOrigin(e.target.value);
+            setPostsOffset(0);
+          }}
           className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-800 outline-none focus:border-indigo-500"
         >
           <option value="all">All (Manual + AI)</option>
@@ -287,7 +314,10 @@ export default function InsightsPage() {
 
         <select
           value={topicFilter}
-          onChange={(e) => setTopicFilter(e.target.value)}
+          onChange={(e) => {
+            setTopicFilter(e.target.value);
+            setPostsOffset(0);
+          }}
           className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-800 outline-none focus:border-indigo-500"
         >
           <option value="all">All Topics</option>
@@ -334,7 +364,11 @@ export default function InsightsPage() {
           </p>
         </div>
       ) : (
-        <div className="space-y-5">
+        <div
+          className={`space-y-5 transition-opacity duration-200 ${
+            fetching ? "pointer-events-none opacity-65" : "opacity-100"
+          }`}
+        >
           {/* 4 Clean KPI Cards */}
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
             <div className="flex items-center gap-3.5 rounded-2xl bg-gradient-to-br from-indigo-600 to-violet-600 p-5 text-white shadow-xs">

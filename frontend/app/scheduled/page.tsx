@@ -42,8 +42,8 @@ export default function ScheduledPage() {
 
   async function handleCancel(generationId: string) {
     const confirmed = await swalConfirm({
-      title: "Cancel scheduled Story?",
-      text: "This Instagram Story will no longer be auto-published.",
+      title: "Cancel scheduled item?",
+      text: "This scheduled Instagram post/story will no longer be auto-published.",
       confirmText: "Yes, Cancel It",
       variant: "danger",
     });
@@ -54,7 +54,7 @@ export default function ScheduledPage() {
       setItems((prev) =>
         prev.filter((item) => item.generation_id !== generationId)
       );
-      showToast("Scheduled Story cancelled.", "success");
+      showToast("Scheduled item cancelled.", "success");
     } catch (err) {
       showToast(
         err instanceof Error ? err.message : "Failed to cancel schedule.",
@@ -68,7 +68,7 @@ export default function ScheduledPage() {
   return (
     <AppShell
       title="Scheduled Queue"
-      subtitle="Upcoming Instagram Stories queued for auto-publish (IST)"
+      subtitle="Upcoming Instagram Stories, Posts & Carousels queued for auto-publish (IST)"
       actions={
         <button
           type="button"
@@ -95,7 +95,7 @@ export default function ScheduledPage() {
           <CalendarClock className="mx-auto mb-2 h-7 w-7 text-slate-400" />
           <p className="text-sm font-medium text-slate-700">Queue is empty</p>
           <p className="mt-1 text-xs text-slate-500">
-            Open any Story in Library or Stories Studio to schedule it.
+            Open any Story, Post, or Carousel in Library to schedule it.
           </p>
         </div>
       ) : (
@@ -107,10 +107,20 @@ export default function ScheduledPage() {
             >
               <div>
                 <div className="mb-3 flex items-center justify-between gap-2">
-                  <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-700">
-                    {item.trigger_source === "learning_story"
-                      ? "Learning Story"
-                      : "News Story"}
+                  <span
+                    className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                      item.content_type === "carousel"
+                        ? "bg-violet-50 text-violet-700"
+                        : item.trigger_source === "learning_story"
+                          ? "bg-indigo-50 text-indigo-700"
+                          : "bg-sky-50 text-sky-700"
+                    }`}
+                  >
+                    {item.content_type === "carousel"
+                      ? "Carousel"
+                      : item.trigger_source === "learning_story"
+                        ? "Learning Story"
+                        : "News Story"}
                   </span>
                   <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
                     Queued

@@ -40,6 +40,9 @@ interface SidebarProps {
   onCloseMobile: () => void;
 }
 
+let cachedHealth: { ok: boolean; telegram: boolean; ts: number } | null = null;
+const HEALTH_CACHE_TTL_MS = 60_000;
+
 export function Sidebar({
   username,
   onLogout,
@@ -50,17 +53,24 @@ export function Sidebar({
   const [health, setHealth] = useState<{
     ok: boolean;
     telegram: boolean;
-  } | null>(null);
+  } | null>(
+    cachedHealth ? { ok: cachedHealth.ok, telegram: cachedHealth.telegram } : null
+  );
 
   useEffect(() => {
+    if (cachedHealth && Date.now() - cachedHealth.ts < HEALTH_CACHE_TTL_MS) {
+      return;
+    }
     let active = true;
     apiRequest<{ status?: string; telegram_configured?: boolean }>("/api/health")
       .then((res) => {
-        if (!active) return;
-        setHealth({
+        const next = {
           ok: res?.status === "ok",
           telegram: Boolean(res?.telegram_configured),
-        });
+        };
+        cachedHealth = { ...next, ts: Date.now() };
+        if (!active) return;
+        setHealth(next);
       })
       .catch(() => {
         if (!active) return;
