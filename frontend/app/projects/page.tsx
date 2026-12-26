@@ -4,6 +4,7 @@ import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { ArrowRight, FolderKanban, RefreshCw, Trash2 } from "lucide-react";
 import { AppShell } from "@/components/layout/app-shell";
+import { useBackgroundJobs } from "@/components/providers/background-jobs-provider";
 import { useToast } from "@/components/ui/toast";
 import { swalConfirm } from "@/lib/utils/swal";
 import { resolveApiUrl } from "@/lib/api/client";
@@ -35,6 +36,7 @@ function getEffectiveStatus(item: ProjectSummary) {
 export default function ProjectsPage() {
   const PAGE_SIZE = 20;
   const { showToast } = useToast();
+  const { dismissJob } = useBackgroundJobs();
   const [filter, setFilter] = useState<"all" | "story" | "carousel">("all");
   const [items, setItems] = useState<ProjectSummary[]>([]);
   const [total, setTotal] = useState(0);
@@ -65,6 +67,7 @@ export default function ProjectsPage() {
     setDeletingId(generationId);
     try {
       await deleteGeneration(generationId);
+      dismissJob(generationId);
       cacheRef.current.clear();
       setItems((prev) => prev.filter((it) => it.generation_id !== generationId));
       setTotal((prev) => Math.max(0, prev - 1));

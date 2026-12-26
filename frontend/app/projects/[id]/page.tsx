@@ -49,7 +49,7 @@ type PanelTab = "edit" | "caption" | "schedule" | "publish";
 function ProjectDetailContent() {
   const params = useParams();
   const router = useRouter();
-  const { addJob } = useBackgroundJobs();
+  const { addJob, dismissJob } = useBackgroundJobs();
   const generationId = String(params?.id || "");
 
   const [data, setData] = useState<GenerationResults | null>(null);
@@ -433,6 +433,7 @@ function ProjectDetailContent() {
     setBusyAction("delete");
     try {
       await deleteGeneration(generationId);
+      dismissJob(generationId);
       swalToast.success("Project deleted.");
       router.replace("/projects");
     } catch (err) {
