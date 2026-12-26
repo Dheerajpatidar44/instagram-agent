@@ -2,9 +2,10 @@
 
 import React, { Suspense, useEffect, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Eye, EyeOff, LogIn } from "lucide-react";
+import { AlertCircle, Eye, EyeOff, Loader2, LogIn } from "lucide-react";
 import { getMe, login } from "@/lib/api/auth";
 import { ApiError } from "@/lib/api/client";
+import { swalToast } from "@/lib/utils/swal";
 
 function getSafeNextPath(raw: string | null): string {
   if (!raw) return "/";
@@ -22,6 +23,10 @@ function LoginForm() {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
+  const [fieldErrors, setFieldErrors] = useState<{
+    username?: string;
+    password?: string;
+  }>({});
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -35,23 +40,50 @@ function LoginForm() {
       });
   }, [router, safeNext]);
 
+  function validate(): boolean {
+    const nextErrors: { username?: string; password?: string } = {};
+    if (!username.trim()) {
+      nextErrors.username = "Username is required.";
+    } else if (username.trim().length < 3) {
+      nextErrors.username = "Username must be at least 3 characters.";
+    }
+    if (!password) {
+      nextErrors.password = "Password is required.";
+    } else if (password.length < 4) {
+      nextErrors.password = "Password must be at least 4 characters.";
+    }
+    setFieldErrors(nextErrors);
+    return Object.keys(nextErrors).length === 0;
+  }
+
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
-    if (!username.trim() || !password) {
-      setError("Please enter both username and password.");
+    if (!validate()) {
       return;
     }
     setLoading(true);
     try {
       await login(username.trim(), password);
+      void swalToast.success("Welcome back! Signed in successfully.");
       router.replace(safeNext);
     } catch (err) {
+      let message = "Login failed. Please try again.";
       if (err instanceof ApiError) {
-        setError(err.message);
-      } else {
-        setError("Login failed. Please try again.");
+        if (err.status === 401) {
+          message = "Invalid username or password. Please try again.";
+        } else if (err.status === 429) {
+          message = err.message || "Too many failed attempts. Please wait a few minutes.";
+        } else if (err.status === 503) {
+          message = "Admin credentials are not configured on the server.";
+        } else if (err.status === 0) {
+          message = "Unable to reach the server. Please check your connection.";
+        } else {
+          message = err.message;
+        }
       }
+      setError(message);
+      void swalToast.error(message);
     } finally {
       setLoading(false);
     }
@@ -75,7 +107,7 @@ function LoginForm() {
           </p>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-4">
+        <form onSubmit={handleSubmit} noValidate className="space-y-4">
           <div>
             <label
               htmlFor="username"
@@ -87,11 +119,28 @@ function LoginForm() {
               id="username"
               type="text"
               autoComplete="username"
+              disabled={loading}
               value={username}
-              onChange={(e) => setUsername(e.target.value)}
+              onChange={(e) => {
+                setUsername(e.target.value);
+                if (fieldErrors.username) {
+                  setFieldErrors((prev) => ({ ...prev, username: undefined }));
+                }
+                if (error) setError(null);
+              }}
               placeholder="Enter username"
-              className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 outline-none transition focus:border-slate-900 focus:ring-2 focus:ring-slate-900/10"
+              className={`w-full rounded-lg border bg-white px-3.5 py-2 text-sm text-slate-900 outline-none transition disabled:cursor-not-allowed disabled:opacity-60 ${
+                fieldErrors.username
+                  ? "border-red-400 focus:border-red-500 focus:ring-2 focus:ring-red-500/15"
+                  : "border-slate-300 focus:border-slate-900 focus:ring-2 focus:ring-slate-900/10"
+              }`}
             />
+            {fieldErrors.username && (
+              <p className="mt-1 flex items-center gap-1 text-xs font-medium text-red-600">
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                {fieldErrors.username}
+              </p>
+            )}
           </div>
 
           <div>
@@ -106,16 +155,28 @@ function LoginForm() {
                 id="password"
                 type={showPassword ? "text" : "password"}
                 autoComplete="current-password"
+                disabled={loading}
                 value={password}
-                onChange={(e) => setPassword(e.target.value)}
+                onChange={(e) => {
+                  setPassword(e.target.value);
+                  if (fieldErrors.password) {
+                    setFieldErrors((prev) => ({ ...prev, password: undefined }));
+                  }
+                  if (error) setError(null);
+                }}
                 placeholder="Enter password"
-                className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 pr-10 text-sm text-slate-900 outline-none transition focus:border-slate-900 focus:ring-2 focus:ring-slate-900/10"
+                className={`w-full rounded-lg border bg-white px-3.5 py-2 pr-10 text-sm text-slate-900 outline-none transition disabled:cursor-not-allowed disabled:opacity-60 ${
+                  fieldErrors.password
+                    ? "border-red-400 focus:border-red-500 focus:ring-2 focus:ring-red-500/15"
+                    : "border-slate-300 focus:border-slate-900 focus:ring-2 focus:ring-slate-900/10"
+                }`}
               />
               <button
                 type="button"
+                disabled={loading}
                 onClick={() => setShowPassword((prev) => !prev)}
                 aria-label={showPassword ? "Hide password" : "Show password"}
-                className="absolute inset-y-0 right-0 flex items-center px-3 text-slate-400 hover:text-slate-600"
+                className="absolute inset-y-0 right-0 flex items-center px-3 text-slate-400 hover:text-slate-600 disabled:opacity-50"
               >
                 {showPassword ? (
                   <EyeOff className="h-4 w-4" />
@@ -124,20 +185,34 @@ function LoginForm() {
                 )}
               </button>
             </div>
+            {fieldErrors.password && (
+              <p className="mt-1 flex items-center gap-1 text-xs font-medium text-red-600">
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                {fieldErrors.password}
+              </p>
+            )}
           </div>
 
           {error && (
-            <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700">
-              {error}
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-xs font-medium text-red-700"
+            >
+              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>{error}</span>
             </div>
           )}
 
           <button
             type="submit"
             disabled={loading}
-            className="flex w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
+            className="flex w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-70"
           >
-            <LogIn className="h-4 w-4" />
+            {loading ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <LogIn className="h-4 w-4" />
+            )}
             {loading ? "Signing in..." : "Login"}
           </button>
         </form>

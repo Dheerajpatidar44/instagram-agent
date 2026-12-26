@@ -8,6 +8,7 @@ import React, {
   useRef,
   useState,
 } from "react";
+import { ApiError } from "@/lib/api/client";
 import { getGenerationStatus } from "@/lib/api/dashboard";
 import { swalToast } from "@/lib/utils/swal";
 
@@ -155,8 +156,12 @@ export function BackgroundJobsProvider({
               );
             }
           }
-        } catch {
-          // Silently retry next tick (e.g., transient network hiccup or 404 on deleted job)
+        } catch (err) {
+          // If the project was deleted (404), auto-remove it from the Floating Jobs Dock
+          if (err instanceof ApiError && err.status === 404) {
+            notifiedRef.current.add(id);
+            setJobs((prev) => prev.filter((j) => j.id !== id));
+          }
         }
       }
     };

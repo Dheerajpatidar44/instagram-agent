@@ -26,6 +26,19 @@ function fmtStartIst(iso: string | null | undefined) {
   }
 }
 
+function freqValue(impressions: number, reach: number, rawFreq?: number): number | null {
+  if (rawFreq && rawFreq > 0) return rawFreq;
+  if (reach > 0 && impressions > 0) return impressions / reach;
+  return null;
+}
+
+function freqColorClass(freq: number | null): string {
+  if (freq === null) return "text-slate-400";
+  if (freq >= 3) return "text-red-600 font-semibold";
+  if (freq >= 2) return "text-amber-600 font-semibold";
+  return "text-slate-700";
+}
+
 export function ActiveCampaignsTable({
   campaigns,
   activeAds,
@@ -72,6 +85,7 @@ export function ActiveCampaignsTable({
               <th className="px-4 py-3">Spend</th>
               <th className="px-4 py-3">Impressions</th>
               <th className="px-4 py-3">Reach</th>
+              <th className="px-4 py-3">Freq</th>
               <th className="px-4 py-3">CTR</th>
               <th className="px-4 py-3">CPL</th>
               <th className="px-4 py-3">CPR</th>
@@ -81,13 +95,13 @@ export function ActiveCampaignsTable({
           <tbody className="divide-y divide-slate-100">
             {loading ? (
               <tr>
-                <td colSpan={10} className="px-5 py-10 text-center text-slate-500">
+                <td colSpan={11} className="px-5 py-10 text-center text-slate-500">
                   Loading active campaigns...
                 </td>
               </tr>
             ) : campaigns.length === 0 ? (
               <tr>
-                <td colSpan={10} className="px-5 py-12 text-center text-slate-500">
+                <td colSpan={11} className="px-5 py-12 text-center text-slate-500">
                   <Megaphone className="mx-auto mb-2 h-6 w-6 text-slate-300" />
                   No active campaigns running right now.
                 </td>
@@ -135,6 +149,16 @@ export function ActiveCampaignsTable({
                       <td className="px-4 py-3 text-slate-700">
                         {c.reach.toLocaleString("en-IN")}
                       </td>
+                      <td
+                        className={`whitespace-nowrap px-4 py-3 ${freqColorClass(
+                          freqValue(c.impressions, c.reach, c.frequency)
+                        )}`}
+                      >
+                        {(() => {
+                          const f = freqValue(c.impressions, c.reach, c.frequency);
+                          return f !== null ? f.toFixed(2) : "—";
+                        })()}
+                      </td>
                       <td className="px-4 py-3 text-slate-700">{c.ctr}%</td>
                       <td className="whitespace-nowrap px-4 py-3 font-medium text-slate-900">
                         {fmtMoney(c.cpl, currency)}
@@ -167,7 +191,7 @@ export function ActiveCampaignsTable({
                     </tr>
                     {isOpen && (
                       <tr className="bg-slate-50/60">
-                        <td colSpan={10} className="px-6 py-3">
+                        <td colSpan={11} className="px-6 py-3">
                           {childAds.length === 0 ? (
                             <p className="text-xs text-slate-500">
                               No ads inside this campaign.
@@ -264,6 +288,19 @@ export function ActiveCampaignsTable({
                                         </span>
                                       </>
                                     )}
+                                    <span>
+                                      Freq:{" "}
+                                      <strong
+                                        className={freqColorClass(
+                                          freqValue(ad.impressions, ad.reach)
+                                        )}
+                                      >
+                                        {(() => {
+                                          const f = freqValue(ad.impressions, ad.reach);
+                                          return f !== null ? f.toFixed(2) : "—";
+                                        })()}
+                                      </strong>
+                                    </span>
                                   </div>
                                 </div>
                                 );

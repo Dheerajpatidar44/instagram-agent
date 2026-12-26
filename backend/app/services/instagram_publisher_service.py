@@ -256,6 +256,29 @@ class InstagramPublisherService:
             )
             return container_id, str(published["id"])
 
+        # Single Feed Image publishing (1 image post — Meta forbids 1-item CAROUSEL)
+        if len(jpeg_urls) == 1:
+            single_data: dict[str, Any] = {
+                "image_url": jpeg_urls[0],
+                "access_token": access_token,
+            }
+            if caption.strip():
+                single_data["caption"] = caption.strip()[:2200]
+            container = await self._post_form(
+                client,
+                f"{target_user_id}/media",
+                single_data,
+            )
+            container_id = str(container["id"])
+            logger.debug("Created IG single image post container: %s", container_id)
+            await self._wait_for_container_ready(client, container_id, access_token)
+            published = await self._post_form(
+                client,
+                f"{target_user_id}/media_publish",
+                {"creation_id": container_id, "access_token": access_token},
+            )
+            return container_id, str(published["id"])
+
         # Carousel publishing: child containers -> parent CAROUSEL -> media_publish
         child_ids: list[str] = []
         for idx, url in enumerate(jpeg_urls, start=1):
@@ -317,9 +340,9 @@ class InstagramPublisherService:
             ]
             if not completed_slides:
                 raise ValidationAppError("No completed images found to publish.")
-            if record.content_type == "carousel" and not (2 <= len(completed_slides) <= 10):
+            if record.content_type == "carousel" and not (1 <= len(completed_slides) <= 10):
                 raise ValidationAppError(
-                    f"Instagram Carousels require between 2 and 10 completed slides (found {len(completed_slides)})."
+                    f"Instagram feed posts & carousels require between 1 and 10 completed images (found {len(completed_slides)})."
                 )
 
             is_mock_publish = (

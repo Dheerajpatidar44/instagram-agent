@@ -60,14 +60,32 @@ from app.utils.file_utils import generate_prefixed_id
 from app.utils.logging import get_logger
 
 logger = get_logger(__name__)
-_BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
+_BACKGROUND_TASKS: dict[str, asyncio.Task[Any]] = {}
 
 
-def _track_background_task(coro: Any) -> asyncio.Task[Any]:
+def _track_background_task(generation_id: str, coro: Any) -> asyncio.Task[Any]:
+    existing = _BACKGROUND_TASKS.pop(generation_id, None)
+    if existing and not existing.done():
+        existing.cancel()
     task = asyncio.create_task(coro)
-    _BACKGROUND_TASKS.add(task)
-    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    _BACKGROUND_TASKS[generation_id] = task
+
+    def _cleanup(_t: asyncio.Task[Any]) -> None:
+        if _BACKGROUND_TASKS.get(generation_id) is _t:
+            _BACKGROUND_TASKS.pop(generation_id, None)
+
+    task.add_done_callback(_cleanup)
     return task
+
+
+def cancel_background_task(generation_id: str) -> bool:
+    """Cancel an in-flight background recreate/retry task if running."""
+    task = _BACKGROUND_TASKS.pop(generation_id, None)
+    if task and not task.done():
+        task.cancel()
+        logger.info("Cancelled background task for %s (project deleted).", generation_id)
+        return True
+    return False
 
 _NEGATIVE_IMAGE_PROMPT = (
     "blurry text, misspelled words, garbled letters, watermarks, fake logos, "
@@ -1368,6 +1386,9 @@ class StrategistService:
                     caption=caption,
                     precreated_generation_id=gen_id,
                 )
+            except asyncio.CancelledError:
+                logger.info("Background recreate cancelled for %s.", gen_id)
+                raise
             except Exception as exc:
                 logger.exception("Background recreate failed for %s: %s", gen_id, exc)
                 async with factory() as session:
@@ -1378,7 +1399,7 @@ class StrategistService:
                         error=str(exc),
                     )
 
-        _track_background_task(_runner())
+        _track_background_task(gen_id, _runner())
         return {
             "generation_id": gen_id,
             "total_slides": total,
@@ -1419,6 +1440,9 @@ class StrategistService:
         async def _runner() -> None:
             try:
                 await self.retry_missing_recreate_slides(generation_id)
+            except asyncio.CancelledError:
+                logger.info("Background retry-missing cancelled for %s.", generation_id)
+                raise
             except Exception as exc:
                 logger.exception("Background retry-missing failed for %s: %s", generation_id, exc)
                 async with factory() as session:
@@ -1429,7 +1453,7 @@ class StrategistService:
                         error=str(exc),
                     )
 
-        _track_background_task(_runner())
+        _track_background_task(generation_id, _runner())
         return {
             "generation_id": generation_id,
             "missing_count": missing_count,
@@ -1526,6 +1550,20 @@ class StrategistService:
         async def _recreate_one(idx: int, raw_slide: bytes, fname: str) -> None:
             nonlocal completed_count
             slide_num = idx + 1
+            # Stop immediately if the project was deleted while queued/running
+            async with factory() as session:
+                exists = (
+                    await session.execute(
+                        select(GenerationRecord.id).where(GenerationRecord.id == gen_id)
+                    )
+                ).scalar_one_or_none()
+            if not exists:
+                logger.info(
+                    "Stopping recreate for %s at slide %d — project was deleted.",
+                    gen_id,
+                    slide_num,
+                )
+                raise asyncio.CancelledError()
             note = per_slide_notes[idx].strip() if idx < len(per_slide_notes) else ""
             use_person = person_bytes is not None and (
                 apply_person_to == "all" or (apply_person_to == "cover" and idx == 0)

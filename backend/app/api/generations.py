@@ -118,5 +118,8 @@ async def delete_generation(
     generation_id: str,
     session: AsyncSession = Depends(get_db_session),
 ) -> DeleteGenerationResponse:
+    from app.services.strategist_service import cancel_background_task
+
+    cancel_background_task(generation_id)
     service = GenerationService(session)
     return await service.delete_project(generation_id)
