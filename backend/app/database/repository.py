@@ -2154,3 +2154,53 @@ class GenerationRepository:
             return int(latest.followers_count - candidates[0].followers_count)
 
         return {"delta_7d": _delta_for_days(7), "delta_30d": _delta_for_days(30)}
+
+    # ------------------------------------------------------------------
+    # Event-Driven Worker Next-Due Queries (Indexed MIN() for smart sleep)
+    # ------------------------------------------------------------------
+
+    async def get_next_due_comment_dm_at(self) -> datetime | None:
+        """Return earliest due/retry timestamp for queued Comment-to-DM deliveries."""
+        # If any queued row has no retry delay (next_retry_at IS NULL), it is due immediately.
+        immediate_stmt = (
+            select(CommentDmDeliveryRecord.id)
+            .where(
+                and_(
+                    CommentDmDeliveryRecord.status == "queued",
+                    CommentDmDeliveryRecord.next_retry_at.is_(None),
+                )
+            )
+            .limit(1)
+        )
+        if (await self.session.execute(immediate_stmt)).scalar_one_or_none() is not None:
+            return datetime.now(timezone.utc)
+
+        retry_stmt = select(func.min(CommentDmDeliveryRecord.next_retry_at)).where(
+            and_(
+                CommentDmDeliveryRecord.status.in_(["queued", "retry"]),
+                CommentDmDeliveryRecord.next_retry_at.is_not(None),
+            )
+        )
+        return (await self.session.execute(retry_stmt)).scalar_one_or_none()
+
+    async def get_next_due_dm_reminder_at(self) -> datetime | None:
+        """Return earliest scheduled reminder timestamp (excluding sent/cancelled/skipped)."""
+        stmt = select(func.min(AutoDmUserStateRecord.reminder_scheduled_at)).where(
+            and_(
+                AutoDmUserStateRecord.reminder_status == "scheduled",
+                AutoDmUserStateRecord.reminder_scheduled_at.is_not(None),
+            )
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
+    async def get_next_scheduled_publish_at(self) -> datetime | None:
+        """Return earliest upcoming scheduled Instagram publish timestamp."""
+        stmt = select(func.min(GenerationRecord.scheduled_publish_at)).where(
+            and_(
+                GenerationRecord.scheduled_publish_at.is_not(None),
+                GenerationRecord.ig_publish_status.notin_(
+                    ["published", "failed", "publishing", "cancelled"]
+                ),
+            )
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
