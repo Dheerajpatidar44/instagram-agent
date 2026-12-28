@@ -89,12 +89,13 @@ def get_engine() -> AsyncEngine:
             connect_args=connect_args,
         )
         schema_name = (os.getenv("DB_SCHEMA") or "public").strip()
+        if schema_name and schema_name.lower() != "public":
 
-        @event.listens_for(_engine.sync_engine, "checkout")
-        def _set_schema(dbapi_connection, _record, _proxy) -> None:
-            cursor = dbapi_connection.cursor()
-            cursor.execute(f"SET search_path TO {schema_name}")
-            cursor.close()
+            @event.listens_for(_engine.sync_engine, "checkout")
+            def _set_schema(dbapi_connection, _record, _proxy) -> None:
+                cursor = dbapi_connection.cursor()
+                cursor.execute(f"SET search_path TO {schema_name}")
+                cursor.close()
 
     return _engine
 

@@ -10,7 +10,7 @@ from app.database.session import get_session_factory
 from app.services.learning_story_service import LearningStoryService
 from app.services.news_research_service import IST_TZ
 from app.utils.logging import get_logger
-from app.workers.daily_news_scheduler import parse_hhmm
+from app.workers.daily_news_scheduler import parse_hhmm, seconds_until_next_ist_run
 
 if TYPE_CHECKING:
     from app.services.telegram_bot_service import TelegramBotService
@@ -91,14 +91,26 @@ class LearningStoryScheduler:
 
     async def _run_loop(self) -> None:
         while not self._stop_event.is_set():
+            sleep_seconds = 300.0
             try:
-                await self.check_and_run_due_digest()
+                now_ist = datetime.now(IST_TZ)
+                await self.check_and_run_due_digest(now_ist=now_ist)
+                target_hour, target_minute = parse_hhmm(self.settings.learning_story_time_ist)
+                handled_today = (now_ist.hour, now_ist.minute) >= (target_hour, target_minute)
+                sleep_seconds = seconds_until_next_ist_run(
+                    datetime.now(IST_TZ),
+                    self.settings.learning_story_time_ist,
+                    already_handled_today=handled_today,
+                )
             except asyncio.CancelledError:
                 break
             except Exception as exc:
-                logger.exception("Learning story scheduler tick failed: %s", exc)
+                logger.exception(
+                    "Learning story scheduler tick failed (backing off 300s): %s", exc
+                )
+                sleep_seconds = 300.0
             try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=30.0)
+                await asyncio.wait_for(self._stop_event.wait(), timeout=sleep_seconds)
             except asyncio.TimeoutError:
                 continue
 
