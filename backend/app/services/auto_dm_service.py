@@ -416,6 +416,13 @@ class AutoDmService:
                 result.allow_downstream_flow = True
 
             await session.commit()
+        if result.reminder_scheduled or result.reminder_cancelled:
+            try:
+                from app.workers.dm_reminder_worker import get_dm_reminder_worker
+
+                get_dm_reminder_worker(self.settings).wake()
+            except Exception as exc:
+                logger.warning("Failed to wake DM reminder worker: %s", exc)
         return result
 
     async def process_due_reminders(

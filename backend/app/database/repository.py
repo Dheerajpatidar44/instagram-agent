@@ -118,38 +118,6 @@ class GenerationRepository:
         record.updated_at = datetime.now(timezone.utc)
         await self.session.commit()
 
-    async def save_generation_plans(
-        self,
-        generation_id: str,
-        *,
-        content_plan: dict[str, Any],
-        design_system: dict[str, Any],
-        visual_plans: list[dict[str, Any]],
-    ) -> None:
-        record = await self.session.get(GenerationRecord, generation_id)
-        if not record:
-            return
-        record.plans_json = json.dumps(
-            {
-                "content_plan": content_plan,
-                "design_system": design_system,
-                "visual_plans": visual_plans,
-            },
-            ensure_ascii=False,
-        )
-        record.updated_at = datetime.now(timezone.utc)
-        await self.session.commit()
-
-    async def save_generation_qc(
-        self, generation_id: str, qc_data: dict[str, Any]
-    ) -> None:
-        record = await self.session.get(GenerationRecord, generation_id)
-        if not record:
-            return
-        record.qc_json = json.dumps(qc_data, ensure_ascii=False)
-        record.updated_at = datetime.now(timezone.utc)
-        await self.session.commit()
-
     async def update_slide_image(
         self,
         generation_id: str,
@@ -389,72 +357,6 @@ class GenerationRepository:
         await self.session.commit()
         return (res.rowcount or 0) == 1
 
-    async def schedule_generation(
-        self,
-        generation_id: str,
-        *,
-        scheduled_publish_at: datetime,
-    ) -> Optional[GenerationRecord]:
-        """Mark a generation as scheduled for future Instagram auto-publishing."""
-        record = await self.session.get(GenerationRecord, generation_id)
-        if not record:
-            return None
-        record.approval_status = "approved"
-        record.ig_publish_status = "scheduled"
-        record.scheduled_publish_at = scheduled_publish_at
-        record.ig_error = None
-        record.updated_at = datetime.now(timezone.utc)
-        await self.session.commit()
-        await self.session.refresh(record)
-        return record
-
-    async def get_due_scheduled_generations(
-        self, *, now_utc: datetime | None = None
-    ) -> list[GenerationRecord]:
-        """Return all scheduled generations whose publish timestamp is due."""
-        cutoff = now_utc or datetime.now(timezone.utc)
-        stmt = (
-            select(GenerationRecord)
-            .where(
-                and_(
-                    GenerationRecord.ig_publish_status == "scheduled",
-                    GenerationRecord.scheduled_publish_at.is_not(None),
-                    GenerationRecord.scheduled_publish_at <= cutoff,
-                )
-            )
-            .order_by(GenerationRecord.scheduled_publish_at.asc())
-        )
-        return list((await self.session.execute(stmt)).scalars().all())
-
-    async def list_scheduled_generations(self) -> list[GenerationRecord]:
-        """Return all upcoming scheduled generations ordered by publish time."""
-        stmt = (
-            select(GenerationRecord)
-            .where(
-                and_(
-                    GenerationRecord.ig_publish_status == "scheduled",
-                    GenerationRecord.scheduled_publish_at.is_not(None),
-                )
-            )
-            .order_by(GenerationRecord.scheduled_publish_at.asc())
-        )
-        return list((await self.session.execute(stmt)).scalars().all())
-
-    async def cancel_scheduled_generation(
-        self, generation_id: str
-    ) -> Optional[GenerationRecord]:
-        """Cancel a scheduled publish and return the generation to pending state."""
-        record = await self.session.get(GenerationRecord, generation_id)
-        if not record or record.ig_publish_status != "scheduled":
-            return None
-        record.ig_publish_status = "not_published"
-        record.scheduled_publish_at = None
-        record.approval_status = "pending"
-        record.updated_at = datetime.now(timezone.utc)
-        await self.session.commit()
-        await self.session.refresh(record)
-        return record
-
     async def create_news_digest(
         self,
         *,
@@ -526,13 +428,22 @@ class GenerationRepository:
         return list(result.scalars().all()), total
 
     async def has_scheduler_digest_for_date(self, digest_date: str) -> bool:
-        stmt = select(func.count()).select_from(NewsDigestRecord).where(
-            NewsDigestRecord.digest_date == digest_date,
-            NewsDigestRecord.trigger_source == "scheduler",
-            NewsDigestRecord.status.in_(["sent", "picked"]),
+        """Return True if a scheduler news digest was already created for digest_date.
+
+        Matches regardless of Telegram delivery status so unconfigured/offline Telegram
+        never causes repeated Gemini NewsRankingBundle loops.
+        """
+        stmt = (
+            select(NewsDigestRecord.id)
+            .where(
+                and_(
+                    NewsDigestRecord.digest_date == digest_date,
+                    NewsDigestRecord.trigger_source == "scheduler",
+                )
+            )
+            .limit(1)
         )
-        count = int((await self.session.execute(stmt)).scalar_one() or 0)
-        return count > 0
+        return (await self.session.execute(stmt)).scalar_one_or_none() is not None
 
     async def update_digest_telegram_info(
         self,
@@ -2154,3 +2065,53 @@ class GenerationRepository:
             return int(latest.followers_count - candidates[0].followers_count)
 
         return {"delta_7d": _delta_for_days(7), "delta_30d": _delta_for_days(30)}
+
+    # ------------------------------------------------------------------
+    # Event-Driven Worker Next-Due Queries (Indexed MIN() for smart sleep)
+    # ------------------------------------------------------------------
+
+    async def get_next_due_comment_dm_at(self) -> datetime | None:
+        """Return earliest due/retry timestamp for queued Comment-to-DM deliveries."""
+        # If any queued row has no retry delay (next_retry_at IS NULL), it is due immediately.
+        immediate_stmt = (
+            select(CommentDmDeliveryRecord.id)
+            .where(
+                and_(
+                    CommentDmDeliveryRecord.status == "queued",
+                    CommentDmDeliveryRecord.next_retry_at.is_(None),
+                )
+            )
+            .limit(1)
+        )
+        if (await self.session.execute(immediate_stmt)).scalar_one_or_none() is not None:
+            return datetime.now(timezone.utc)
+
+        retry_stmt = select(func.min(CommentDmDeliveryRecord.next_retry_at)).where(
+            and_(
+                CommentDmDeliveryRecord.status.in_(["queued", "retry"]),
+                CommentDmDeliveryRecord.next_retry_at.is_not(None),
+            )
+        )
+        return (await self.session.execute(retry_stmt)).scalar_one_or_none()
+
+    async def get_next_due_dm_reminder_at(self) -> datetime | None:
+        """Return earliest scheduled reminder timestamp (excluding sent/cancelled/skipped)."""
+        stmt = select(func.min(AutoDmUserStateRecord.reminder_scheduled_at)).where(
+            and_(
+                AutoDmUserStateRecord.reminder_status == "scheduled",
+                AutoDmUserStateRecord.reminder_scheduled_at.is_not(None),
+            )
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()
+
+    async def get_next_scheduled_publish_at(self) -> datetime | None:
+        """Return earliest upcoming scheduled Instagram publish timestamp."""
+        stmt = select(func.min(GenerationRecord.scheduled_publish_at)).where(
+            and_(
+                GenerationRecord.scheduled_publish_at.is_not(None),
+                GenerationRecord.ig_publish_status.notin_(
+                    ["published", "failed", "publishing", "cancelled"]
+                ),
+            )
+        )
+        return (await self.session.execute(stmt)).scalar_one_or_none()

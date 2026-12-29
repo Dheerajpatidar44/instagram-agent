@@ -482,7 +482,15 @@ class CommentDmService:
                 resources_snapshot_json=rule.resources_json,
                 public_reply_snapshot=pub_reply_snapshot,
             )
-            return "queued" if delivery else "deduplicated"
+        if delivery:
+            try:
+                from app.workers.comment_dm_worker import get_comment_dm_worker
+
+                get_comment_dm_worker(self.settings).wake()
+            except Exception as exc:
+                logger.warning("Failed to wake Comment-to-DM worker: %s", exc)
+            return "queued"
+        return "deduplicated"
 
     async def process_due_deliveries(
         self, *, now_utc: datetime | None = None

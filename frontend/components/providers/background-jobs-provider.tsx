@@ -30,6 +30,7 @@ interface BackgroundJobsContextValue {
 }
 
 const STORAGE_KEY = "iota_bg_jobs_v1";
+const MAX_JOB_AGE_MS = 12 * 60 * 60 * 1000; // Auto-drop stale jobs older than 12h
 const BackgroundJobsContext = createContext<BackgroundJobsContextValue | null>(
   null
 );
@@ -49,7 +50,11 @@ export function BackgroundJobsProvider({
       if (raw) {
         const parsed = JSON.parse(raw) as TrackedJob[];
         if (Array.isArray(parsed)) {
-          setJobs(parsed.slice(0, 8));
+          const now = Date.now();
+          const fresh = parsed.filter(
+            (j) => j && j.id && now - (j.startedAt || 0) < MAX_JOB_AGE_MS
+          );
+          setJobs(fresh.slice(0, 8));
         }
       }
     } catch {
@@ -106,10 +111,16 @@ export function BackgroundJobsProvider({
 
   useEffect(() => {
     if (!activeIdsKey) return;
+    if (typeof window !== "undefined" && window.location.pathname === "/login") {
+      return;
+    }
     const activeIds = activeIdsKey.split(",").filter(Boolean);
     let cancelled = false;
 
     const tick = async () => {
+      if (typeof window !== "undefined" && window.location.pathname === "/login") {
+        return;
+      }
       for (const id of activeIds) {
         if (cancelled) return;
         try {
@@ -157,10 +168,14 @@ export function BackgroundJobsProvider({
             }
           }
         } catch (err) {
-          // If the project was deleted (404), auto-remove it from the Floating Jobs Dock
-          if (err instanceof ApiError && err.status === 404) {
+          // If project was deleted (404/410), auto-remove it from the Floating Jobs Dock
+          if (err instanceof ApiError && (err.status === 404 || err.status === 410)) {
             notifiedRef.current.add(id);
             setJobs((prev) => prev.filter((j) => j.id !== id));
+          } else if (err instanceof ApiError && err.status === 401) {
+            // Stop polling when logged out
+            cancelled = true;
+            return;
           }
         }
       }

@@ -19,8 +19,14 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 class ScheduledPublishWorker:
-    """Polls due scheduled generations every 30s and publishes them via InstagramPublisherService."""
+    """Sleeps until woken by a schedule change or the next due Instagram publish time."""
 
     def __init__(
         self,
@@ -34,10 +40,15 @@ class ScheduledPublishWorker:
         self._telegram_service = telegram_service
         self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
+        self._wake_event = asyncio.Event()
 
     def configure(self, settings: Settings) -> None:
         self.settings = settings
         self.ig_publisher.settings = settings
+
+    def wake(self) -> None:
+        """Signal the worker loop to wake immediately and recalculate next publish time."""
+        self._wake_event.set()
 
     def _get_telegram(self) -> "TelegramBotService | None":
         if self._telegram_service is not None:
@@ -100,23 +111,70 @@ class ScheduledPublishWorker:
         self._task = asyncio.create_task(
             self._run_loop(), name="scheduled-publish-worker"
         )
-        logger.info("Scheduled publish worker started (30s interval).")
+        logger.info(
+            "Scheduled publish worker started (event-driven, fallback=%ss, error_backoff=%ss).",
+            self.settings.worker_idle_fallback_seconds,
+            self.settings.worker_error_backoff_seconds,
+        )
+
+    async def _compute_sleep_seconds(self, now_utc: datetime) -> float:
+        fallback = float(max(60, int(self.settings.worker_idle_fallback_seconds)))
+        factory = get_session_factory()
+        async with factory() as session:
+            repo = GenerationRepository(session)
+            next_due = await repo.get_next_scheduled_publish_at()
+        if next_due is None:
+            return fallback
+        delta = (_ensure_utc(next_due) - _ensure_utc(now_utc)).total_seconds()
+        return min(fallback, max(1.0, delta))
+
+    async def _wait_for_wake_or_timeout(self, timeout_seconds: float) -> None:
+        if self._stop_event.is_set():
+            return
+        stop_task = asyncio.create_task(self._stop_event.wait())
+        wake_task = asyncio.create_task(self._wake_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                {stop_task, wake_task},
+                timeout=max(0.05, float(timeout_seconds)),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            for task in pending:
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+            if wake_task in done:
+                self._wake_event.clear()
+        finally:
+            for task in (stop_task, wake_task):
+                if not task.done():
+                    task.cancel()
 
     async def _run_loop(self) -> None:
+        error_backoff = float(max(30, int(self.settings.worker_error_backoff_seconds)))
         while not self._stop_event.is_set():
+            sleep_seconds = error_backoff
             try:
-                await self.process_due_publications()
+                now = datetime.now(timezone.utc)
+                await self.process_due_publications(now_utc=now)
+                sleep_seconds = await self._compute_sleep_seconds(datetime.now(timezone.utc))
             except asyncio.CancelledError:
                 break
             except Exception as exc:
-                logger.exception("Scheduled publish worker tick failed: %s", exc)
-            try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=30.0)
-            except asyncio.TimeoutError:
-                continue
+                logger.exception(
+                    "Scheduled publish worker tick failed (backing off %ss): %s",
+                    int(error_backoff),
+                    exc,
+                )
+                sleep_seconds = error_backoff
+            await self._wait_for_wake_or_timeout(sleep_seconds)
 
     async def shutdown(self) -> None:
         self._stop_event.set()
+        self._wake_event.set()
         if self._task and not self._task.done():
             self._task.cancel()
             try:

@@ -1782,6 +1782,14 @@ class TelegramBotService:
             if not cancelled:
                 await _ack("Schedule was already cancelled or published.", alert=True)
                 return
+            try:
+                from app.workers.scheduled_publish_worker import (
+                    get_scheduled_publish_worker,
+                )
+
+                get_scheduled_publish_worker(self.settings).wake()
+            except Exception as exc:
+                logger.warning("Failed to wake scheduled publish worker (telegram cancel): %s", exc)
             await _ack("Schedule cancelled.")
             if message_id:
                 try:
@@ -2195,6 +2203,14 @@ class TelegramBotService:
             if not scheduled_rec:
                 await self.send_message(chat_id, "Could not find this Story to schedule.")
                 return
+            try:
+                from app.workers.scheduled_publish_worker import (
+                    get_scheduled_publish_worker,
+                )
+
+                get_scheduled_publish_worker(self.settings).wake()
+            except Exception as exc:
+                logger.warning("Failed to wake scheduled publish worker (telegram schedule): %s", exc)
             if scheduled_rec.telegram_review_message_id:
                 try:
                     await self._api_call(

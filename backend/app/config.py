@@ -440,6 +440,14 @@ class Settings(BaseSettings):
         return self.resolve_asset_path(self.carousel_right_person_path)
 
 
+    # Event-Driven Worker Idle Fallback (seconds; default 2h lets Neon Free Tier scale to zero)
+    worker_idle_fallback_seconds: int = Field(
+        default=7200, ge=60, le=86400, alias="WORKER_IDLE_FALLBACK_SECONDS"
+    )
+    worker_error_backoff_seconds: int = Field(
+        default=300, ge=30, le=3600, alias="WORKER_ERROR_BACKOFF_SECONDS"
+    )
+
     # Log-only AI Cost Calculation Rates (editable via .env)
     cost_usd_to_inr: float = Field(default=85.0, gt=0, alias="COST_USD_TO_INR")
     cost_text_input_per_1m_usd: float = Field(

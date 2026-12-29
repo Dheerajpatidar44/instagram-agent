@@ -41,7 +41,10 @@ from app.services.news_research_service import IST_TZ
 from app.services.poll_service import PollService
 from app.services.strategist_service import StrategistService
 from app.utils.errors import ConflictAppError, NotFoundAppError, ValidationAppError
+from app.utils.logging import get_logger
 from app.workers.insights_sync_worker import get_insights_sync_worker
+
+logger = get_logger(__name__)
 
 router = APIRouter(
     prefix="/api/dashboard",
@@ -508,6 +511,12 @@ async def schedule_story(
         raise ConflictAppError("This generation is already published to Instagram.")
 
     await repo.schedule_generation(generation_id, scheduled_publish_at=utc_dt)
+    try:
+        from app.workers.scheduled_publish_worker import get_scheduled_publish_worker
+
+        get_scheduled_publish_worker().wake()
+    except Exception as exc:
+        logger.warning("Failed to wake scheduled publish worker after schedule: %s", exc)
     return {
         "generation_id": generation_id,
         "scheduled_publish_at_utc": utc_dt.isoformat(),
@@ -525,6 +534,12 @@ async def cancel_scheduled_story(
     ok = await repo.cancel_scheduled_generation(generation_id)
     if not ok:
         raise NotFoundAppError(f"No scheduled generation found for '{generation_id}'.")
+    try:
+        from app.workers.scheduled_publish_worker import get_scheduled_publish_worker
+
+        get_scheduled_publish_worker().wake()
+    except Exception as exc:
+        logger.warning("Failed to wake scheduled publish worker after cancel: %s", exc)
     return {"generation_id": generation_id, "cancelled": True}
 
 
